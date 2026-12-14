@@ -5,7 +5,8 @@
 ## 输入文件 (`inputs/`)
 - 待检反例图纸: `inputs/faulty_plate.dxf`
 - 跨图尺寸实测清单: `inputs/drawing-set.json`
-- 修复后对照正例图纸: `inputs/fixed.dxf`
+- 毫米制正例图纸为 `inputs/fixed-mm.dxf`，标注图块实际显示 `100` 和 `⌀20`。
+- 保留早期样图 `inputs/fixed.dxf` 作为出图比例反例。其几何正确，标注比例为 100，图块显示 `10000` 和 `⌀2000`。正式交付验收应拦截，轻量检查保留原有兼容行为。
 
 ## 复现运行命令
 在当前案例目录下运行：
@@ -15,5 +16,5 @@ python -m cad_skill_core.cli acceptance inputs/faulty_plate.dxf --tier light --m
 
 ## 预期结果 (`expected.json`)
 - 反例图纸 `inputs/faulty_plate.dxf` 验收结论必须为 `failed`（进程退出码 `1`），且精准命中失败项：`['geometry_and_dimension_truth', 'cross_drawing_set_consistency']`。
-- 修复后正例 `inputs/fixed.dxf` 验收结论必须为 `passed`（进程退出码 `0`）。
+- 修复后正例 `inputs/fixed-mm.dxf` 的轻量验收结论必须为 `passed`（进程退出码 `0`）。
 - 完整机器核验输出见同目录 `check-report.json`。

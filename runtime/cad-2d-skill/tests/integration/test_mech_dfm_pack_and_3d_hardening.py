@@ -309,6 +309,25 @@ def test_dfm_audit_req_lig_insunits_ocs_mirror_and_insert_flange_expansion(tmp_p
 # ===========================================================================
 
 
+def test_enterprise_pack_rejects_link_outside_unpacked_directory(tmp_path: Path, external_file_link) -> None:
+    pack = create_enterprise_pack(
+        tmp_path / "clean_inst", pack_id="cn-mech-2026",
+        organization_name="华东重工设计研究院", org_code="ECMI",
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "outside_secret.yaml"
+    with zipfile.ZipFile(pack["pack_path"]) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        secret.write_bytes(archive.read("standard.yaml"))
+    root = tmp_path / "dir_pack"
+    root.mkdir()
+    manifest["standard_yaml"] = external_file_link(root, secret)
+    (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="escaped"):
+        load_enterprise_pack(root)
+
+
 def test_enterprise_pack_zip_slip_traversal_idempotency_and_atomic_inplace(tmp_path: Path) -> None:
     valid_pack_info = create_enterprise_pack(
         tmp_path / "clean_inst",
@@ -351,14 +370,6 @@ def test_enterprise_pack_zip_slip_traversal_idempotency_and_atomic_inplace(tmp_p
     with pytest.raises(ValueError, match="traversal|unsafe|forbidden"):
         load_enterprise_pack(slip_entry_zip)
     assert not (tmp_path / "pwned.txt").exists()
-
-    # Symlink escape inside an unpacked pack directory
-    pack_dir = tmp_path / "dir_pack"
-    pack_dir.mkdir()
-    (pack_dir / "manifest.json").write_text(json.dumps({**clean_man, "standard_yaml": "escape.yaml"}), encoding="utf-8")
-    (pack_dir / "escape.yaml").symlink_to(outside_secret)
-    with pytest.raises(ValueError, match="escaped"):
-        load_enterprise_pack(pack_dir)
 
     # 2. N-run Idempotency + In-Place `source_dxf == output_dxf` Atomic Save
     target_dxf = tmp_path / "part_inplace.dxf"

@@ -65,6 +65,15 @@ class GenerationResult:
     roles_requiring_render_verification: tuple[str, ...]
 
 
+def mark_titleblock_item(entity: ezdxf.entities.DXFGraphic) -> None:
+    """Preserve an authored title cell or divider on its original drafting layer."""
+    appid = "CAD_TITLEBLOCK"
+    if appid not in entity.doc.appids:
+        entity.doc.appids.add(appid)
+    role = "TITLEBLOCK_GRID" if entity.dxftype() == "LINE" else "TITLEBLOCK_FIELD"
+    entity.set_xdata(appid, [(1000, role)])
+
+
 def write_dxf(
     spec: DrawingSpec,
     standard: DrawingStandard,

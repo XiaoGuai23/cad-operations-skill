@@ -83,7 +83,8 @@ from cad_skill_core.cad_drivers import probe_all_cad_drivers
 from cad_skill_core.documents.spec_compiler import PartFamily
 from cad_skill_core.dxf_safety import (
     _SHARED_LEGACY_AUDIT_CACHE,
-    dxf_file_stat_key,
+    DXFContentKey,
+    dxf_file_content_key,
     readonly_dxf_parse_scope,
 )
 from cad_skill_core.modeling3d import Part3DFamily
@@ -484,7 +485,7 @@ class WebGripEditRequest(BaseModel):
 
 
 class WebProject3DRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", protected_namespaces=("model_validate", "model_dump"))
 
     input_3d_path: str | None = None
     model_path: str | None = None
@@ -574,6 +575,8 @@ class WebScoreRequest(BaseModel):
     drawing_set_manifest_path: str | None = None
     comment_ledger_path: str | None = None
     prior_acceptance_report_path: str | None = None
+    editability_rules_path: str | None = None
+    plot_layouts: list[str] | Literal["auto", "all"] = "auto"
     run_native_delivery: bool | None = None
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad"
     ctb_path: str | None = None
@@ -594,6 +597,8 @@ class WebAcceptanceRequest(BaseModel):
     drawing_set_manifest_path: str | None = None
     comment_ledger_path: str | None = None
     prior_acceptance_report_path: str | None = None
+    editability_rules_path: str | None = None
+    plot_layouts: list[str] | Literal["auto", "all"] = "auto"
     run_native_delivery: bool | None = None
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad"
     ctb_path: str | None = None
@@ -828,7 +833,7 @@ _HVAC_LEGACY_MODE_CTX: ContextVar[str | None] = ContextVar("_HVAC_LEGACY_MODE_CT
 
 
 class WebHVACRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", protected_namespaces=("model_validate", "model_dump"))
 
     _legacy_mode: str | None = PrivateAttr(default=None)
 
@@ -1870,10 +1875,10 @@ def create_mcp_http_app(
                 payload["rubric_score"] = sc
                 payload["unified_acceptance"] = sc.get("unified_acceptance")
             shared_leg_memo = _SHARED_LEGACY_AUDIT_CACHE.get()
-            leg_cache_key: tuple[str, int, int, int] | None = None
+            leg_cache_key: DXFContentKey | None = None
             if shared_leg_memo is not None:
                 try:
-                    _, leg_cache_key = dxf_file_stat_key(cad_dxf_path)
+                    _, leg_cache_key = dxf_file_content_key(cad_dxf_path)
                 except OSError:
                     leg_cache_key = None
             cached_leg = (
@@ -3652,6 +3657,8 @@ def create_mcp_http_app(
                 status_code=_mcp_error_http_status(structured, default_error_status=400),
                 content=structured,
             )
+        if "unified_acceptance" in structured:
+            structured["unified_acceptance"] = _attach_download_urls(structured["unified_acceptance"])
         return JSONResponse(status_code=200, content=structured)
 
     @app.post("/api/v1/tasks/acceptance")
@@ -3670,6 +3677,11 @@ def create_mcp_http_app(
                     "authorized_handles": req.authorized_handles,
                     "authorized_box": eff_box,
                     "comment_ledger_path": req.comment_ledger_path,
+                    "drawing_set_manifest_path": req.drawing_set_manifest_path,
+                    "prior_acceptance_report_path": req.prior_acceptance_report_path,
+                    "supersede_stale_acceptance": req.supersede_stale_acceptance,
+                    "editability_rules_path": req.editability_rules_path,
+                    "plot_layouts": req.plot_layouts,
                     "run_native_delivery": req.run_native_delivery,
                     "driver_preference": req.driver_preference,
                     "ctb_path": req.ctb_path,
@@ -3700,6 +3712,8 @@ def create_mcp_http_app(
                 "drawing_set_manifest_path": req.drawing_set_manifest_path,
                 "comment_ledger_path": req.comment_ledger_path,
                 "prior_acceptance_report_path": req.prior_acceptance_report_path,
+                "editability_rules_path": req.editability_rules_path,
+                "plot_layouts": req.plot_layouts,
                 "run_native_delivery": req.run_native_delivery,
                 "driver_preference": req.driver_preference,
                 "ctb_path": req.ctb_path,
@@ -3712,7 +3726,7 @@ def create_mcp_http_app(
                 status_code=_mcp_error_http_status(structured, default_error_status=400),
                 content=structured,
             )
-        return JSONResponse(status_code=200, content=structured["unified_acceptance"])
+        return JSONResponse(status_code=200, content=_attach_download_urls(structured["unified_acceptance"]))
 
     @app.get("/api/v1/tasks/{task_id}/acceptance")
     def get_task_acceptance(task_id: str, tier: Literal["light", "delivery"] = "light") -> JSONResponse:

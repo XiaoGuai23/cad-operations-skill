@@ -7,6 +7,18 @@ description: Multi-discipline 2D/3D CAD drafting, coupled engineering change & s
 
 Generate audited 2D/3D CAD deliverables **from scratch** or revise authoritative existing drawings locally, routing each task to the narrowest specialized companion skill so scopes stay clean and verifiable.
 
+## 常见请求怎么做
+
+| 用户请求 | 所需输入 | 入口与交付物 |
+| --- | --- | --- |
+| 把这套图批量出 PDF | 图纸清单、布局顺序、项目打印样式 | 逐图调用 [正式交付验收](references/unified-acceptance-and-delivery.md)，用重复的 `--layout` 指定布局顺序；交付每张图的 PDF 和逐页复核结果。 |
+| 只改这一组孔 | 原图、所选孔或轮廓、目标孔径或孔距 | 走 [机械局部改图](references/mechanical-revision-design.md)，预览所选零件上的同组孔，核对组外句柄；交付修改副本和范围外差异报告。 |
+| 检查这张 DWG 里的尺寸还能不能编辑 | 成品 DWG、项目尺寸层与对象要求 | 用 `cad-skill check-dwg-editability` 直接检查已有 DWG，报告给出图层、布局和对象句柄。整套 [正式交付验收](references/unified-acceptance-and-delivery.md) 也可通过 `--editability-rules` 读取相同规则。 |
+| CAD 升级后，确认还能出图 | 本机 CAD 安装与独立输出目录 | 走 [环境自检与真机回归](references/review-and-environment.md)，在固定小样上核对保存、重开和打印结果。 |
+| 看绘图过程、逐步重画 | DXF 及对应步骤记录、独立输出位置 | 按 [实时绘图说明](references/review-and-environment.md) 区分生成脚本、写入监听文件和已确认的 COM 阶段，列出未重画的对象。 |
+
+正式出图时记录交付文件、校验值、布局页序和未验证项。可从[机械板规则示例](examples/project-editability.json)起步，按项目核对图层属性和原生对象。检查最终 PDF 的中文、工程符号和标注间距。DWG 回读发现图层状态、颜色、线型、尺寸倍率、显示文字或填充边界变化时，先查明原因再重新验收。旧证据缺少图层或可编辑几何比对，或旧开源证据缺少回读哈希、对象编辑记录时，在新目录重新验收。开源回读仅证明报告列出的文件检查，原生 CAD 的夹点操作和关联更新需要另行实测。
+
 ## 1. What Can Be Drafted From Scratch vs. Revised
 
 - **Mechanical 2D From-Scratch Drafting**:

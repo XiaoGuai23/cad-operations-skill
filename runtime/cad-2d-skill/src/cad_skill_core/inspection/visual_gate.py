@@ -10,6 +10,7 @@ Detects:
   - `TEXT_OVERLAP`: colliding `TEXT` / `MTEXT` / `DIMENSION` bounding boxes (excluding
     table/schedule cells separated by drawn divider lines)
   - `SYMBOL_COLLISION`: overlapping distinct `INSERT` block symbols on active engineering layers
+  - `TEXT_WIRE_OVERLAP`: electrical WIRE/BUS conductors passing through annotation text
 
 When `emit_redline_dxf_path` and/or `emit_redline_png_path` is supplied and violations
 are detected (or `always_emit=True`), clones the drawing and stamps a dedicated red
@@ -708,6 +709,7 @@ def _pick_pil_font(size_px: int) -> Any:
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        r"C:\Windows\Fonts\ARIALUNI.TTF",
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\simhei.ttf",
     )
@@ -1045,7 +1047,8 @@ def _emit_redline_diagnostic_artifacts(
         "QA VISUAL CONTAINMENT REDLINE LEGEND",
         f"Schema: {VISUAL_GATE_SCHEMA} | {verdict_str}",
         f"OVERFLOW={counts.get('BORDER_OVERFLOW', 0)}  TB_INTR={counts.get('TITLEBLOCK_INTRUSION', 0)}",
-        f"TXT_OVLP={counts.get('TEXT_OVERLAP', 0)}  SYM_COL={counts.get('SYMBOL_COLLISION', 0)}",
+        f"TXT_OVLP={counts.get('TEXT_OVERLAP', 0)}  SYM_COL={counts.get('SYMBOL_COLLISION', 0)}"
+        f"  WIRE={counts.get('TEXT_WIRE_OVERLAP', 0)}",
     ]
     if not shown_rows:
         detail_lines = ["[OK] All containment & overlap gates passed."]
@@ -2449,7 +2452,7 @@ def run_visual_containment_gate(
                         )
 
         # 3. TEXT_OVERLAP (spatial-hash accelerated + unique item_id + true geometric divider penetration check)
-        if check_text_overlap and len(text_items) >= 2:
+        if check_text_overlap and text_items:
             sample_step_t = max(1, len(text_items) // 64)
             t_cell_size = max(
                 10.0,
@@ -2462,6 +2465,27 @@ def run_visual_containment_gate(
             t_grid = SpatialHashGrid2D(cell_size=t_cell_size)
             for t_i, titem in enumerate(text_items):
                 t_grid.insert(t_i, titem["overlap_bbox"])
+
+            # Electrical SLD conductors may pass through a label even without any text/text pair.
+            # Restrict this to explicit line and annotation layers to avoid leaders, hatches and grids.
+            for wire in geom_items:
+                if wire["layer_upper"] not in {"WIRE", "BUS"} or wire["dxftype"] not in {"LINE", "LWPOLYLINE", "POLYLINE"}:
+                    continue
+                for t_i in sorted(t_grid.query(wire["bbox"])):
+                    label = text_items[t_i]
+                    if label["layer_upper"] != "TEXT" or label["dxftype"] not in {"TEXT", "MTEXT"}:
+                        continue
+                    x0, y0, x1, y1 = label["overlap_bbox"]
+                    pad = max(text_overlap_tol_mm, 0.09 * label["height"])
+                    if any(_segment_intersects_open_rect(s, x0 + pad, y0 + pad, x1 - pad, y1 - pad)
+                           for s in _get_geom_item_segments(wire)):
+                        _add_violation(
+                            "TEXT_WIRE_OVERLAP",
+                            layer=label["layer"],
+                            handles=[label["handle"], wire["handle"]],
+                            bbox=label["bbox"],
+                            detail=f"{wire['layer']} crosses label {label['text']!r}",
+                        )
 
             div_cell_size = max(t_cell_size, cell_size)
             div_grid = SpatialHashGrid2D(cell_size=div_cell_size)
@@ -2610,6 +2634,7 @@ def run_visual_containment_gate(
             "BORDER_OVERFLOW": counts_map.get("BORDER_OVERFLOW", 0),
             "TITLEBLOCK_INTRUSION": counts_map.get("TITLEBLOCK_INTRUSION", 0),
             "TEXT_OVERLAP": counts_map.get("TEXT_OVERLAP", 0),
+            "TEXT_WIRE_OVERLAP": counts_map.get("TEXT_WIRE_OVERLAP", 0),
             "SYMBOL_COLLISION": counts_map.get("SYMBOL_COLLISION", 0),
         },
         "violations": violations,

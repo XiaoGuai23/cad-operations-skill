@@ -23,7 +23,6 @@ matplotlib.use("Agg", force=True)
 from ezdxf import bbox
 from ezdxf.addons.drawing import RenderContext, layout, svg
 from ezdxf.addons.drawing.config import ColorPolicy, Configuration
-from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
 from ezdxf.fonts import fonts as ezdxf_fonts
 from ezdxf.fonts.font_manager import get_ttf_font_face
 from ezdxf.tools.text import MTextParser
@@ -32,6 +31,7 @@ from matplotlib import pyplot as plt
 from PIL import Image
 
 from cad_skill_core.fonts.models import ResolvedFont
+from cad_skill_core.rendering.glyph_paths import GlyphAwareMatplotlibBackend
 from cad_skill_core.rendering.deterministic_hatch import (
     DeterministicFrontend,
     deterministic_hatch_factors as _deterministic_hatch_factors,
@@ -184,10 +184,12 @@ def render_preview(
 
 
 def _reopen_and_audit(path: Path) -> ezdxf.document.Drawing:
+    from cad_skill_core.dxf_safety import read_dxf_private
+
     try:
         if not path.is_file() or path.stat().st_size == 0:
             raise FileNotFoundError(path)
-        document = ezdxf.readfile(path)
+        document = read_dxf_private(path)
         auditor = document.audit()
     except Exception as error:
         detail = str(error).strip() or type(error).__name__
@@ -633,7 +635,7 @@ def _render(
                 axes.set_axis_off()
                 DeterministicFrontend(
                     RenderContext(document),
-                    MatplotlibBackend(axes, adjust_figure=False),
+                    GlyphAwareMatplotlibBackend(axes, adjust_figure=False),
                     config=print_configuration,
                 ).draw_layout(document.modelspace())
                 axes.autoscale(enable=True)

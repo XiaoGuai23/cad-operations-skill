@@ -323,6 +323,11 @@ def _parser() -> argparse.ArgumentParser:
     run_reg.add_argument('--transfer-prompt', default=None, dest='transfer_prompt')
     run_reg.add_argument('--json', action='store_true', dest='as_json')
 
+    edit_check = commands.add_parser("check-dwg-editability", help="check project rules on a readback of an existing DWG")
+    edit_check.add_argument("dwg", type=Path)
+    edit_check.add_argument("--rules", type=Path, required=True)
+    edit_check.add_argument("--json", action="store_true", dest="as_json")
+
     acc_cmd = commands.add_parser(
         'acceptance',
         help='unified tiered acceptance (light daily revision vs formal DWG/PDF delivery) across scope, drawing-set, ledger, and native CAD checks',
@@ -340,11 +345,13 @@ def _parser() -> argparse.ArgumentParser:
     acc_native.add_argument('--run-native', action='store_true', default=None, dest='run_native_delivery')
     acc_native.add_argument('--no-native', action='store_false', dest='run_native_delivery')
     acc_cmd.add_argument('--driver', choices=('auto', 'autocad', 'zwcad', 'gstarcad', 'opensource'), default='autocad', dest='driver_preference')
-    acc_cmd.add_argument('--layout', action='append', default=None, dest='plot_layouts')
+    acc_cmd.add_argument('--layout', action='append', default=None, dest='plot_layouts',
+                         help="Plot a layout by name, repeat in page order, or select auto/all.")
     acc_cmd.add_argument('--supersede-stale', action='store_true', dest='supersede_stale')
     acc_cmd.add_argument('--fail-on-pending', action='store_true', dest='fail_on_pending')
     acc_cmd.add_argument('--allow-pending', action='store_true', dest='allow_pending')
     acc_cmd.add_argument('--delivery-dir', type=Path, default=None, dest='delivery_output_dir', help='Persistent directory for formal DWG/PDF delivery artifacts.')
+    acc_cmd.add_argument('--editability-rules', type=Path, help='Project editability rules JSON for the saved delivery DWG (--tier delivery).')
     acc_cmd.add_argument('--record-regression-dir', type=Path, default=None, dest='record_regression_dir')
     acc_cmd.add_argument('--case-id', default=None, dest='regression_case_id')
     acc_cmd.add_argument('--visual-gate', action='store_true', dest='visual_gate')
@@ -569,6 +576,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cad1k_command(arguments)
     if arguments.command in {'learn-template', 'preferences', 'record-regression', 'run-regressions'}:
         return _learning_command(arguments)
+    if arguments.command == "check-dwg-editability":
+        from .inspection.project_editability import load_project_rules, project_editability_check
+        from .revision.common import sha256_file
+
+        try:
+            rules, binding = load_project_rules(arguments.rules)
+            entry = {"path": str(arguments.dwg), "sha256": sha256_file(arguments.dwg)}
+            result = project_editability_check(rules, binding, entry)
+        except (ValueError, OSError) as error:
+            _write_error(str(error), arguments.as_json)
+            return 2
+        print(_stable_json(result) if arguments.as_json else json.dumps(result, ensure_ascii=False, indent=2))
+        return {"passed": 0, "failed": 1, "pending_confirmation": 2}[result["status"]]
+
     if arguments.command == 'acceptance':
         return _acceptance_command(arguments)
     if arguments.command in {'bridge-calc', 'generate-civil'}:
@@ -1435,8 +1456,6 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
         else:
             dxf_target = raw_target
 
-        import shutil
-
         will_run_delivery = (
             bool(arguments.run_native_delivery)
             if arguments.run_native_delivery is not None
@@ -1472,10 +1491,12 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
             delivery_evidence_path=arguments.delivery_evidence,
             run_native_delivery=eff_run_native,
             driver_preference=arguments.driver_preference,
-            plot_layouts=arguments.plot_layouts if arguments.plot_layouts else "auto",
+            plot_layouts=(arguments.plot_layouts[0] if arguments.plot_layouts in (["auto"], ["all"])
+                          else arguments.plot_layouts or "auto"),
             supersede_stale_acceptance=arguments.supersede_stale,
             output_report_path=arguments.output_report,
             delivery_output_dir=eff_delivery_dir,
+            editability_rules=arguments.editability_rules,
             visual_gate=bool(getattr(arguments, "visual_gate", False)),
             emit_redline_dxf_path=getattr(arguments, "emit_redline_dxf", None),
             emit_redline_png_path=getattr(arguments, "emit_redline_png", None),
@@ -1483,22 +1504,20 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
         )
         if eff_delivery_dir is not None and eff_delivery_dir.is_dir():
             report["delivery_output_dir"] = str(eff_delivery_dir)
-            deliv_ev_obj = (
-                (report.get("checks_by_id") or {})
-                .get("formal_dwg_pdf_delivery", {})
-                .get("evidence")
-            )
-            ev_path_str = deliv_ev_obj.get("evidence_path") if isinstance(deliv_ev_obj, dict) else None
-            ev_in_deliv = Path(str(ev_path_str)) if ev_path_str else (eff_delivery_dir / "delivery-evidence.json")
+            from .cad_drivers.delivery_evidence import publish_companion_evidence
+            binding = report.get("bound_artifacts", {}).get("delivery_evidence")
             if (
                 getattr(arguments, "delivery_output_dir", None) is None
                 and eff_delivery_dir != dxf_target.parent
-                and ev_in_deliv.is_file()
+                and binding and Path(binding["path"]).parent == eff_delivery_dir
+                and arguments.delivery_evidence is None
+                and "freshness" not in report["checks_by_id"]["formal_dwg_pdf_delivery"]["evidence"]
                 and os.access(dxf_target.parent, os.W_OK)
             ):
-                shutil.copy2(ev_in_deliv, dxf_target.parent / f"{dxf_target.stem}.delivery-evidence.json")
+                ev_in_deliv = Path(binding["path"])
+                publish_companion_evidence(ev_in_deliv, dxf_target.with_suffix(".delivery-evidence.json"), binding["sha256"])
                 if arguments.run_native_delivery is True:
-                    shutil.copy2(ev_in_deliv, dxf_target.parent / "delivery-evidence.json")
+                    publish_companion_evidence(ev_in_deliv, dxf_target.parent / "delivery-evidence.json", binding["sha256"])
         if arguments.record_regression_dir is not None and report["status"] == "failed":
             from .benchmark.regression_flywheel import export_acceptance_issue_to_regression_bundle
 

@@ -70,7 +70,8 @@ def _build_multi_sheet_dxf(path: Path) -> Path:
     msp = doc.modelspace()
     msp.add_lwpolyline([(0, 0), (120, 0), (120, 80), (0, 80)], close=True, dxfattribs={"layer": "OUTLINE"})
     msp.add_circle((60, 40), 15.0, dxfattribs={"layer": "OUTLINE"})
-    dim = msp.add_linear_dim(base=(60, -12), p1=(0, 0), p2=(120, 0), dxfattribs={"layer": "DIM"})
+    dim = msp.add_linear_dim(base=(60, -12), p1=(0, 0), p2=(120, 0),
+                             override={"dimlfac": 1}, dxfattribs={"layer": "DIM"})
     dim.render()
     doc.saveas(path)
     return path
@@ -431,6 +432,12 @@ def test_formal_dwg_and_multipage_pdf_delivery_evidence_chain_on_autocad_2023(tm
         return run_unified_acceptance(src_dxf, tier="delivery", delivery_evidence_path=path, run_native_delivery=False)
 
     assert reuse_cached_evidence(cached_report)["status"] == "passed"
+    wrong_page = json.loads(cached_report.read_text(encoding="utf-8"))
+    compared = wrong_page["checks"]["pdf_independent_replot_compare"]["comparison"]
+    compared["pages"][1]["status"] = "failed"
+    invalid_page = out_dir / "invalid-page.json"
+    invalid_page.write_text(json.dumps(wrong_page), encoding="utf-8")
+    assert reuse_cached_evidence(invalid_page)["status"] == "failed"
     incomplete = json.loads(cached_report.read_text(encoding="utf-8"))
     incomplete["checks"].pop("dwg_reopen_audit")
     incomplete_path = out_dir / "incomplete.json"
@@ -459,6 +466,8 @@ def test_formal_dwg_and_multipage_pdf_delivery_evidence_chain_on_autocad_2023(tm
 
     # 3. Mutating delivered PDF after `delivery-evidence.json` & `acceptance-report.json` were issued invalidates freshness!
     pub_pdf_path = Path(deliv_ev["bound_files"]["delivered_pdf"]["path"])
+    intact_pdf = pub_pdf_path.read_bytes()
+    assert verify_acceptance_report_freshness(out_dir / "acceptance-report.json")["fresh"]
     writer = PdfWriter()
     for p in PdfReader(pub_pdf_path).pages:
         writer.add_page(p)
@@ -481,7 +490,10 @@ def test_formal_dwg_and_multipage_pdf_delivery_evidence_chain_on_autocad_2023(tm
     assert acc_stale_deliv["status"] == "failed"
     assert acc_stale_deliv["checks_by_id"]["formal_dwg_pdf_delivery"]["status"] == "failed"
 
-    # And `verify_acceptance_report_freshness` also catches tampering of `src_dxf`
+    stale = verify_acceptance_report_freshness(out_dir / "acceptance-report.json")
+    assert not stale["fresh"] and "delivery_evidence:delivered_pdf:sha256_mismatch" in stale["mismatches"]
+    # Restore this temporary fixture first to isolate a change to the source alone.
+    pub_pdf_path.write_bytes(intact_pdf)
     fresh_before = verify_acceptance_report_freshness(out_dir / "acceptance-report.json")
     assert fresh_before["fresh"] is True
     mut_doc = ezdxf.readfile(src_dxf)

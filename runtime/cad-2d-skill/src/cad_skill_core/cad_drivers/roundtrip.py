@@ -6,17 +6,18 @@ from collections import Counter, OrderedDict
 import copy
 import hashlib
 import json
-from math import isclose
+from math import hypot, isclose, isfinite, ulp
 from pathlib import Path
 import re
 import threading
 from typing import Any
 
-from cad_skill_core.dxf_safety import read_dxf_readonly_cached
+from cad_skill_core.dxf_safety import BINARY_DXF_SENTINEL, read_dxf_private
 from cad_skill_core.revision.common import atomic_write_text, sha256_file
 
 from .models import DWGRoundTripIssue, DWGRoundTripReport
 
+EDIT_GEOMETRY_SCHEMA = "cad-edit-geometry/v1"
 _SYSTEM_LAYERS = frozenset({"0", "defpoints"})
 _BUILTIN_STYLES = frozenset({"standard", "annotative"})
 _BUILTIN_DIMSTYLES = frozenset({"standard", "iso-25", "annotative", "ezdxf"})
@@ -129,19 +130,140 @@ def _hatch_style_signature(entity) -> dict[str, Any]:
     }
 
 
+def _layer_states(doc) -> dict[str, dict[str, Any]]:
+    """Compare saved layer settings even when a plotter hides the same ink."""
+    # Layer 0 can own geometry directly and is inherited by block entities.
+    # Defpoints is intrinsically nonprinting in CAD regardless of its plot bit.
+    return {
+        str(layer.dxf.name).upper(): {
+            "name": str(layer.dxf.name),
+            "plottable": bool(layer.dxf.plot),
+            "off": bool(layer.is_off()),
+            "frozen": bool(layer.is_frozen()),
+            "locked": bool(layer.is_locked()),
+            "lineweight": int(layer.dxf.lineweight),
+            "color_aci": int(layer.color),
+            "true_color": layer.dxf.get("true_color"),
+            "linetype": str(layer.dxf.linetype).upper(),
+        }
+        for layer in doc.layers if str(layer.dxf.name).casefold() != "defpoints"
+    }
+
+
+def _layer_state_check(report: DWGRoundTripReport) -> dict[str, Any]:
+    """Compact, reusable proof for the native and open-source evidence files."""
+    before = report.before_summary["layer_states"]
+    after = report.after_summary["layer_states"]
+    return {
+        "source_layers": len(before),
+        "compared_layers": len(before.keys() & after.keys()),
+        "changes": [i.details for i in report.issues if i.code == "ROUNDTRIP_LAYER_STATE_CHANGED"],
+    }
+
+
+def _edit_geometry_check(report: DWGRoundTripReport) -> dict[str, Any]:
+    """Keep the compared units and both content digests in portable delivery evidence."""
+    before, after = report.before_summary, report.after_summary
+    return {
+        "schema": EDIT_GEOMETRY_SCHEMA,
+        "source_units": before["units"],
+        "readback_units": after["units"],
+        "source_digest": before["edit_geometry_digest"],
+        "readback_digest": after["edit_geometry_digest"],
+        "text_styles": {
+            "source_styles": len(before["used_text_styles"]),
+            "readback_styles": len(after["used_text_styles"]),
+            "changes": [i.details for i in report.issues if i.code == "ROUNDTRIP_TEXT_STYLE_CHANGED"],
+        },
+    }
+
+
+def _implicit_main_viewport(layout):
+    """Describe CAD's implicit paper view without adding anything to the drawing."""
+    from ezdxf.entities import Viewport
+
+    viewports = layout.viewports()
+    if not viewports or any(int(v.dxf.id) <= 1 for v in viewports):
+        return None
+    center, (width, height) = layout.default_viewport_config()
+    return Viewport.new(dxfattribs={
+        "id": 1, "status": 1, "flags": 557088, "layer": "0", "center": center,
+        "width": width, "height": height, "view_center_point": center, "view_height": height,
+    })
+
+
+def _paper_plot_setup(layout) -> dict[str, Any] | None:
+    """Compare effective page geometry, independent of plotter names and media labels."""
+    if not len(layout):
+        return None  # Unused default Layout1 can vary across CAD installations.
+    from cad_skill_core.rendering.vector_scene import resolve_layout_paper_setup_mm
+
+    dxf = layout.dxf
+    setup = resolve_layout_paper_setup_mm(layout.doc, layout.name)
+    if setup is None:
+        return None
+    setup.pop("paper_size_name", None)
+    setup["ps_window"] = [v or 0.0 for v in setup["ps_window"]]
+    for field in ("left_margin", "bottom_margin", "right_margin", "top_margin",
+                  "plot_origin_x_offset", "plot_origin_y_offset"):
+        setup[field] = round(float(dxf.get(field, 0.0)), 6) or 0.0
+    if setup["plot_type"] == 4:
+        for field in ("plot_window_x1", "plot_window_y1", "plot_window_x2", "plot_window_y2"):
+            setup[field] = round(float(dxf.get(field, 0.0)), 6) or 0.0
+    elif setup["plot_type"] == 3:
+        setup["plot_view_name"] = str(dxf.get("plot_view_name", "") or "").casefold()
+    return setup
+
+
+def _append_paper_setup(records, scope, setup) -> None:
+    if setup is not None:
+        records.append(json.dumps([scope, "PLOTSETTINGS", setup], sort_keys=True, separators=(",", ":")))
+
+
+def _paperspace_summary(layout, implicit) -> dict[str, Any]:
+    counts = Counter(e.dxftype() for e in layout if e.dxftype() != "VIEWPORT")
+    views = layout.viewports()
+    if implicit is not None:
+        views = [implicit, *views]
+    return {
+        "entity_counts": dict(sorted(counts.items())),
+        "implicit_main": implicit is not None,
+        "plot_setup": _paper_plot_setup(layout),
+        "viewports": sorted(
+            (_viewport_signature(vp) for vp in views),
+            key=lambda item: (item["center"][0], item["center"][1], item["width"], item["height"]),
+        ),
+    }
+
+
 def _viewport_signature(entity) -> dict[str, Any]:
     """Capture PaperSpace VIEWPORT clipping frame, model view height, and ON/OFF visibility state."""
+    from ezdxf.lldxf.const import VSF_VIEWPORT_ZOOM_LOCKING
+
     center = entity.dxf.get("center", (0.0, 0.0, 0.0))
     view_center = entity.dxf.get("view_center_point", (0.0, 0.0, 0.0))
     status_code = int(entity.dxf.get("status", 1))
     flags = int(entity.dxf.get("flags", 0))
+    floating = int(entity.dxf.id) > 1
+    height = float(entity.dxf.get("view_height", 0.0))
     frozen = sorted(str(lyr).upper() for lyr in getattr(entity, "frozen_layers", ()))
+    direction = entity.dxf.get("view_direction_vector", (0, 0, 1))
+    length = hypot(*direction) or 1.0
+    target = entity.dxf.get("view_target_point", (0, 0, 0))
+    twist = float(entity.dxf.get("view_twist_angle", 0.0))
     return {
         "center": [round(float(center[0]), 3), round(float(center[1]), 3)],
         "width": round(float(entity.dxf.get("width", 0.0)), 3),
         "height": round(float(entity.dxf.get("height", 0.0)), 3),
         "view_center": [round(float(view_center[0]), 3), round(float(view_center[1]), 3)],
-        "view_height": round(float(entity.dxf.get("view_height", 0.0)), 3),
+        "view_height": round(height, 3),
+        "view_direction": [round(float(v) / length, 9) or 0.0 for v in direction],
+        "view_target": [round(float(v), 6) or 0.0 for v in target],
+        "view_twist": round(twist % 360, 6) % 360 or 0.0,
+        "floating": floating,
+        "layer": str(entity.dxf.layer).upper(),
+        "zoom_locked": bool(flags & VSF_VIEWPORT_ZOOM_LOCKING),
+        "scale": float(entity.dxf.height) / height if floating and height > 0 else 0.0,
         "is_on": bool(status_code > 0 and not (flags & 0x20000)),
         "status_on": bool(status_code > 0),
         "flag_turned_off": bool(flags & 0x20000),
@@ -149,65 +271,228 @@ def _viewport_signature(entity) -> dict[str, Any]:
     }
 
 
-def _edit_geometry_digest(doc) -> str:
-    """Compare common editable geometry without relying on entity handles or serialization order."""
+def _dimension_display(dim, used_styles: set[str]) -> list[Any]:
+    """Compare how a dimension plots now and what regeneration will measure.
+
+    A DIMENSION can retain the same definition points and '<>' text while
+    either its effective style or the visible text in its *D block changes.
+    Compare effective values so an equivalent copied style remains valid.
+    """
+    style = dim.override()
+    block = dim.get_geometry_block()
+    # Regeneration and the cached label can use different text styles.
+    used_styles.add(str(style.get("dimtxsty") or "Standard").casefold())
+    if block is not None:
+        used_styles.update(e.dxf.style.casefold() for e in block if e.dxftype() in {"TEXT", "MTEXT"})
+    labels = sorted(
+        e.plain_text() for e in block if e.dxftype() in {"TEXT", "MTEXT"}
+    ) if block is not None else []
+    return [
+        round(float(style.get("dimlfac", 1.0)), 12),
+        round(float(style.get("dimrnd", 0.0)), 12),
+        int(style.get("dimdec", 2)), int(style.get("dimzin", 8)),
+        int(style.get("dimdsep", 44)), int(style.get("dimlunit", 2)),
+        style.get("dimpost", "") or "", labels,
+    ]
+
+
+def _edit_length(value: float) -> float:
+    """Keep the v1 six-decimal grid stable at decimal conversion midpoints."""
+    value = float(value)
+    if not value:
+        return 0.0
+    rounded = round(value, 6)
+    # A DWG writer can emit 127.2766875 for 127.27668750000001.
+    # Canonicalize only the immediate float neighbours of a half step.
+    # The absolute cap prevents large world coordinates widening the band.
+    if abs(value - rounded) >= 0.5e-6 - 1e-12:
+        midpoint = round(value, 7)
+        if abs(value - midpoint) <= min(4 * ulp(midpoint), 1e-12):
+            rounded = round(midpoint, 6)
+    return rounded or 0.0
+
+
+def _hatch_boundary_signature(hatch, point) -> list[Any]:
+    """Capture closed boundaries and association links independently of handles."""
+    from ezdxf.entities.boundary_paths import EdgeType
+
+    def edge_record(edge):
+        if edge.type == EdgeType.LINE:
+            return ("line", *sorted((point(edge.start), point(edge.end))))
+        if edge.type in (EdgeType.ARC, EdgeType.ELLIPSE):
+            axis = (_edit_length(edge.radius),) if edge.type == EdgeType.ARC else (
+                point(edge.major_axis), round(edge.ratio, 9),
+            )
+            return (edge.type.name, point(edge.center), axis,
+                    round(edge.start_angle, 6), round(edge.end_angle, 6), bool(edge.ccw))
+        if edge.type == EdgeType.SPLINE:
+            return ("spline", edge.degree, bool(edge.periodic), point(edge.knot_values),
+                    point(edge.weights), tuple(map(point, edge.control_points)), tuple(map(point, edge.fit_points)))
+        raise ValueError(f"Unsupported HATCH boundary edge: {edge.type}")
+
+    loops = []
+    for path in hatch.paths:
+        sources = []
+        for handle in path.source_boundary_objects:
+            source = hatch.doc.entitydb.get(handle)
+            if source is None or not source.is_alive:
+                sources.append(("missing",))
+            else:
+                sources.append((source.dxftype(), str(source.dxf.get("layer", "0")).casefold(),
+                                source.dxf.owner == hatch.dxf.owner, hatch.dxf.handle in source.get_reactors()))
+        if hasattr(path, "vertices"):
+            vertices = [point(v) for v in path.vertices]
+            # The first vertex of a closed loop can rotate during export.
+            edges = []
+            for a, b in zip(vertices, vertices[1:] + (vertices[:1] if path.is_closed else [])):
+                start, end, bulge = a[:2], b[:2], a[2] if len(a) > 2 else 0.0
+                if start > end:
+                    start, end, bulge = end, start, -bulge
+                edges.append((start, end, bulge or 0.0))
+            shape = ("polyline", bool(path.is_closed), sorted(edges))
+        else:
+            shape = ("edges", sorted(edge_record(edge) for edge in path.edges))
+        loops.append((shape, sorted(sources)))
+    dxf = hatch.dxf
+    pattern = None if dxf.solid_fill else [
+        round(float(dxf.pattern_scale), 9), round(float(dxf.pattern_angle) % 360, 6), bool(dxf.pattern_double),
+    ]
+    return [bool(dxf.associative), dxf.hatch_style, point(dxf.elevation), point(dxf.extrusion), pattern, sorted(loops)]
+
+
+def _used_text_styles(doc, names: set[str]) -> dict[str, dict[str, Any]]:
+    """Compare STYLE declarations without resolving or opening any referenced files."""
+    styles = {}
+    for entry in doc.styles:
+        dxf = entry.dxf
+        name = dxf.name.casefold()
+        if name in names:
+            styles[name] = {
+                "font": (dxf.font or "").strip().replace("\\", "/").casefold(),
+                "bigfont": (dxf.bigfont or "").strip().replace("\\", "/").casefold(),
+                "width": round(float(dxf.width), 6),
+                "height": round(float(dxf.height), 6),
+                "oblique": round(float(dxf.oblique), 6),
+                "generation_flags": int(dxf.generation_flags),
+            }
+    return styles
+
+
+def _edit_record_writer(records: list[str], used_styles: set[str]):
+    """Use the same handle-independent records in both structural audit paths."""
+    layer_names: dict[str, tuple[str, str]] = {}
 
     def point(coords):
-        return tuple(round(float(v), 6) or 0.0 for v in coords)
+        return tuple(_edit_length(v) for v in coords)
 
+    def angle(degrees):
+        return round(float(degrees) % 360, 6) % 360 or 0.0
+
+    def append(scope, scope_json, entity, kind, *, pre_mtext=None, pre_hsig=None):
+        dxf = entity.dxf
+        raw = dxf.__dict__
+        layer = str(raw.get("layer", "0") or "0")
+        if layer not in layer_names:
+            folded = layer.casefold()
+            layer_names[layer] = (folded, json.dumps(folded))
+        folded, layer_json = layer_names[layer]
+        # Bind explicit presentation overrides to their geometry, not just
+        # a count of hidden or heavy entities on the same layer.
+        weight = raw.get("lineweight", -1)
+        hidden = bool(raw.get("invisible"))
+        color, rgb = raw.get("color", 256), raw.get("true_color")
+        ltype = str(raw.get("linetype") or "BYLAYER").upper()
+        overrides = None
+        if hidden or weight != -1 or color != 256 or rgb is not None or ltype != "BYLAYER":
+            overrides = [hidden, weight, color, rgb, ltype]
+        if kind in {"TEXT", "MTEXT", "ATTDEF", "ATTRIB"}:
+            used_styles.add(dxf.style.casefold())
+        if kind == "LINE":
+            a, b = point(dxf.start), point(dxf.end)
+            if a > b:
+                a, b = b, a
+            if not overrides:
+                # Avoid one JSON encoder per line in large plans.
+                records.append(
+                    f'[{scope_json},"LINE",{layer_json},[[{a[0]},{a[1]},{a[2]}],[{b[0]},{b[1]},{b[2]}]]]'
+                )
+                return
+            geometry = [a, b]
+        elif kind in {"CIRCLE", "ARC"}:
+            geometry = [point(dxf.center), _edit_length(dxf.radius), point(dxf.extrusion)]
+            if kind == "ARC":
+                geometry.extend([angle(dxf.start_angle), angle(dxf.end_angle)])
+        elif kind == "LWPOLYLINE":
+            points = getattr(getattr(entity, "lwpoints", None), "values", None)
+            vertices = points.tolist() if hasattr(points, "tolist") else entity.get_points("xyseb")
+            geometry = [entity.closed, _edit_length(dxf.elevation), [point(v) for v in vertices],
+                        _edit_length(dxf.const_width), point(dxf.extrusion)]
+        elif kind == "INSERT":
+            used_styles.update(a.dxf.style.casefold() for a in entity.attribs)
+            geometry = [
+                dxf.name.casefold(), point(dxf.insert), angle(dxf.rotation), point((dxf.xscale, dxf.yscale, dxf.zscale)),
+                sorted((a.dxf.tag.casefold(), a.dxf.text, point(a.dxf.insert)) for a in entity.attribs),
+            ]
+        elif kind == "TEXT":
+            # Left-baseline text does not use its second alignment point. A
+            # converter may replace that unused coordinate with the origin.
+            aligned = dxf.halign or dxf.valign
+            geometry = [point(dxf.insert), dxf.text, _edit_length(dxf.height), angle(dxf.rotation),
+                        round(float(dxf.width), 6), dxf.halign, dxf.valign,
+                        point(dxf.align_point) if aligned and dxf.align_point is not None else None,
+                        round(float(dxf.oblique), 6), dxf.text_generation_flag, dxf.style.casefold()]
+        elif kind == "MTEXT":
+            text = entity.plain_text() if pre_mtext is None else pre_mtext
+            # Absent group 41 and zero both mean there is no wrapping width.
+            geometry = [point(dxf.insert), text, _edit_length(dxf.char_height),
+                        _edit_length(dxf.width or 0), dxf.attachment_point, angle(entity.get_rotation()),
+                        dxf.style.casefold()]
+            # Keep omitted and explicit defaults equivalent across DWG writers.
+            spacing = (round(float(dxf.line_spacing_factor), 6), int(dxf.line_spacing_style))
+            if spacing != (1.0, 1):
+                geometry.append(spacing)
+        elif kind == "DIMENSION":
+            geometry = [point(dxf.defpoint), dxf.get("text", "") or "<>", entity.dimtype]
+            geometry.append(_dimension_display(entity, used_styles))
+            for name in ("defpoint2", "defpoint3", "defpoint4", "text_midpoint"):
+                if dxf.hasattr(name):
+                    geometry.append(point(dxf.get(name)))
+        elif kind in _ACIS_ENTITY_TYPES:
+            info = _inspect_acis_entity(entity)
+            geometry = [info["has_geometry"], info["body_count"], info["vertex_count"]]
+        elif kind == "HATCH":
+            geometry = [pre_hsig if pre_hsig is not None else _hatch_style_signature(entity),
+                        _hatch_boundary_signature(entity, point)]
+        elif kind == "VIEWPORT":
+            geometry = [_viewport_signature(entity)]
+        else:
+            return
+        record = [scope, kind, folded, geometry]
+        if overrides:
+            record.append(overrides)
+        records.append(json.dumps(record, separators=(",", ":")))
+
+    return append
+
+
+def _edit_geometry_digest(doc, *, used_styles: set[str] | None = None) -> str:
+    """Compare common editable geometry without relying on handles or serialization order."""
     spaces = [(("layout", layout.name.casefold()), layout) for layout in doc.layouts]
     spaces.extend(
         (("block", block.name.casefold()), block)
         for block in doc.blocks if not block.name.startswith("*")
     )
-    records = []
+    records: list[str] = []
+    append = _edit_record_writer(records, used_styles if used_styles is not None else set())
     for scope, entities in spaces:
-        sc_prefix = json.dumps([scope[0], scope[1]], separators=(",", ":"))
+        scope_json = json.dumps(scope, separators=(",", ":"))
+        if scope[0] == "layout" and entities.is_any_paperspace:
+            _append_paper_setup(records, scope, _paper_plot_setup(entities))
+            implicit = _implicit_main_viewport(entities)
+            if implicit is not None:
+                append(scope, scope_json, implicit, "VIEWPORT")
         for entity in entities:
-            kind = entity.dxftype()
-            if kind == "LINE":
-                s_pt = entity.dxf.start
-                e_pt = entity.dxf.end
-                p1 = (round(float(s_pt.x), 6) or 0.0, round(float(s_pt.y), 6) or 0.0, round(float(s_pt.z), 6) or 0.0)
-                p2 = (round(float(e_pt.x), 6) or 0.0, round(float(e_pt.y), 6) or 0.0, round(float(e_pt.z), 6) or 0.0)
-                a_p, b_p = (p1, p2) if p1 <= p2 else (p2, p1)
-                lyr_cf = entity.dxf.layer.casefold()
-                lyr_js = f'"{lyr_cf}"' if ('"' not in lyr_cf and "\\" not in lyr_cf) else json.dumps(lyr_cf)
-                records.append(
-                    f'[{sc_prefix},"LINE",{lyr_js},[[{a_p[0]},{a_p[1]},{a_p[2]}],[{b_p[0]},{b_p[1]},{b_p[2]}]]]'
-                )
-                continue
-            elif kind in {"CIRCLE", "ARC"}:
-                geometry = [point(entity.dxf.center), round(entity.dxf.radius, 6), point(entity.dxf.extrusion)]
-                if kind == "ARC":
-                    geometry.extend([round(entity.dxf.start_angle % 360, 6), round(entity.dxf.end_angle % 360, 6)])
-            elif kind == "LWPOLYLINE":
-                geometry = [entity.closed, round(entity.dxf.elevation, 6), [point(v) for v in entity.get_points("xyseb")]]
-            elif kind == "INSERT":
-                geometry = [
-                    entity.dxf.name.casefold(), point(entity.dxf.insert), round(entity.dxf.rotation % 360, 6),
-                    point((entity.dxf.xscale, entity.dxf.yscale, entity.dxf.zscale)),
-                    sorted((a.dxf.tag.casefold(), a.dxf.text, point(a.dxf.insert)) for a in entity.attribs),
-                ]
-            elif kind == "TEXT":
-                geometry = [point(entity.dxf.insert), entity.dxf.text]
-            elif kind == "MTEXT":
-                geometry = [point(entity.dxf.insert), entity.plain_text()]
-            elif kind == "DIMENSION":
-                geometry = [point(entity.dxf.defpoint), entity.dxf.get("text", "") or "<>"]
-                for name in ("defpoint2", "defpoint3", "defpoint4"):
-                    if entity.dxf.hasattr(name):
-                        geometry.append(point(entity.dxf.get(name)))
-            elif kind in _ACIS_ENTITY_TYPES:
-                acis_info = _inspect_acis_entity(entity)
-                geometry = [acis_info["has_geometry"], acis_info["body_count"], acis_info["vertex_count"]]
-            elif kind == "HATCH":
-                geometry = [_hatch_style_signature(entity), len(entity.paths)]
-            elif kind == "VIEWPORT":
-                geometry = [_viewport_signature(entity)]
-            else:
-                continue
-            records.append(json.dumps([scope, kind, entity.dxf.layer.casefold(), geometry], separators=(",", ":")))
+            append(scope, scope_json, entity, entity.dxftype())
     return hashlib.sha256("\n".join(sorted(records)).encode()).hexdigest()
 
 
@@ -253,11 +538,48 @@ def _fast_msp_extents_mm(msp: Any) -> list[float] | None:
     return [round(min_x, 6), round(min_y, 6), round(max_x, 6), round(max_y, 6)]
 
 
+def _duplicate_handle_issue(path: Path) -> DWGRoundTripIssue | None:
+    """Check serialized identities before a DXF reader merges duplicate table records."""
+    from io import TextIOWrapper
+    from ezdxf.lldxf.tagger import ascii_tags_loader, binary_tags_loader
+
+    def raw_tags():
+        with path.open("rb") as stream:
+            binary = stream.read(len(BINARY_DXF_SENTINEL)) == BINARY_DXF_SENTINEL
+            stream.seek(0)
+            if binary:
+                yield from binary_tags_loader(stream.read())
+            else:
+                # Only ASCII record names and hexadecimal IDs are inspected.
+                with TextIOWrapper(stream, encoding="utf-8-sig", errors="surrogateescape") as text:
+                    yield from ascii_tags_loader(text)
+
+    seen: set[str] = set()
+    record = ""
+    for code, value in raw_tags():
+        if code == 0:
+            record = value.strip().upper()
+        elif code in (5, 105) and record and record != "SECTION":
+            # Skip $HANDSEED, DIMSTYLE arrow names (5), and reference tags.
+            if code != (105 if record == "DIMSTYLE" else 5):
+                continue
+            handle = value.strip().upper().lstrip("0") or "0"
+            if handle in seen:
+                return DWGRoundTripIssue(
+                    code="DXF_DUPLICATE_HANDLE", severity="error", category="audit",
+                    message=f"Repeated DXF handle {handle} on {record} in {path.name}",
+                    details={"handle": handle, "record": record},
+                )
+            seen.add(handle)
+            if record == "XRECORD":
+                record = ""  # Its arbitrary data is not a second record header.
+    return None
+
+
 def _summarize_dxf_structure(
     path: Path,
     compare_edit_geometry: bool,
     *,
-    doc: Any | None = None,
     file_sha256: str | None = None,
 ) -> tuple[dict[str, Any], list[DWGRoundTripIssue]]:
     from ezdxf import bbox
@@ -273,9 +595,16 @@ def _summarize_dxf_structure(
                 _SUMMARY_CACHE.move_to_end(cache_key if cache_key in _SUMMARY_CACHE else (f_sha, True))
                 return copy.deepcopy(hit[0]), list(hit[1])
 
-    doc = doc if doc is not None else read_dxf_readonly_cached(path)
+    # A supplied Drawing can be unsaved or belong to a different file. Never
+    # cache its audit under an on-disk digest. audit() also repairs in place.
+    duplicate = _duplicate_handle_issue(path)
+    doc = read_dxf_private(path)
+    if sha256_file(path) != f_sha:
+        raise ValueError("DXF changed while reading the round-trip drawing")
     audit = doc.audit()
     issues: list[DWGRoundTripIssue] = []
+    if duplicate is not None:
+        issues.append(duplicate)
     if audit.has_errors:
         issues.append(
             DWGRoundTripIssue(
@@ -348,15 +677,7 @@ def _summarize_dxf_structure(
             elif kind == "HATCH":
                 hatch_styles.append({"scope": f"layout:{lname.casefold()}", **_hatch_style_signature(ent)})
         if not is_model:
-            ps_counts = dict(sorted(Counter(e.dxftype() for e in layout if e.dxftype() != "VIEWPORT").items()))
-            vps = sorted(
-                (_viewport_signature(vp) for vp in layout.viewports()),
-                key=lambda item: (item["center"][0], item["center"][1], item["width"], item["height"]),
-            )
-            paperspace_layouts[lname] = {
-                "entity_counts": ps_counts,
-                "viewports": vps,
-            }
+            paperspace_layouts[lname] = _paperspace_summary(layout, _implicit_main_viewport(layout))
 
     for blk in doc.blocks:
         bname = str(blk.name)
@@ -374,6 +695,7 @@ def _summarize_dxf_structure(
         "dxf_version": doc.dxfversion,
         "units": int(doc.header.get("$INSUNITS", 0)),
         "layers": layers,
+        "layer_states": _layer_states(doc),
         "user_blocks": user_blocks,
         "layouts": layouts,
         "paperspace_layouts": paperspace_layouts,
@@ -387,7 +709,9 @@ def _summarize_dxf_structure(
         "visible_texts": visible_texts,
     }
     if compare_edit_geometry:
-        summary["edit_geometry_digest"] = _edit_geometry_digest(doc)
+        used_styles: set[str] = set()
+        summary["edit_geometry_digest"] = _edit_geometry_digest(doc, used_styles=used_styles)
+        summary["used_text_styles"] = _used_text_styles(doc, used_styles)
     if f_sha:
         with _SUMMARY_CACHE_LOCK:
             _SUMMARY_CACHE[cache_key] = (copy.deepcopy(summary), list(issues))
@@ -407,16 +731,31 @@ def verify_dxf_structural_equivalence(
     before_doc: Any | None = None,
     after_doc: Any | None = None,
 ) -> DWGRoundTripReport:
-    """Verify that layers, blocks, layouts, styles, entities, and extents survive DWG <-> DXF round-trip."""
+    """Verify saved drawings. Legacy document arguments remain accepted.
 
+    Only summaries bound to the file contents can bypass a private audit.
+    """
+
+    if not isfinite(bbox_tolerance_mm) or bbox_tolerance_mm < 0:
+        raise ValueError("Round-trip tolerance must be finite and nonnegative")
     before_resolved = Path(before_dxf).expanduser().resolve(strict=True)
     after_resolved = Path(after_dxf).expanduser().resolve(strict=True)
+    if output_report_path is not None:
+        from cad_skill_core.autocad.models import _reject_reparse_components
 
+        output = Path(output_report_path).expanduser()
+        _reject_reparse_components(output, "output_report_path")
+        if (output.resolve() in (before_resolved, after_resolved) or ":" in output.name
+                or output.suffix.casefold() in {".dxf", ".dwg", ".dwt", ".dws", ".dwf", ".dwfx", ".dgn", ".pdf", ".bak", ".sv$"}):
+            raise ValueError("Round-trip JSON report must be separate from drawings and plots")
+
+    before_sha = sha256_file(before_resolved)
+    after_sha = sha256_file(after_resolved)
     before_sum, before_issues = _summarize_dxf_structure(
-        before_resolved, compare_edit_geometry, doc=before_doc
+        before_resolved, compare_edit_geometry, file_sha256=before_sha
     )
     after_sum, after_issues = _summarize_dxf_structure(
-        after_resolved, compare_edit_geometry, doc=after_doc
+        after_resolved, compare_edit_geometry, file_sha256=after_sha
     )
     issues: list[DWGRoundTripIssue] = [*before_issues, *after_issues]
 
@@ -494,9 +833,22 @@ def verify_dxf_structural_equivalence(
                 details={"missing_layers": missing_layers},
             )
         )
+    before_states, after_states = before_sum["layer_states"], after_sum["layer_states"]
+    for key in sorted(before_states.keys() & after_states.keys()):
+        old, new = before_states[key], after_states[key]
+        changed = [field for field in old if field != "name" and old[field] != new[field]
+                   and (compare_edit_geometry or field not in {"color_aci", "linetype", "true_color"})]
+        if changed:
+            issues.append(DWGRoundTripIssue(
+                code="ROUNDTRIP_LAYER_STATE_CHANGED", severity="error", category="layers",
+                message=f"Layer {old['name']} changed: " + ", ".join(
+                    f"{field}={old[field]} -> {new[field]}" for field in changed
+                ),
+                details={"layer": old["name"], "fields": changed, "before": old, "after": new},
+            ))
     for lyr_key in sorted(set(b_layers) & set(a_layers)):
         b_l, a_l = b_layers[lyr_key], a_layers[lyr_key]
-        if b_l["color"] != a_l["color"] or b_l["linetype"] != a_l["linetype"]:
+        if not compare_edit_geometry and (b_l["color"] != a_l["color"] or b_l["linetype"] != a_l["linetype"]):
             issues.append(
                 DWGRoundTripIssue(
                     code="ROUNDTRIP_LAYER_STYLE_DRIFT",
@@ -534,6 +886,21 @@ def verify_dxf_structural_equivalence(
         )
 
     # 4. Text styles & DimStyles
+    if compare_edit_geometry:
+        old_styles = before_sum["used_text_styles"]
+        new_styles = after_sum["used_text_styles"]
+        for name in sorted(old_styles.keys() | new_styles.keys()):
+            old_style, new_style = old_styles.get(name), new_styles.get(name)
+            if old_style == new_style:
+                continue
+            fields = ["usage"] if old_style is None or new_style is None else [
+                k for k in old_style if old_style[k] != new_style[k]
+            ]
+            issues.append(DWGRoundTripIssue(
+                code="ROUNDTRIP_TEXT_STYLE_CHANGED", severity="error", category="styles",
+                message=f"Referenced text style {name!r} changed: {', '.join(fields)}",
+                details={"style": name, "fields": fields},
+            ))
     missing_styles = sorted(set(before_sum["text_styles"]) - set(after_sum["text_styles"]))
     missing_dimstyles = sorted(set(before_sum["dim_styles"]) - set(after_sum["dim_styles"]))
     if missing_styles or missing_dimstyles:
@@ -605,6 +972,17 @@ def verify_dxf_structural_equivalence(
     a_ps: dict[str, dict[str, Any]] = after_sum.get("paperspace_layouts", {})
     for lname in sorted(set(b_ps) & set(a_ps)):
         b_lay, a_lay = b_ps[lname], a_ps[lname]
+        b_setup, a_setup = b_lay["plot_setup"], a_lay["plot_setup"]
+        if b_setup != a_setup:
+            old, new = b_setup or {}, a_setup or {}
+            fields = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+            issues.append(DWGRoundTripIssue(
+                code="ROUNDTRIP_PAPERSPACE_SETUP_DRIFT",
+                severity="error",
+                category="layouts",
+                message=f"PaperSpace layout '{lname}' plot settings changed: {', '.join(fields)}",
+                details={"layout": lname, "fields": fields, "before": b_setup, "after": a_setup},
+            ))
         if b_lay["entity_counts"] != a_lay["entity_counts"]:
             issues.append(
                 DWGRoundTripIssue(
@@ -620,13 +998,25 @@ def verify_dxf_structural_equivalence(
             )
         b_vps = b_lay["viewports"]
         a_vps = a_lay["viewports"]
-        vp_mismatch = len(b_vps) != len(a_vps)
+        vp_mismatch = len(b_vps) != len(a_vps) or (a_lay["implicit_main"] and not b_lay["implicit_main"])
         if not vp_mismatch:
             for b_vp, a_vp in zip(b_vps, a_vps, strict=True):
                 if (
                     b_vp["status_on"] != a_vp["status_on"]
                     or b_vp["is_on"] != a_vp["is_on"]
                     or b_vp["frozen_layers"] != a_vp["frozen_layers"]
+                    or b_vp["floating"] != a_vp["floating"]
+                    or (b_vp["floating"] and (
+                        b_vp["layer"] != a_vp["layer"]
+                        or b_vp["zoom_locked"] != a_vp["zoom_locked"]
+                        or b_vp["view_direction"] != a_vp["view_direction"]
+                        or b_vp["view_target"] != a_vp["view_target"]
+                        or b_vp["view_twist"] != a_vp["view_twist"]
+                        or not isclose(b_vp["scale"], a_vp["scale"], rel_tol=1e-8)
+                        or any(abs(a - b) > bbox_tolerance_mm for a, b in zip(
+                            b_vp["view_center"], a_vp["view_center"], strict=True
+                        ))
+                    ))
                     or abs(b_vp["center"][0] - a_vp["center"][0]) > bbox_tolerance_mm
                     or abs(b_vp["center"][1] - a_vp["center"][1]) > bbox_tolerance_mm
                     or abs(b_vp["width"] - a_vp["width"]) > bbox_tolerance_mm
@@ -641,7 +1031,7 @@ def verify_dxf_structural_equivalence(
                     severity="error",
                     category="layouts",
                     message=(
-                        f"PaperSpace layout '{lname}' VIEWPORT visibility/clipping changed across round-trip: "
+                        f"PaperSpace layout '{lname}' VIEWPORT settings changed across round-trip: "
                         f"before={b_vps} vs after={a_vps}"
                     ),
                     details={"layout": lname, "before_viewports": b_vps, "after_viewports": a_vps},
@@ -714,6 +1104,8 @@ def verify_dxf_structural_equivalence(
         issues=tuple(issues),
     )
 
+    if sha256_file(before_resolved) != before_sha or sha256_file(after_resolved) != after_sha:
+        raise ValueError("DXF changed during round-trip verification")
     if output_report_path is not None:
         atomic_write_text(
             Path(output_report_path),

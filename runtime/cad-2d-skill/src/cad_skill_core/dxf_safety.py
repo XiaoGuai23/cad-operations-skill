@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
+import hashlib
 from math import isfinite
 from pathlib import Path
 import re
@@ -502,10 +503,11 @@ def inspect_dxf_safety_limits(
 
 _READONLY_DXF_CACHE_MAX = 16
 _READONLY_DXF_CACHE_LOCK = threading.Lock()
-_READONLY_DXF_CACHE: OrderedDict[tuple[str, int, int, int], Any] = OrderedDict()
+DXFContentKey = tuple[str, int, int, int, str]
+_READONLY_DXF_CACHE: OrderedDict[DXFContentKey, Any] = OrderedDict()
 _READONLY_PARSE_SCOPE: ContextVar[bool] = ContextVar("cad_readonly_dxf_parse_scope", default=False)
 _IN_READONLY_CACHE_FILL: ContextVar[bool] = ContextVar("cad_in_readonly_cache_fill", default=False)
-_SHARED_LEGACY_AUDIT_CACHE: ContextVar[dict[tuple[str, int, int, int], Any] | None] = ContextVar(
+_SHARED_LEGACY_AUDIT_CACHE: ContextVar[dict[DXFContentKey, Any] | None] = ContextVar(
     "cad_shared_legacy_audit_cache", default=None
 )
 
@@ -517,14 +519,80 @@ def dxf_file_stat_key(dxf_path: Path | str) -> tuple[Path, tuple[str, int, int, 
     return resolved, (str(resolved), int(st.st_size), int(st.st_mtime_ns), int(getattr(st, "st_ino", 0)))
 
 
-def read_dxf_readonly_cached(dxf_path: Path | str, *, _loader: Any = None) -> Any:
-    """Return a cached read-only `ezdxf` Drawing keyed by `(resolved_path, size, mtime_ns, ino)`.
+def dxf_file_content_key(dxf_path: Path | str, *, digest: str | None = None) -> tuple[Path, DXFContentKey]:
+    """Disambiguate same-size edits made with retained modification times."""
+    resolved, stat_key = dxf_file_stat_key(dxf_path)
+    if digest is None:
+        with resolved.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return resolved, (*stat_key, digest)
+
+
+_R12_UNICODE = re.compile(
+    r"(?<!\\)\\U\+([Dd][89AaBb][0-9A-Fa-f]{2})\\U\+([Dd][CcDdEeFf][0-9A-Fa-f]{2})"
+    r"|(?<!\\)\\U\+([0-9A-Fa-f]{4})"
+)
+
+
+def _printable_codepoint(match: re.Match[str]) -> str:
+    if match[3] is None:
+        code = 0x10000 + (int(match[1], 16) - 0xD800) * 1024 + int(match[2], 16) - 0xDC00
+    else:
+        code = int(match[3], 16)
+    # Do not turn literal escapes, controls or lone surrogates into DXF commands.
+    char = chr(code)
+    return char if code > 127 and char.isprintable() else match[0]
+
+
+def decode_r12_labels(doc: Any, *, copy_on_change: bool = False) -> Any:
+    """Decode legacy text on a fresh parse, before hashing geometry or caching it.
+
+    R12 files use the source code page plus UTF-16 escapes for additional
+    symbols. LibreDWG may return those symbols as Unicode after a round trip.
+    Leave the input bytes, escaped backslashes and modern DXF strings alone.
+    For a caller-owned document, copy only when a label must change. Reopening
+    the source file instead would discard the caller's unsaved edits.
+    """
+    if getattr(doc, "dxfversion", None) == "AC1009":
+        for entity in doc.entitydb.values():
+            if entity.dxftype() in {"TEXT", "ATTRIB", "ATTDEF"}:
+                raw = entity.dxf.get("text", "")
+                if raw and "\\U+" in raw:
+                    decoded = _R12_UNICODE.sub(_printable_codepoint, raw)
+                    if raw != decoded:
+                        if copy_on_change:
+                            from copy import deepcopy
+
+                            return decode_r12_labels(deepcopy(doc))
+                        entity.dxf.text = decoded
+    return doc
+
+
+def read_dxf_private(
+    path: Path, *, preserve_escapes: bool = False, copy_from_scope: bool = False,
+) -> Any:
+    """Read an isolated Drawing. Only a decoded inspection may reuse a scoped parse."""
+    import ezdxf
+
+    if copy_from_scope and not preserve_escapes and _READONLY_PARSE_SCOPE.get():
+        from copy import deepcopy
+
+        return deepcopy(read_dxf_readonly_cached(path))
+    # Explicit encoding bypasses the scoped readfile(path) cache shortcut.
+    doc = ezdxf.readfile(path, encoding=None)
+    return doc if preserve_escapes else decode_r12_labels(doc)
+
+
+def read_dxf_readonly_cached(
+    dxf_path: Path | str, *, _loader: Any = None, _expected_sha256: str | None = None,
+) -> Any:
+    """Return a read-only `ezdxf` Drawing bound to the file identity and SHA-256.
 
     Callers MUST treat the returned `Drawing` as read-only (never mutate entities/layers without restoring).
     """
     import ezdxf
 
-    resolved, cache_key = dxf_file_stat_key(dxf_path)
+    resolved, cache_key = dxf_file_content_key(dxf_path, digest=_expected_sha256)
     with _READONLY_DXF_CACHE_LOCK:
         cached = _READONLY_DXF_CACHE.get(cache_key)
         if cached is not None:
@@ -534,9 +602,11 @@ def read_dxf_readonly_cached(dxf_path: Path | str, *, _loader: Any = None) -> An
     loader_fn = _loader if _loader is not None else ezdxf.readfile
     tok_fill = _IN_READONLY_CACHE_FILL.set(True)
     try:
-        doc = loader_fn(resolved)
+        doc = decode_r12_labels(loader_fn(resolved))
     finally:
         _IN_READONLY_CACHE_FILL.reset(tok_fill)
+    if dxf_file_content_key(resolved)[1] != cache_key:
+        raise ValueError("DXF changed while parsing the read-only drawing")
     with _READONLY_DXF_CACHE_LOCK:
         _READONLY_DXF_CACHE[cache_key] = doc
         _READONLY_DXF_CACHE.move_to_end(cache_key)
@@ -572,7 +642,6 @@ def _ensure_readonly_ezdxf_proxies_installed() -> None:
     import ezdxf as real_ezdxf
 
     target_mod_names = (
-        "cad_skill_core.revision.workflow",
         "cad_skill_core.inspection.rubric_scorer",
         "cad_skill_core.inspection.legacy_audit",
         "cad_skill_core.cad_drivers.libredwg",
@@ -597,7 +666,7 @@ _SAVED_EZDXF_READFILE: Any = None
 
 
 @contextmanager
-def readonly_dxf_parse_scope() -> Iterator[dict[tuple[str, int, int, int], Any]]:
+def readonly_dxf_parse_scope() -> Iterator[dict[DXFContentKey, Any]]:
     """ContextVar-isolated scope in which read-only DXF inspection modules share a single `ezdxf.readfile` parse."""
     global _SCOPE_RF_REFCOUNT, _SAVED_EZDXF_READFILE
     import ezdxf as real_ezdxf
@@ -660,4 +729,4 @@ def safe_readfile(
     )
     if _READONLY_PARSE_SCOPE.get():
         return read_dxf_readonly_cached(resolved)
-    return ezdxf.readfile(resolved)
+    return decode_r12_labels(ezdxf.readfile(resolved))

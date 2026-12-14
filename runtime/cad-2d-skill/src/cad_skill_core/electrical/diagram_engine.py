@@ -14,13 +14,14 @@ import math
 import os
 import tempfile
 import time
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 
 try:
     import ezdxf  # type: ignore
@@ -47,6 +48,11 @@ else:
 MM_TO_PT = 72.0 / 25.4
 DOUBLE_BUS_GAP = 6.0
 ONE_AND_HALF_GAP = 24.0
+# Distance from a symbol's centre to its outer WIRE port at unit scale.
+_DISCONNECTOR_HALF_SPAN = 6.0
+_BREAKER_HALF_SPAN = 5.5
+_EARTHING_MIN_PITCH_MM = 13.0
+_TERMINAL_MAX_SCALE = 0.76
 
 
 @dataclass(slots=True)
@@ -157,44 +163,48 @@ def draw_ground(d: Diagram, x: float, y: float, s: float = 1.0, downward: bool =
 
 
 def draw_disconnector(d: Diagram, x: float, y: float, orientation: str = "vertical", s: float = 1.0):
-    # Open knife contact; port-to-port length is 12*s (ports at y +/- 6*s or x +/- 6*s).
+    half_span = _DISCONNECTOR_HALF_SPAN * s
     if orientation == "vertical":
-        d.line(x, y + 6 * s, x, y + 2.2 * s, "WIRE")
-        d.line(x, y - 6 * s, x, y - 2.2 * s, "WIRE")
+        d.line(x, y + half_span, x, y + 2.2 * s, "WIRE")
+        d.line(x, y - half_span, x, y - 2.2 * s, "WIRE")
         d.line(x - 1.8 * s, y + 2.2 * s, x + 1.8 * s, y + 2.2 * s, "EQUIP")
         d.line(x - 1.8 * s, y - 2.2 * s, x + 1.8 * s, y - 2.2 * s, "EQUIP")
         d.line(x, y + 2.2 * s, x + 4.2 * s, y - 1.8 * s, "EQUIP")
     else:
-        d.line(x - 6 * s, y, x - 2.2 * s, y, "WIRE")
-        d.line(x + 6 * s, y, x + 2.2 * s, y, "WIRE")
+        d.line(x - half_span, y, x - 2.2 * s, y, "WIRE")
+        d.line(x + half_span, y, x + 2.2 * s, y, "WIRE")
         d.line(x - 2.2 * s, y - 1.8 * s, x - 2.2 * s, y + 1.8 * s, "EQUIP")
         d.line(x + 2.2 * s, y - 1.8 * s, x + 2.2 * s, y + 1.8 * s, "EQUIP")
         d.line(x - 2.2 * s, y, x + 1.8 * s, y + 4.2 * s, "EQUIP")
 
 
 def draw_breaker(d: Diagram, x: float, y: float, orientation: str = "vertical", s: float = 1.0):
-    # Simplified circuit breaker: port-to-port length is 11*s (ports at y +/- 5.5*s or x +/- 5.5*s).
+    half_span = _BREAKER_HALF_SPAN * s
     if orientation == "vertical":
-        d.line(x, y + 5.5 * s, x, y + 1.8 * s, "WIRE")
-        d.line(x, y - 5.5 * s, x, y - 1.8 * s, "WIRE")
+        d.line(x, y + half_span, x, y + 1.8 * s, "WIRE")
+        d.line(x, y - half_span, x, y - 1.8 * s, "WIRE")
         d.line(x - 1.5 * s, y - 1.5 * s, x + 1.5 * s, y + 1.5 * s, "EQUIP")
         d.line(x - 1.5 * s, y + 1.5 * s, x + 1.5 * s, y - 1.5 * s, "EQUIP")
     else:
-        d.line(x - 5.5 * s, y, x - 1.8 * s, y, "WIRE")
-        d.line(x + 5.5 * s, y, x + 1.8 * s, y, "WIRE")
+        d.line(x - half_span, y, x - 1.8 * s, y, "WIRE")
+        d.line(x + half_span, y, x + 1.8 * s, y, "WIRE")
         d.line(x - 1.5 * s, y - 1.5 * s, x + 1.5 * s, y + 1.5 * s, "EQUIP")
         d.line(x - 1.5 * s, y + 1.5 * s, x + 1.5 * s, y - 1.5 * s, "EQUIP")
 
 
-def draw_earthing_switch(d: Diagram, x: float, y: float, side: str = "right", s: float = 1.0):
+def draw_earthing_switch(d: Diagram, x: float, y: float, side: str = "right", s: float = 1.0,
+                         *, lead_extension: float = 0.0):
     sign = 1 if side == "right" else -1
-    d.line(x, y, x + sign * 5 * s, y, "EQUIP")
-    d.line(x + sign * 5 * s, y, x + sign * 8.5 * s, y - 4 * s, "EQUIP")
-    d.line(x + sign * 8.5 * s, y - 4 * s, x + sign * 8.5 * s, y - 9 * s, "EQUIP")
-    draw_ground(d, x + sign * 8.5 * s, y - 9 * s, s=0.75 * s)
+    hinge = x + sign * (5 * s + lead_extension)
+    stem = x + sign * (8.5 * s + lead_extension)
+    d.line(x, y, hinge, y, "EQUIP")
+    d.line(hinge, y, stem, y - 4 * s, "EQUIP")
+    d.line(stem, y - 4 * s, stem, y - 9 * s, "EQUIP")
+    draw_ground(d, stem, y - 9 * s, s=0.75 * s)
 
 
-def draw_transformer(d: Diagram, x: float, y: float, label: str = "主变", s: float = 1.0):
+def draw_transformer(d: Diagram, x: float, y: float, label: str = "主变", s: float = 1.0,
+                     *, label_right: Optional[float] = None):
     # Terminal ports at y +/- 3.2 * r = y +/- 17.6 * s.
     r = 5.5 * s
     d.circle(x, y + r * 0.85, r, "EQUIP")
@@ -205,7 +215,11 @@ def draw_transformer(d: Diagram, x: float, y: float, label: str = "主变", s: f
     # winding marks
     d.line(x - 2.8 * s, y + r * 0.85, x + 2.8 * s, y + r * 0.85, "EQUIP")
     d.line(x - 2.8 * s, y - r * 0.85, x + 2.8 * s, y - r * 0.85, "EQUIP")
-    d.text(label, x + 9.5 * s, y + 1.5 * s, 3.1 * s, align="left")
+    label_x = x + 9.5 * s
+    size = 3.1 * s
+    if label_right is not None:
+        size = _fit_compact_caption(label, size, label_right - label_x)
+    d.text(label, label_x, y + 1.5 * s, size, align="left")
 
 
 def _draw_vertical_wire_with_jumpers(
@@ -316,6 +330,16 @@ def _vis_units(text: str) -> float:
     return sum(0.95 if ord(ch) >= 0x2E80 else (0.35 if ch in " .,:;|!il1-'()" else 0.58) for ch in str(text))
 
 
+def _cap_advance_units(text: str) -> float:
+    """Conservative cell widths per DXF cap-height for horizontal labels."""
+    return sum(
+        1.45 if ord(ch) >= 0x2E80 or ch in "MW@" else
+        0.48 if ch in " .,:;|!il-'()/" else
+        1.05 if ch.isupper() or ord(ch) > 127 else 0.8
+        for ch in text
+    )
+
+
 def _resolve_titleblock_geometry(width: float, height: float) -> Tuple[float, float, float, float]:
     """Return `(tb_x0, tb_y0, tb_w, tb_h)` adapting gracefully to compact non-standard sheets (e.g. `210x210`)."""
     if width >= 285.0 and height >= 200.0:
@@ -331,6 +355,16 @@ def _resolve_titleblock_geometry(width: float, height: float) -> Tuple[float, fl
     return tb_x0, tb_y0, tb_w, tb_h
 
 
+_COMPACT_CAPTION_HEIGHT = 1.8
+
+
+def _fit_compact_caption(label: str, size: float, available_mm: float) -> float:
+    """Use spare width for small captions without scaling their equipment."""
+    if size < 1.5 and _COMPACT_CAPTION_HEIGHT * _cap_advance_units(label) <= available_mm:
+        return _COMPACT_CAPTION_HEIGHT
+    return size
+
+
 def _place_bay_terminal_label(
     d: Diagram,
     x: float,
@@ -341,7 +375,9 @@ def _place_bay_terminal_label(
     s: float,
     pitch_mm: float = 40.0,
 ) -> None:
-    vis_u = max(1.2, _vis_units(label))
+    # Rotating a DXF TEXT does not change the font's advance per cap height.
+    # Reserve its full length between the tip and the inner sheet border.
+    vis_u = max(1.2, _cap_advance_units(label))
     use_vertical = (pitch_mm < 15.0) or ((0.84 * pitch_mm) / vis_u < 1.32)
     if use_vertical:
         max_w_sz = max(0.50, 0.44 * pitch_mm)
@@ -367,6 +403,8 @@ def _place_bay_terminal_label(
     else:
         lbl_sz = min(3.1 * s, max(1.20, (0.84 * pitch_mm) / vis_u))
         avail_edge = (d.height - 18.8 - end_y) if up else (end_y - 18.8)
+        if 0.62 * avail_edge >= _COMPACT_CAPTION_HEIGHT:
+            lbl_sz = _fit_compact_caption(label, lbl_sz, 0.84 * pitch_mm)
         if avail_edge > 1.5:
             lbl_sz = min(lbl_sz, max(0.65, 0.62 * avail_edge))
         half_w = 0.52 * vis_u * lbl_sz
@@ -378,15 +416,28 @@ def _place_bay_terminal_label(
             offset_y = min(max(3.6, 8.0 * s), max(1.4, avail_edge - 0.65 * lbl_sz))
             cy = end_y - offset_y
         cy = min(d.height - 18.6 - 0.60 * lbl_sz, max(18.6 + 0.60 * lbl_sz, cy))
+        if (cy - end_y if up else end_y - cy) < 0.6 * lbl_sz + 0.35:
+            # A short margin can clamp the caption back onto the feeder arrow.
+            # Keep its height and place it beside the tip in the same bay.
+            inset = 2.8 * s + 0.6 + 0.7 * vis_u * lbl_sz
+            for offset in (inset, -inset):
+                candidate = x + offset
+                if (18.8 + half_w <= candidate <= d.width - 18.8 - half_w
+                        and inset + half_w < 0.5 * pitch_mm):
+                    clamped_x = candidate
+                    break
         d.text(label, clamped_x, cy, round(lbl_sz, 3))
 
 
 def draw_pt(d: Diagram, x: float, y_port: float, label: str = "PT", s: float = 1.0, downward: bool = True, *, pitch_mm: float = 40.0):
     dirn = -1 if downward else 1
     y = y_port + dirn * 18 * s
-    d.line(x, y_port, x, y + dirn * 2 * s, "WIRE")
-    draw_disconnector(d, x, y + dirn * 7 * s, "vertical", s=0.8 * s)
-    d.line(x, y + dirn * 12 * s, x, y + dirn * 18 * s, "WIRE")
+    disc_y = y + dirn * 7 * s
+    disc_scale = 0.8 * s
+    port_offset = dirn * _DISCONNECTOR_HALF_SPAN * disc_scale
+    d.line(x, y_port, x, disc_y - port_offset, "WIRE")
+    draw_disconnector(d, x, disc_y, "vertical", s=disc_scale)
+    d.line(x, disc_y + port_offset, x, y + dirn * 18 * s, "WIRE")
     d.circle(x - 3.4 * s, y + dirn * 22 * s, 3.4 * s, "EQUIP")
     d.circle(x + 3.4 * s, y + dirn * 22 * s, 3.4 * s, "EQUIP")
     d.circle(x, y + dirn * 26.5 * s, 3.4 * s, "EQUIP")
@@ -394,7 +445,12 @@ def draw_pt(d: Diagram, x: float, y_port: float, label: str = "PT", s: float = 1
     draw_ground(d, x, y + dirn * 36.5 * s, s=0.75 * s, downward=downward)
     vis_u = max(1.0, _vis_units(label))
     lbl_sz = max(0.95, min(2.9 * s, max(1.15, (0.85 * pitch_mm) / vis_u)))
-    ty = min(d.height - 18.8 - 0.6 * lbl_sz, max(18.8 + 0.6 * lbl_sz, y + dirn * 44 * s))
+    # At small device scales, keep the text clear of the three ground bars.
+    center_y = y + dirn * 44 * s
+    margin = 18.8 + 0.6 * _COMPACT_CAPTION_HEIGHT
+    if s >= 0.5 and margin <= center_y <= d.height - margin:
+        lbl_sz = _fit_compact_caption(label, lbl_sz, 0.85 * pitch_mm)
+    ty = min(d.height - 18.8 - 0.6 * lbl_sz, max(18.8 + 0.6 * lbl_sz, center_y))
     d.text(label, x, ty, round(lbl_sz, 3))
 
 
@@ -475,16 +531,25 @@ def draw_vertical_bay(
     up = direction == "up"
     dirn = 1 if up else -1
     s_eff = min(s, max(0.28, pitch_mm / 13.5)) if pitch_mm < 13.0 else s
-    reach_mul = 47.5 if pitch_mm < 15.0 else 54.0
+    # On very close centres a compact lead places the arrow wing alongside
+    # the adjacent disconnect. Keep the full lead for those narrow bays.
+    reach_mul = 47.5 if 4.1 <= pitch_mm < 15.0 else 54.0
     end_y = y_port + dirn * reach_mul * s_eff
     d.line(x, y_port, x, y_port + dirn * 8.5 * s_eff, "WIRE")
     draw_disconnector(d, x, y_port + dirn * 13 * s_eff, "vertical", s=0.75 * s_eff)
-    if with_ground and pitch_mm >= 13.0:
+    if with_ground and pitch_mm >= _EARTHING_MIN_PITCH_MM:
         es_s = min(0.65 * s_eff, max(0.45 * s_eff, (0.38 * pitch_mm) / 10.8))
-        draw_earthing_switch(d, x, y_port + dirn * 18 * s_eff, side="right", s=es_s)
-    d.line(x, y_port + dirn * 17.5 * s_eff, x, y_port + dirn * 21.8 * s_eff, "WIRE")
-    draw_breaker(d, x, y_port + dirn * 26 * s_eff, "vertical", s=0.75 * s_eff)
-    d.line(x, y_port + dirn * 30.2 * s_eff, x, y_port + dirn * 34.5 * s_eff, "WIRE")
+        # In a down-going bay the ground bars point towards the breaker.
+        # Extend only the lead so the two symbols remain individually identifiable.
+        gap = (8.5 - 3 * 0.75) * es_s - 1.5 * 0.75 * s_eff
+        draw_earthing_switch(d, x, y_port + dirn * 18 * s_eff, side="right", s=es_s,
+                             lead_extension=0.0 if up else max(0.0, 2.28 - gap))
+    breaker_y = y_port + dirn * 26 * s_eff
+    breaker_scale = 0.75 * s_eff
+    port_offset = dirn * _BREAKER_HALF_SPAN * breaker_scale
+    d.line(x, y_port + dirn * 17.5 * s_eff, x, breaker_y - port_offset, "WIRE")
+    draw_breaker(d, x, breaker_y, "vertical", s=breaker_scale)
+    d.line(x, breaker_y + port_offset, x, y_port + dirn * 34.5 * s_eff, "WIRE")
     draw_disconnector(d, x, y_port + dirn * 39 * s_eff, "vertical", s=0.75 * s_eff)
     d.line(x, y_port + dirn * 43.5 * s_eff, x, end_y, "WIRE")
     # terminal arrow
@@ -508,12 +573,16 @@ def _place_horiz_feeder_label(
     s: float,
     base_factor: float = 3.2,
 ) -> None:
-    vis_u = max(1.2, _vis_units(label))
+    # The text height in a DXF is a capital height. A full-width glyph needs
+    # more space than one such unit at the left and right frame edges.
+    vis_u = max(1.2, _vis_units(label), _cap_advance_units(label))
     tb_x0, tb_y0, _tb_w, tb_h = _resolve_titleblock_geometry(d.width, d.height)
     tb_y1 = tb_y0 + tb_h
     right_bound = (tb_x0 - 2.0) if (not left and y < tb_y1 + 2.5) else (d.width - 19.2)
     left_bound = 19.2
-    anchor_x = (end_x + 6.0 * s) if left else (end_x - 6.0 * s)
+    # Align the nearest edge above the first quarter of the arrow wing.
+    # This leaves room for descenders without lifting text into the next bay.
+    anchor_x = end_x + (1.5 if left else -1.5) * s
     avail_outward = (anchor_x - left_bound) if left else (right_bound - anchor_x)
     raw_sz = base_factor * s
     if vis_u * raw_sz <= avail_outward:
@@ -543,9 +612,12 @@ def draw_horizontal_feeder(
         draw_junction(d, x_bus, y, r=0.7 * s)
     d.line(x_bus, y, x_bus + sign * 17.5 * s, y, "WIRE")
     draw_disconnector(d, x_bus + sign * 22 * s, y, "horizontal", s=0.75 * s)
-    d.line(x_bus + sign * 26.5 * s, y, x_bus + sign * 30.2 * s, y, "WIRE")
-    draw_breaker(d, x_bus + sign * 34 * s, y, "horizontal", s=0.7 * s)
-    d.line(x_bus + sign * 37.8 * s, y, x_bus + sign * 42.5 * s, y, "WIRE")
+    breaker_x = x_bus + sign * 34 * s
+    breaker_scale = 0.7 * s
+    port_offset = sign * _BREAKER_HALF_SPAN * breaker_scale
+    d.line(x_bus + sign * 26.5 * s, y, breaker_x - port_offset, y, "WIRE")
+    draw_breaker(d, breaker_x, y, "horizontal", s=breaker_scale)
+    d.line(breaker_x + port_offset, y, x_bus + sign * 42.5 * s, y, "WIRE")
     draw_disconnector(d, x_bus + sign * 47 * s, y, "horizontal", s=0.75 * s)
     end_x = x_bus + sign * 60 * s
     d.line(x_bus + sign * 51.5 * s, y, end_x, y, "WIRE")
@@ -926,6 +998,16 @@ def _draw_disconnector_only_bay(
     _place_bay_terminal_label(d, x, end_y, label, up=up, s=s, pitch_mm=pitch_mm)
 
 
+def _terminal_bus_clearance(level: Mapping[str, Any]) -> float:
+    """Reserve the lower leads of a full-size terminal branch above the title block."""
+    # With scale capped at 0.76 a branch needs 58.2 mm, plus the selector
+    # below a double bus. A three-breaker string uses a shorter HV branch.
+    topology = normalize_bus_topology(str(level.get("bus", "单母线")))
+    if topology is BusTopology.ONE_AND_HALF:
+        return 57.0
+    return 69.0 if topology is BusTopology.DOUBLE else 62.0
+
+
 def _compute_level_y_buses(
     total: int,
     height: float,
@@ -942,9 +1024,14 @@ def _compute_level_y_buses(
         if bot_orient not in ("left", "right", "up"):
             bot_f_labels = _normalize_circuit_labels(bot_lvl.get("feeders"), "出线", field_name="feeders")
             if bot_f_labels:
-                bot_max_vis_u = max(_vis_units(lb) for lb in bot_f_labels)
+                bot_max_vis_u = max(_cap_advance_units(lb) for lb in bot_f_labels)
 
     if total <= 1:
+        if width < 360.0 and levels and levels[0].get("transformers"):
+            top_offset = _bus_top_offset(str(levels[0].get("bus", "单母线")))
+            lower = tb_y1 + _terminal_bus_clearance(levels[0])
+            if lower <= height - 20.5 - top_offset - 36.0:
+                return [max(lower, height * 0.55)]
         if height < 260.0 and levels and _is_one_and_half_bus(str(levels[0].get("bus", "单母线"))):
             return [round(max(44.0, height * 0.50 - 12.0), 2)]
         return [height * 0.55]
@@ -986,7 +1073,10 @@ def _compute_level_y_buses(
     y_top = max(60.0, height - 48.0)
     y_bot = min(52.0, height * 0.22)
     if bot_max_vis_u > 9.0 and height >= 190.0:
-        y_bot = max(y_bot, min(54.0, 46.5 + 0.60 * (bot_max_vis_u - 9.0)))
+        # Reserve a legible terminal band in the available space below the
+        # last bus, leaving at least 42 mm for each transformer link above.
+        required = 20.5 + 49.0 * 0.36 + 1.0 + 1.5 * bot_max_vis_u
+        y_bot = max(y_bot, min(y_top - 84.0, required))
     y_mid = 0.5 * (y_top + y_bot)
     return [round(y_top, 2), round(y_mid, 2), round(y_bot, 2)][:total]
 
@@ -1026,7 +1116,8 @@ def _level_bus_sections(
         else:
             x1 = (50.0 if narrow_sheet else 64.0) if (orient == "left" or both_horiz_ends) else base_x1
             x2 = (d.width - (50.0 if narrow_sheet else 64.0)) if (orient == "right" or both_horiz_ends) else (d.width - base_x1)
-            if idx == total - 1 and orient not in ("left", "right"):
+            above_title = total == 1 and level.get("transformers") and yb >= tb_y1 + _terminal_bus_clearance(level)
+            if idx == total - 1 and not above_title and orient not in ("left", "right"):
                 if tb_x0 - 8.0 >= x1 + 42.0:
                     x2 = min(x2, tb_x0 - 8.0)
     else:
@@ -1041,6 +1132,15 @@ def _level_bus_sections(
     span_tot = x2 - x1
     if _is_split_bus(bus):
         gap = min(11.0, max(6.0, span_tot * 0.10)) if span_tot < 120.0 else 11.0
+        if total > 1 and idx == total - 1 and orient in ("", "down"):
+            # A section needs space for the incoming transformer and its
+            # outgoing taps. Use free sheet width before reducing their pitch.
+            required = 4.1 * ((n_feeders + 1) // 2 + 2)
+            shortage = 2 * (required + gap) - span_tot
+            if shortage > 0:
+                x1 = min(x1, max(24.0, x1 - shortage))
+                x2 = max(x2, min(tb_x0 - 4.0, x1 + 2 * (required + gap)))
+                gap = min(gap, max(6.5, (x2 - x1) / 2 - required))
         mid = (x1 + x2) / 2.0
         return x1, x2, [(x1, mid - gap), (mid + gap, x2)]
     if _is_bridge_bus(bus):
@@ -1079,6 +1179,43 @@ def _distribute_positions(sections: List[Tuple[float, float]], count: int) -> Tu
     return positions, min_pitch
 
 
+def _space_section_bays(
+    section: Tuple[float, float], bays: List[float], incoming: Sequence[float], feeder_count: int,
+) -> List[float]:
+    """Keep taps on this section and preserve feeder order around fixed transformer connections."""
+    left, right = section
+    # The feeder prefix precedes assigned PT and reactive-device positions.
+    # A PT at the transformer does not require moving a feeder elsewhere.
+    feeders, devices = bays[:feeder_count], bays[feeder_count:]
+    if devices:
+        right = devices[0]
+    taps = sorted(x for x in incoming if left < x < right)
+    if not any(abs(x - tap) < 4.0 for x in feeders for tap in taps):
+        return bays
+    # Keep a full-size row at its original pitch wherever possible. Dividing
+    # a wide row at a central tap can otherwise drop the entire row below
+    # the pitch that accommodates earthing switches.
+    if len(feeders) >= 2 and feeders[1] - feeders[0] >= _EARTHING_MIN_PITCH_MM:
+        offsets = {tap - x + side for x in feeders for tap in taps if abs(x - tap) < 4.0
+                   for side in (-4.1, 4.1)}
+        limit = right - (_EARTHING_MIN_PITCH_MM if devices else 4.0)
+        for delta in sorted(offsets, key=lambda v: (abs(v), v)):
+            shifted = [x + delta for x in feeders]
+            if left + 4.0 <= shifted[0] and shifted[-1] <= limit and all(
+                abs(x - tap) >= 4.0 for x in shifted for tap in taps
+            ):
+                return shifted + devices
+    edges = [left, *taps, right]
+    widths = [b - a for a, b in zip(edges, edges[1:])]
+    counts = [0] * len(widths)
+    # Each occupied span has one more interval than feeders. Prefer the
+    # largest remaining pitch, including the two ends of the bus section.
+    for _ in feeders:
+        slot = max(range(len(widths)), key=lambda i: widths[i] / (counts[i] + 2))
+        counts[slot] += 1
+    return [edges[i] + widths[i] * j / (n + 1) for i, n in enumerate(counts) for j in range(1, n + 1)] + devices
+
+
 def _distribute_positions_balanced(sections: List[Tuple[float, float]], count: int) -> Tuple[List[float], float]:
     """Distribute `count` circuits evenly by COUNT across bus `sections` (`[1, 1]`, `[2, 1]`, `[2, 2]`, etc.)."""
     if count <= 0 or not sections:
@@ -1108,10 +1245,12 @@ def draw_title_block(d: Diagram, spec: Dict[str, Any]):
     d.rect(x0, y0, w, h, "TITLE", width=0.8)
     y_r1 = 18.0 * ky
     y_r2 = 32.0 * ky
-    d.line(x0, y0 + y_r1, x0 + w, y0 + y_r1, "TITLE", width=0.3)
-    d.line(x0, y0 + y_r2, x0 + w, y0 + y_r2, "TITLE", width=0.3)
     left_w = min(70.0 * kx, 0.54 * w)
     right_w = w - left_w
+    # The drawing number belongs to the right panel. The four rows on the
+    # left already have their own dividers at 8, 16 and 24 drawing units.
+    d.line(x0 + left_w, y0 + y_r1, x0 + w, y0 + y_r1, "TITLE", width=0.3)
+    d.line(x0, y0 + y_r2, x0 + w, y0 + y_r2, "TITLE", width=0.3)
     d.line(x0 + left_w, y0, x0 + left_w, y0 + y_r2, "TITLE", width=0.3)
     for yy_raw in (8.0, 16.0, 24.0):
         d.line(x0, y0 + yy_raw * ky, x0 + left_w, y0 + yy_raw * ky, "TITLE", width=0.25)
@@ -1121,14 +1260,14 @@ def draw_title_block(d: Diagram, spec: Dict[str, Any]):
     d.line(x0 + c1, y0, x0 + c1, y0 + y_r2, "TITLE", width=0.25)
     d.line(x0 + c2, y0, x0 + c2, y0 + y_r2, "TITLE", width=0.25)
     d.line(x0 + c3, y0, x0 + c3, y0 + y_r2, "TITLE", width=0.25)
-    title_sz = min(7.0 * ks, max(1.15, (right_w - 3.0 * kx) / max(_vis_units(title), 1.0)))
+    title_sz = min(7.0 * ks, max(1.15, (right_w - 3.0 * kx) / max(_cap_advance_units(title), 1.0)))
     d.text(title, x0 + left_w + right_w / 2.0, y0 + 25.0 * ky, round(title_sz, 2), layer="TEXT")
     dwg_lbl_w = 14.0 * kx
     d.line(x0 + left_w + dwg_lbl_w, y0, x0 + left_w + dwg_lbl_w, y0 + y_r1, "TITLE", width=0.25)
     hdr_lbl_sz = round(max(1.10, 3.6 * ks), 2)
     d.text("图号", x0 + left_w + 0.5 * dwg_lbl_w, y0 + 9.0 * ky, hdr_lbl_sz, layer="TEXT")
     dwg_no_str = str(tb.get("图号", ""))
-    dwg_sz = min(3.2 * ks, max(1.05, (right_w - dwg_lbl_w - 2.0) / max(_vis_units(dwg_no_str), 1.0)))
+    dwg_sz = min(3.2 * ks, max(1.05, (right_w - dwg_lbl_w - 2.0) / max(_cap_advance_units(dwg_no_str), 1.0)))
     d.text(dwg_no_str, x0 + left_w + dwg_lbl_w + (right_w - dwg_lbl_w) / 2.0, y0 + 9.0 * ky, round(dwg_sz, 2), layer="TEXT")
 
     rows = [("专业", "学号"), ("班级", "制图"), ("导师", "比例"), ("校核", "日期")]
@@ -1136,11 +1275,11 @@ def draw_title_block(d: Diagram, spec: Dict[str, Any]):
     for (a, b), yy in zip(rows, y_centers):
         d.text(a, x0 + 0.5 * c1, y0 + yy, hdr_lbl_sz, layer="TEXT")
         val_a = str(tb.get(a, ""))
-        sz_a = min(3.0 * ks, max(1.00, max(4.0, (c2 - c1) - 3.0 * kx) / max(_vis_units(val_a), 1.0)))
+        sz_a = min(3.0 * ks, max(1.00, max(4.0, (c2 - c1) - 3.0 * kx) / max(_cap_advance_units(val_a), 1.0)))
         d.text(val_a, x0 + 0.5 * (c1 + c2), y0 + yy, round(sz_a, 2), layer="TEXT")
         d.text(b, x0 + 0.5 * (c2 + c3), y0 + yy, hdr_lbl_sz, layer="TEXT")
         val_b = str(tb.get(b, ""))
-        sz_b = min(2.8 * ks, max(0.95, max(3.5, left_w - c3 - 1.5 * kx) / max(_vis_units(val_b), 1.0)))
+        sz_b = min(2.8 * ks, max(0.95, max(3.5, left_w - c3 - 1.5 * kx) / max(_cap_advance_units(val_b), 1.0)))
         d.text(val_b, x0 + c3 + 0.8 * kx, y0 + yy, round(sz_b, 2), layer="TEXT", align="left")
 
 
@@ -1166,6 +1305,7 @@ def _draw_transformer_link(
     omit_lv_breaker: bool = False,
     skip_upper_bus_tap: bool = False,
     skip_lower_bus_tap: bool = False,
+    label_right: Optional[float] = None,
 ):
     """Connect main transformer from upper voltage bus all the way to lower voltage bus."""
     eff_x_lo = x if (x_lower is None or abs(x_lower - x) <= 1e-4) else float(x_lower)
@@ -1216,7 +1356,7 @@ def _draw_transformer_link(
                 d.line(x, hv_disc_y - 6.0 * s_sw, x, hv_brk_y + 5.5 * s_sw, "WIRE")
                 draw_breaker(d, x, hv_brk_y, "vertical", s=s_sw)
                 d.line(x, hv_brk_y - 5.5 * s_sw, x, y_mid + t_half, "WIRE")
-            draw_transformer(d, x, y_mid, label, s=s)
+            draw_transformer(d, x, y_mid, label, s=s, label_right=label_right)
             lv_disc_y = y_bot + 6.8 * s
             if omit_lv_breaker:
                 d.line(x, y_mid - t_half, x, lv_disc_y + 6.0 * s_sw, "WIRE")
@@ -1280,6 +1420,59 @@ def _draw_transformer_link(
         d.line(eff_x_lo, y_bot, eff_x_lo, y_bot_bus_port, "WIRE")
 
 
+def _clear_terminal_taps(
+    centers: Sequence[float],
+    spans: Sequence[Tuple[float, float]],
+    labels: Sequence[str],
+    bays: Sequence[Entity],
+) -> List[float] | None:
+    """Keep terminal numbers in order, within the originally allocated bus sections."""
+    # At the largest terminal scale, allow for the left winding and the label on
+    # the right. Keep the winding clear of the 2.25 mm equipment clustering radius.
+    left = 1.85 * 5.5 * _TERMINAL_MAX_SCALE + 2.5
+    right = (9.5 + 3.1 * max(map(_cap_advance_units, labels))) * _TERMINAL_MAX_SCALE + 1.0
+    pitch = left + right
+    occupied = sorted((x0, x1) for x0, _, x1, _ in map(_entity_bbox_in_diagram, bays))
+    free = []
+    start = -math.inf
+    for x0, x1 in occupied:
+        if start <= x0 - right:
+            free.append((start, x0 - right))
+        start = max(start, x1 + left)
+    free.append((start, math.inf))
+
+    # Reserve room for the following branches before preferring the nearest
+    # legal point. If any section is full, retain the existing layout fallback.
+    limits = []
+    upper = math.inf
+    for x in reversed(centers):
+        section = next(((a, b) for a, b in spans if a <= x <= b), None)
+        if section is None:
+            return None
+        low, high = section
+        upper = min(high, upper)
+        limit = next((min(end, upper) for start, end in reversed(free) if start <= upper and end >= low), None)
+        if limit is None or limit < low:
+            return None
+        limits.append((low, limit))
+        upper = limit - pitch
+
+    taps = []
+    lower = -math.inf
+    for x, (low, high) in zip(centers, reversed(limits)):
+        low = max(low, lower)
+        choices = [
+            max(low, start, min(x, high, end)) for start, end in free
+            if max(start, low) <= min(end, high)
+        ]
+        if not choices:
+            return None
+        tap = min(choices, key=lambda p: abs(p - x))
+        taps.append(tap)
+        lower = tap + pitch
+    return taps
+
+
 def _draw_terminal_transformer_branch(
     d: Diagram,
     x: float,
@@ -1294,7 +1487,7 @@ def _draw_terminal_transformer_branch(
     """Draw a main transformer HV switchgear + winding symbol + LV outgoing lead when no LV busbar is modeled."""
     y_top = y_upper_bus if skip_upper_bus_tap else draw_bus_tap(d, x, y_upper_bus, upper_is_double, direction="down", s=0.8)
     avail = max(34.0, y_top - lower_limit)
-    s = min(0.76, max(0.36, avail / 84.0))
+    s = min(_TERMINAL_MAX_SCALE, max(0.36, avail / 84.0))
     s_sw = 0.72 * s
     t_half = 17.6 * s
 
@@ -1331,6 +1524,7 @@ def draw_level_bus(
     incoming_tx_ports: Optional[List[Tuple[float, float, str]]] = None,
     incoming_tx_xs: Optional[List[float]] = None,
     outgoing_tx_xs_out: Optional[List[float]] = None,
+    bus_labels_out: Optional[List[Tuple[str, float, float, float]]] = None,
 ) -> List[Tuple[float, float, str]]:
     name = str(level.get("name", f"L{idx+1}"))
     bus = str(level.get("bus", "单母线"))
@@ -1381,7 +1575,11 @@ def draw_level_bus(
                 if (is_split or is_inner_bridge or is_outer_bridge) and not is_double
                 else ""
             )
-            d.text(f"{bus_title}{sec_suffix}", (sx1 + sx2) / 2.0, label_y, 3.3)
+            caption = f"{bus_title}{sec_suffix}"
+            if bus_labels_out is not None:
+                bus_labels_out.append((caption, sx1, sx2, label_y))
+            else:
+                d.text(caption, (sx1 + sx2) / 2.0, label_y, 3.3)
 
     if is_split and len(sections) == 2:
         with d.stage(f"{lv}-coupler", f"{name} 分段断路器", group=name, basis={"母线形式": bus, "原因": "单母分段需分段断路器联络两段母线"}):
@@ -2310,6 +2508,9 @@ def draw_level_bus(
             sec1_bays = f_sec1 + dev_sec1
         pos0, pitch0 = _distribute_positions([usable_sections[0]], len(sec0_bays))
         pos1, pitch1 = _distribute_positions([usable_sections[1]], len(sec1_bays))
+        if is_split and orientation == "down" and incoming_tx_xs:
+            pos0 = _space_section_bays(sections[0], pos0, incoming_tx_xs, len(f_sec0))
+            pos1 = _space_section_bays(sections[1], pos1, incoming_tx_xs, len(f_sec1))
         bays_to_place = sec0_bays + sec1_bays
         positions = pos0 + pos1
         min_pitch = min(pitch0, pitch1)
@@ -2323,14 +2524,24 @@ def draw_level_bus(
 
     if bay_direction == "up" and incoming_tx_xs:
         shifted_pos: List[float] = []
-        for x_pos_raw in positions:
+        for bay_index, (x_pos_raw, (kind, label)) in enumerate(zip(positions, bays_to_place)):
             xp = x_pos_raw
             if any(abs(xp - tx_x) < 9.0 for tx_x in incoming_tx_xs):
-                for dx_s in (-11.0, 11.0, -7.5, 7.5):
-                    cand_xp = x_pos_raw + dx_s
-                    if any(sx1 <= cand_xp <= sx2 for sx1, sx2 in usable_sections) and not any(
+                # Allow for the winding on the left and the feeder label
+                # on the arrow. Keep the anchor over its own bus section.
+                span = 11.0
+                if kind in ("feeder", "feeder_unbrk"):
+                    span = max(span, 1.85 * 5.5 * 0.82 + 1.21 * _cap_advance_units(label) + 0.7)
+                # Check both neighbours, including the next unplaced bay. The
+                # tightest pair controls the earthing symbols for this row.
+                gap = _EARTHING_MIN_PITCH_MM if min_pitch >= _EARTHING_MIN_PITCH_MM else min(6.5, min_pitch)
+                left = shifted_pos[-1] + gap if shifted_pos else -math.inf
+                right = positions[bay_index + 1] - gap if bay_index + 1 < len(positions) else math.inf
+                for dx_s in (-span, span, -11.0, 11.0, -7.5, 7.5):
+                    cand_xp = min(right, max(left, x_pos_raw + dx_s))
+                    if any(sx1 <= cand_xp <= sx2 and sx1 <= x_pos_raw <= sx2 for sx1, sx2 in usable_sections) and not any(
                         abs(cand_xp - tx_x) < 6.5 for tx_x in incoming_tx_xs
-                    ) and not any(abs(cand_xp - prev_p) < 6.5 for prev_p in shifted_pos):
+                    ):
                         xp = cand_xp
                         break
             shifted_pos.append(xp)
@@ -2344,11 +2555,13 @@ def draw_level_bus(
         bus_top_y = y_bus + _bus_top_offset(bus)
         tap_coeff = 8.6 if is_double else 0.0
         max_lbl_vis = max(
-            (_vis_units(lab) for kind, lab in bays_to_place if kind in ("feeder", "feeder_unbrk")),
+            (_cap_advance_units(lab) for kind, lab in bays_to_place if kind in ("feeder", "feeder_unbrk")),
             default=3.0,
         )
         vert_lbl_needed = (min_pitch < 15.0) or ((0.84 * min_pitch) / max(1.2, max_lbl_vis) < 1.32)
         lbl_reserve = min(13.5, max(0.0, 0.98 * max_lbl_vis - 4.0)) if (vert_lbl_needed and max_lbl_vis > 7.5) else 0.0
+        if vert_lbl_needed and bay_direction == "down" and idx == total - 1 and max_lbl_vis > 9.0:
+            lbl_reserve = max(lbl_reserve, 1.5 * max_lbl_vis)
         if bay_direction == "up":
             upper_limit = d.height - 20.5 - lbl_reserve
             if idx > 0:
@@ -2384,6 +2597,7 @@ def draw_level_bus(
     downward_bay = bay_direction == "down"
     eff_pitch_mm = min((b - a for a, b in zip(sorted(positions), sorted(positions)[1:])), default=min_pitch)
 
+    bay_start = len(d.entities)
     for bay_i, (x_pos, (kind, lab)) in enumerate(zip(positions, bays_to_place)):
         is_f_kind = kind in ("feeder", "feeder_unbrk")
         bay_basis = {
@@ -2696,6 +2910,10 @@ def draw_level_bus(
                 else:
                     tx_vert_intervals.append((ti, hv_x, y_lv_port_est, y_bus))
 
+        # Reserve each neighbouring transformer's left winding before emitting
+        # the stage, so the live journal and the saved diagram agree.
+        ordered_hv = sorted(set(final_tx_hv_xs))
+        label_limits = {x: right - 9.0 for x, right in zip(ordered_hv, ordered_hv[1:])}
         for tx_i, (tx, tx_lv_opt, lab) in enumerate(zip(final_tx_hv_xs, tx_lv_positions, transformers)):
             drawn_tx_xs.append(tx)
             if outgoing_tx_xs_out is not None:
@@ -2750,6 +2968,7 @@ def draw_level_bus(
                         y_lower_bus=next_y_bus,
                         lower_is_double=next_is_double,
                         x_lower=tx_lv_opt,
+                        label_right=label_limits.get(tx, d.width - 19.0),
                         y_dogleg_override=yb_ov,
                         min_dogleg_y=min_dogleg_above_vbus,
                         cross_xs=cross_vxs_tx,
@@ -2762,12 +2981,18 @@ def draw_level_bus(
             (ux1 + 8.0, ux2 - 8.0) for ux1, ux2 in sections if (ux2 - ux1) > 20.0
         ] or [(x1 + 8.0, x2 - 8.0)]
         tx_positions_term, _ = _distribute_positions_balanced(candidate_spans_term, len(transformers))
+        clear_taps = None
+        if downward_bay:
+            clear_taps = _clear_terminal_taps(
+                tx_positions_term, candidate_spans_term, transformers, d.entities[bay_start:]
+            )
         for tx_i, (tx_raw, lab) in enumerate(zip(tx_positions_term, transformers)):
-            tx = tx_raw
-            if any(abs(tx - px) < 9.0 for px in positions):
+            tx = clear_taps[tx_i] if clear_taps is not None else tx_raw
+            if clear_taps is None and any(abs(tx - px) < 9.0 for px in positions):
                 for delta_x in (11.0, -11.0, 7.5, -7.5):
                     cand_tx = tx_raw + delta_x
-                    in_span = any(cx1 - 2.0 <= cand_tx <= cx2 + 2.0 for cx1, cx2 in candidate_spans_term)
+                    in_span = any(cx1 <= tx_raw <= cx2 and cx1 - 2.0 <= cand_tx <= cx2 + 2.0
+                                  for cx1, cx2 in candidate_spans_term)
                     if in_span and not any(abs(cand_tx - px) < 6.5 for px in positions):
                         tx = cand_tx
                         break
@@ -2975,7 +3200,7 @@ def _solve_sld_layout_plan_with_diagram(
         b_scale = min(0.78, max(0.50, pitch_mm / 21.0))
         if orient in ("up", "down"):
             b_scale = min(b_scale, max(0.24, (max(5.0, avail_v) - 1.0) / (tap_c + denom_r)))
-        max_f_vis = max((_vis_units(fb) for fb in feeders), default=3.0)
+        max_f_vis = max((_cap_advance_units(fb) for fb in feeders), default=3.0)
         rot_deg = 90.0 if (pitch_mm < 15.0 or (0.84 * pitch_mm) / max(1.2, max_f_vis) < 1.32) else 0.0
 
         for sx1, sx2 in secs:
@@ -3139,6 +3364,74 @@ def _entity_bbox_in_diagram(e: Entity) -> Tuple[float, float, float, float]:
 
 def _rect_overlaps(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float], pad: float = 0.0) -> bool:
     return not (a[2] + pad < b[0] or b[2] + pad < a[0] or a[3] + pad < b[1] or b[3] + pad < a[1])
+
+
+def _draw_bus_captions(d: Diagram, labels: Sequence[Tuple[str, float, float, float]]) -> None:
+    """Find the nearest free span over the correct bus after all taps have been drawn."""
+    if not labels:
+        return
+    # Only conductors that cross a candidate caption band can constrain it.
+    # Large stations have tens of thousands of short segments in the bays.
+    rows = sorted({y for _, _, _, y in labels})
+    band_tops = [y + 5.5 for y in rows]
+    obstacles = []
+    for entity in d.entities:
+        if entity.kind == "line":
+            data = entity.data
+            low, high = data["y1"], data["y2"]
+            if low > high:
+                low, high = high, low
+            band = bisect_left(band_tops, low)
+            if band == len(rows) or rows[band] - 4.2 > high:
+                continue
+            x0, x1 = data["x1"], data["x2"]
+            obstacles.append((x0, low, x1, high) if x0 <= x1 else (x1, low, x0, high))
+        else:
+            obstacles.append(_entity_bbox_in_diagram(entity))
+    tx, ty, tw, th = _resolve_titleblock_geometry(d.width, d.height)
+    obstacles.append((tx, ty, tx + tw, ty + th))
+    with d.stage("bus-captions", "母线标注", group="标注", basis={"母线段数": len(labels)}):
+        for caption, left, right, y in labels:
+            center = (left + right) / 2.0
+            near = [(x0, y0, x1, y1) for x0, y0, x1, y1 in obstacles
+                    if y0 <= y + 5.5 and y1 >= y - 4.2 and x0 <= right and x1 >= left]
+            # Keep a margin for the difference between font em height and DXF cap height.
+            units = max(1.4, 1.4 * _vis_units(caption), _cap_advance_units(caption))
+            x, cy, size = center, y, 3.3
+            # Prefer a full fit inside this section. If its transformer taps
+            # divide it into short spans, allow an end overhang at minimum
+            # height, keeping the anchor on this bus and checking both sides.
+            for height, extend in ((3.3, False), (3.0, False), (2.5, False), (2.5, True)):
+                half_span = 0.5 * units * height + 0.65
+                clearance = 0.62 * height + 0.5
+                # Horizontal conductors can run directly under a full line
+                # of text, including the descent below its optical centre.
+                below = 0.80 * height + 0.35
+                lo, hi = left, right
+                if extend:
+                    lo = max(18.0, left - half_span)
+                    hi = min(d.width - 18.0, right + half_span)
+                    near = [(x0, y0, x1, y1) for x0, y0, x1, y1 in obstacles
+                            if y0 <= y + 5.5 and y1 >= y - 4.2 and x0 <= hi and x1 >= lo]
+                choices = []
+                for row in (y, y - 1.25, y + 1.25, y + 2.5):
+                    if not 18.0 + clearance < row < d.height - 18.0 - clearance:
+                        continue
+                    occupied = sorted((x0, x1) for x0, y0, x1, y1 in near
+                                      if y0 <= row + clearance and y1 >= row - (below if y0 == y1 else clearance))
+                    start = lo
+                    for low, high in (*occupied, (hi, hi)):
+                        if low - start >= 2.0 * half_span:
+                            choices.append(max(start + half_span, min(center, low - half_span)))
+                        start = max(start, high)
+                    if choices:
+                        x = min(choices, key=lambda value: abs(value - center))
+                        cy, size = row, height
+                        break
+                if choices:
+                    break
+            d.text(caption, x, cy, size)
+            obstacles.append(_entity_bbox_in_diagram(d.entities[-1]))
 
 
 def _pick_clear_bus_point(
@@ -3393,6 +3686,7 @@ def _draw_diagram_impl(
     y_buses = [slot.y_bus for slot in plan.levels]
     carry_tx_ports: Optional[List[Tuple[float, float, str]]] = None
     carry_tx_xs: List[float] = []
+    bus_labels: List[Tuple[str, float, float, float]] = []
     for idx, level in enumerate(active_levels):
         prev_level = active_levels[idx - 1] if idx > 0 else None
         next_level = active_levels[idx + 1] if idx + 1 < total else None
@@ -3409,6 +3703,7 @@ def _draw_diagram_impl(
             incoming_tx_ports=carry_tx_ports,
             incoming_tx_xs=carry_tx_xs,
             outgoing_tx_xs_out=next_tx_xs,
+            bus_labels_out=bus_labels,
         )
         carry_tx_xs = next_tx_xs
 
@@ -3438,6 +3733,7 @@ def _draw_diagram_impl(
                     basis={"类型": "水平出线间隔", "回路": lab, "序号": f"{i + 1}/{len(feeders)}"},
                 ):
                     draw_horizontal_feeder(d, x, top - i * step, lab, direction="left", s=s_lvb_use)
+    _draw_bus_captions(d, bus_labels)
     tb = spec_dict.get("title_block") or {}
     with d.stage(
         "title-block",
@@ -3496,7 +3792,7 @@ def stage_records_with_handles(d: Diagram, handles: List[str]) -> List[Dict[str,
 
 # ----------------------------- exporters -----------------------------
 
-def export_dxf(d: Diagram, path: Path) -> List[str]:
+def export_dxf(d: Diagram, path: Path, *, unicode_font: str | None = None) -> List[str]:
     """Write the DXF atomically without redundant disk re-parse and return entity handles in Diagram order."""
     if ezdxf is None:
         raise RuntimeError(f"ezdxf is required for DXF output: {EZDXF_IMPORT_ERROR}")
@@ -3504,13 +3800,23 @@ def export_dxf(d: Diagram, path: Path) -> List[str]:
     if gc_was_on:
         gc.disable()
     try:
-        return _export_dxf_impl(d, path)
+        return _export_dxf_impl(d, path, unicode_font=unicode_font)
     finally:
         if gc_was_on:
             gc.enable()
 
 
-def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
+class _CoordinateStrings(dict[float, str]):
+    """Format recurring bay coordinates once per DXF without rounding them."""
+
+    def __missing__(self, value: float) -> str:
+        text = str(value)
+        if value and len(self) < 16384:  # Preserve both signs of zero.
+            self[value] = text
+        return text
+
+
+def _export_dxf_impl(d: Diagram, path: Path, *, unicode_font: str | None = None) -> List[str]:
     doc = ezdxf.new("R2010")
     doc.units = 4
     doc.header["$INSUNITS"] = 4  # millimeters
@@ -3522,10 +3828,7 @@ def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
             doc.layers.add(name, color=cfg["color"], lineweight=cfg["lineweight"])
         known_layers.add(name)
     if "CN" not in doc.styles:
-        try:
-            doc.styles.new("CN", dxfattribs={"font": "simsun.ttc"})
-        except Exception:
-            pass
+        doc.styles.new("CN", dxfattribs={"font": unicode_font or "simsun.ttc"})
     tb_entity_indices: set[int] = set()
     for st in d.stages:
         if st["key"] == "title-block":
@@ -3534,8 +3837,8 @@ def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
     msp = doc.modelspace()
     msp_owner = str(msp.block_record.dxf.handle).upper()
     first_h_int = int(doc.entitydb.handles.next(), 16)
-    n_valid = sum(1 for e in d.entities if e.kind in ("line", "circle", "arc", "text"))
-    doc.entitydb.handles.reset(f"{first_h_int + n_valid + 4:X}")
+    # Reserve handles before adding any extra layers.
+    doc.entitydb.handles.reset(f"{first_h_int + len(d.entities) + 4:X}")
     for e_chk in d.entities:
         lname = str(e_chk.data.get("layer", "0") or "0")
         if lname not in known_layers:
@@ -3566,6 +3869,7 @@ def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
         if ent_sec_marker in skel_str:
             handles: List[str] = []
             ent_chunks: List[str] = []
+            coord = _CoordinateStrings()
             cur_h = first_h_int
             for ent_idx, e in enumerate(d.entities):
                 a = e.data
@@ -3580,7 +3884,7 @@ def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
                     handles.append(h_hex)
                     ent_chunks.append(
                         f"  0\nLINE\n  5\n{h_hex}\n330\n{msp_owner}\n100\nAcDbEntity\n  8\n{layer}\n100\nAcDbLine\n"
-                        f" 10\n{x1}\n 20\n{y1}\n 30\n0.0\n 11\n{x2}\n 21\n{y2}\n 31\n0.0"
+                        f" 10\n{coord[x1]}\n 20\n{coord[y1]}\n 30\n0.0\n 11\n{coord[x2]}\n 21\n{coord[y2]}\n 31\n0.0"
                     )
                 elif kind == "circle":
                     xv, yv, rv = float(a["x"]), float(a["y"]), float(a["r"])
@@ -3591,7 +3895,7 @@ def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
                     handles.append(h_hex)
                     ent_chunks.append(
                         f"  0\nCIRCLE\n  5\n{h_hex}\n330\n{msp_owner}\n100\nAcDbEntity\n  8\n{layer}\n100\nAcDbCircle\n"
-                        f" 10\n{xv}\n 20\n{yv}\n 30\n0.0\n 40\n{rv}"
+                        f" 10\n{coord[xv]}\n 20\n{coord[yv]}\n 30\n0.0\n 40\n{coord[rv]}"
                     )
                 elif kind == "arc":
                     xv, yv, rv = float(a["x"]), float(a["y"]), float(a["r"])
@@ -3613,11 +3917,12 @@ def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
                     align = a.get("align", "center")
                     dxf_txt = (
                         str(a["text"])
-                        .replace("\u2300", "\u03a6")
                         .replace("\r\n", " ")
                         .replace("\n", " ")
                         .replace("\r", " ")
                     )
+                    if not unicode_font:
+                        dxf_txt = dxf_txt.replace("\u2300", "\u03a6")
                     rot_part = f"\n 50\n{rot}" if rot != 0.0 else ""
                     halign_part = "" if align == "left" else ("\n 72\n2" if align == "right" else "\n 72\n1")
                     xd_part = "\n1001\nCAD_TITLEBLOCK\n1000\nTITLEBLOCK_FIELD" if ent_idx in tb_entity_indices else ""
@@ -3634,13 +3939,7 @@ def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
 
             if ent_chunks:
                 head_s, tail_s = skel_str.split(ent_sec_marker, 1)
-                full_dxf_text = (
-                    head_s
-                    + "\nSECTION\n  2\nENTITIES\n"
-                    + "\n".join(ent_chunks)
-                    + "\n  0\nENDSEC\n"
-                    + tail_s
-                )
+                full_dxf_text = "\n".join([head_s, "SECTION\n  2\nENTITIES", *ent_chunks, "  0\nENDSEC", tail_s])
             else:
                 full_dxf_text = skel_str
             tmp_path.write_bytes(full_dxf_text.encode("utf-8"))
@@ -3660,7 +3959,9 @@ def _export_dxf_impl(d: Diagram, path: Path) -> List[str]:
                 ent = msp.add_arc((a["x"], a["y"]), a["r"], a["start"], a["end"], dxfattribs={"layer": layer})
             elif e.kind == "text":
                 align = a.get("align", "center")
-                dxf_txt = str(a["text"]).replace("\u2300", "\u03a6")
+                dxf_txt = str(a["text"])
+                if not unicode_font:
+                    dxf_txt = dxf_txt.replace("\u2300", "\u03a6")
                 txt = msp.add_text(dxf_txt, dxfattribs={"layer": layer, "height": a["size"], "style": "CN", "rotation": a.get("rotate", 0)})
                 if align == "left":
                     txt.set_placement((a["x"], a["y"]), align=ezdxf.enums.TextEntityAlignment.MIDDLE_LEFT)
@@ -3689,7 +3990,7 @@ def svg_y(d: Diagram, y: float) -> float:
     return d.height - y
 
 
-def export_svg(d: Diagram, path: Path):
+def export_svg(d: Diagram, path: Path, *, unicode_family: str | None = None):
     parts: List[str] = []
     parts.append(f'<svg xmlns="http://www.w3.org/2000/svg" width="{d.width}mm" height="{d.height}mm" viewBox="0 0 {d.width} {d.height}">')
     parts.append('<rect width="100%" height="100%" fill="white"/>')
@@ -3712,7 +4013,8 @@ def export_svg(d: Diagram, path: Path):
             ps = " ".join(f"{x:.3f},{y:.3f}" for x, y in pts)
             parts.append(f'<polyline points="{ps}" stroke-width="{sw}"{st_attr}/>')
     parts.append('</g>')
-    parts.append('<g fill="black" font-family="SimSun, STSong, Noto Serif CJK SC, serif">')
+    families = (unicode_family + ", " if unicode_family else "") + "SimSun, STSong, Noto Serif CJK SC, serif"
+    parts.append(f'<g fill="black" font-family={quoteattr(families)}>')
     for e in d.entities:
         if e.kind != "text":
             continue
@@ -3722,7 +4024,9 @@ def export_svg(d: Diagram, path: Path):
         rot = a.get("rotate", 0)
         transform = f' transform="rotate({-rot:.3f} {a["x"]:.3f} {y:.3f})"' if rot else ""
         fl_attr = ' fill="#cc1f1f"' if a.get("layer") == "EL-FAULT-BADGE" else ""
-        svg_txt = str(a["text"]).replace("\u2300", "\u03a6")
+        svg_txt = str(a["text"])
+        if not unicode_family:
+            svg_txt = svg_txt.replace("\u2300", "\u03a6")
         parts.append(f'<text x="{a["x"]:.3f}" y="{y:.3f}" font-size="{a["size"]:.3f}" text-anchor="{anchor}" dominant-baseline="middle"{fl_attr}{transform}>{escape(svg_txt)}</text>')
     parts.append('</g></svg>')
     path.write_text("\n".join(parts), encoding="utf-8")
@@ -3748,7 +4052,7 @@ def register_reportlab_font_file(font_name: str, font_path: str | Path, *, subfo
     return False
 
 
-def choose_pdf_font() -> str:
+def choose_pdf_font(*, require_diameter: bool = False, required_chars: set[str] | None = None) -> str:
     """Return a Chinese-capable ReportLab font across Windows, macOS, and Linux."""
     candidates = [
         # Windows
@@ -3774,11 +4078,21 @@ def choose_pdf_font() -> str:
     ]
     if TTFont is not None and pdfmetrics is not None:
         registered = set(pdfmetrics.getRegisteredFontNames())
+        fallback = None
         for name, font_path in candidates:
-            if name in registered:
+            if name in registered or register_reportlab_font_file(name, font_path, subfont_index=0):
+                if required_chars:
+                    widths = getattr(pdfmetrics.getFont(name).face, "charWidths", {})
+                    if not all(ord(char) in widths for char in required_chars):
+                        continue
+                if require_diameter and _font_lacks_u2300_glyph(name):
+                    fallback = fallback or name
+                    continue
                 return name
-            if register_reportlab_font_file(name, font_path, subfont_index=0):
-                return name
+        if fallback and not required_chars:
+            return fallback
+    if required_chars:
+        raise ValueError("找不到能同时显示中文及所需工程符号的字体，请核对 ⌀ (U+2300)、Ø、∅ 和字体覆盖。")
     if UnicodeCIDFont is not None and pdfmetrics is not None:
         try:
             if "STSong-Light" not in pdfmetrics.getRegisteredFontNames():
@@ -3813,10 +4127,23 @@ def _normalize_pdf_text_for_font(text: str, font_name: str) -> str:
     return s
 
 
-def export_pdf(d: Diagram, path: Path):
+def resolve_bundle_symbol_font(d: Diagram) -> dict[str, Any] | None:
+    """Pin a common TrueType face when look-alike characters cannot be substituted."""
+    texts = [str(e.data["text"]) for e in d.entities if e.kind == "text"]
+    if not any("⌀" in t or "Ø" in t or "∅" in t for t in texts):
+        return None
+    required = {c for t in texts for c in t if c.isprintable() and not c.isspace()}
+    name = choose_pdf_font(require_diameter="⌀" in required, required_chars=required)
+    face = pdfmetrics.getFont(name).face
+    family = face.familyName.decode("utf-8") if isinstance(face.familyName, bytes) else str(face.familyName)
+    return {"pdf_name": name, "filename": Path(face.filename).name, "family": family,
+            "symbols": sorted(required.intersection("⌀ΦØ∅±°")), "substitutions": []}
+
+
+def export_pdf(d: Diagram, path: Path, *, font_name: str | None = None):
     if canvas is None or pdfmetrics is None:
         raise RuntimeError(f"reportlab is required for PDF output: {REPORTLAB_IMPORT_ERROR}")
-    font_name = choose_pdf_font()
+    font_name = font_name or choose_pdf_font(require_diameter=any("⌀" in str(e.data.get("text", "")) for e in d.entities))
     c = canvas.Canvas(str(path), pagesize=(d.width * MM_TO_PT, d.height * MM_TO_PT))
     c.setTitle("电气主接线图")
     for e in d.entities:
@@ -3873,7 +4200,93 @@ def default_output_name(spec: Dict[str, Any]) -> str:
     return safe or "main_sld"
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def _print_cli_json(payload: Mapping[str, Any], *, error: bool = False) -> None:
+    """Keep JSON readable by UTF-8 parents even if a Windows child inherits a legacy pipe."""
+    import sys
+
+    stream = sys.stderr if error else sys.stdout
+    encoding = (getattr(stream, "encoding", None) or "utf-8").lower().replace("-", "")
+    # ASCII escapes round-trip every code point through both ANSI and UTF-8 readers.
+    print(json.dumps(payload, ensure_ascii=encoding != "utf8", indent=None if error else 2), file=stream)
+
+
+def _write_cli_files(d: Diagram, args: argparse.Namespace, stem: str, generator: str) -> dict:
+    if stem in {"", ".", ".."} or any(c in stem for c in ("/", "\\", ":", "\0")):
+        raise ValueError(f"invalid SLD output stem: {stem!r}")
+    outdir = Path(args.outdir)
+    names = []
+    journal_note = None
+    if not args.no_dxf:
+        names.append(f"{stem}.dxf")
+        try:
+            from cad_skill_core.process import build_process_journal, write_json_atomic
+        except ImportError:
+            journal_note = "cad_skill_core not importable; set PYTHONPATH=runtime/cad-2d-skill/src to also write the step journal"
+        else:
+            names.append(f"{stem}.journal.json")
+    if not args.no_svg:
+        names.append(f"{stem}.svg")
+    if not args.no_pdf:
+        names.append(f"{stem}.pdf")
+
+    def check_destinations() -> None:
+        for name in names:
+            if os.path.lexists(outdir / name):
+                raise FileExistsError(f"refusing to overwrite existing SLD output: {outdir / name}")
+
+    check_destinations()
+    font = resolve_bundle_symbol_font(d) if names else None
+    outdir.mkdir(parents=True, exist_ok=True)
+    # Finish every requested format privately. The journal binds the DXF name and bytes.
+    with tempfile.TemporaryDirectory(prefix=".sld-", dir=outdir) as directory:
+        work = Path(directory)
+        if not args.no_dxf:
+            drawing = work / f"{stem}.dxf"
+            handles = export_dxf(d, drawing, unicode_font=font["filename"] if font else None)
+            if not journal_note:
+                journal = build_process_journal(
+                    drawing,
+                    stage_records_with_handles(d, handles),
+                    domain="electrical_sld",
+                    generator=generator,
+                )
+                write_json_atomic(journal, work / f"{stem}.journal.json")
+        if not args.no_svg:
+            export_svg(d, work / f"{stem}.svg", unicode_family=font["family"] if font else None)
+        if not args.no_pdf:
+            export_pdf(d, work / f"{stem}.pdf", font_name=font["pdf_name"] if font else None)
+        check_destinations()
+        # The destination name must still be free at the filesystem operation.
+        published = []
+        try:
+            for name in sorted(names, key=lambda n: n.endswith(".journal.json")):
+                if os.name == "nt":
+                    os.rename(work / name, outdir / name)
+                else:
+                    os.link(work / name, outdir / name)
+                published.append(name)
+        except OSError as exc:
+            if published:
+                # Another job may already be using these paths. Do not unlink by name.
+                raise OSError(f"incomplete SLD set, already published {published}: {exc}") from exc
+            raise
+    summary = {
+        "written": [str(outdir / name) for name in names],
+        "width_mm": d.width,
+        "height_mm": d.height,
+        "entities": len(d.entities),
+        "stages": len(d.stages),
+    }
+    if font:
+        summary["symbol_font"] = font
+    if journal_note:
+        summary["journal_note"] = journal_note
+    return summary
+
+
+def main(
+    argv: Optional[List[str]] = None, *, generator: str = "scripts/make_main_sld.py"
+) -> int:
     ap = argparse.ArgumentParser(description="Generate electrical main single-line diagram CAD/PDF files.")
     ap.add_argument("spec", help="JSON specification file")
     ap.add_argument("--outdir", default="output", help="output directory")
@@ -3883,43 +4296,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--no-svg", action="store_true", help="skip SVG output")
     args = ap.parse_args(argv)
 
-    spec_path = Path(args.spec)
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    d = draw_diagram(spec)
-    outdir = Path(args.outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
-    stem = args.stem or default_output_name(spec)
-    written = []
-    journal_note = None
-    if not args.no_dxf:
-        p = outdir / f"{stem}.dxf"
-        handles = export_dxf(d, p)
-        written.append(p)
-        try:
-            from cad_skill_core.process import build_process_journal, write_json_atomic  # type: ignore
-
-            journal = build_process_journal(
-                p,
-                stage_records_with_handles(d, handles),
-                domain="electrical_sld",
-                generator="scripts/make_main_sld.py",
-            )
-            jp = write_json_atomic(journal, outdir / f"{stem}.journal.json")
-            written.append(jp)
-        except ImportError:
-            journal_note = "cad_skill_core not importable; set PYTHONPATH=runtime/cad-2d-skill/src to also write the step journal"
-    if not args.no_svg:
-        p = outdir / f"{stem}.svg"
-        export_svg(d, p)
-        written.append(p)
-    if not args.no_pdf:
-        p = outdir / f"{stem}.pdf"
-        export_pdf(d, p)
-        written.append(p)
-    summary = {"written": [str(p) for p in written], "width_mm": d.width, "height_mm": d.height, "entities": len(d.entities), "stages": len(d.stages)}
-    if journal_note:
-        summary["journal_note"] = journal_note
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    try:
+        spec = json.loads(Path(args.spec).read_text(encoding="utf-8-sig"))
+        diagram = draw_diagram(spec)
+        result = _write_cli_files(diagram, args, args.stem or default_output_name(spec), generator)
+    except (OSError, ValueError, RuntimeError) as exc:
+        _print_cli_json({"status": "error", "error": str(exc)}, error=True)
+        return 2
+    _print_cli_json(result)
     return 0
 
 

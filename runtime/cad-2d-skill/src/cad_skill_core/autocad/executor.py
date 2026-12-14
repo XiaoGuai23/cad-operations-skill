@@ -851,6 +851,16 @@ def _validate_dwg(path: Path) -> None:
         )
 
 
+def _decoded_log(path: Path) -> str:
+    """Core Console can write UTF-16 even to redirected stdout on Windows."""
+    data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    if b"\x00" in data[:256]:
+        return data.decode("utf-16-le", errors="replace")
+    return data.decode("utf-8-sig", errors="replace")
+
+
 def _validate_process_logs(
     stdout_path: Path,
     stderr_path: Path,
@@ -858,7 +868,7 @@ def _validate_process_logs(
     required_sentinel: str | None = None,
 ) -> None:
     combined = "\n".join(
-        path.read_text(encoding="utf-8", errors="replace")
+        _decoded_log(path)
         for path in (stdout_path, stderr_path)
     )
     bad_marker = re.search(
@@ -917,6 +927,87 @@ def _allocate_outputs(
             raise OSError("could not allocate a free versioned AutoCAD output pair")
 
 
+def _publish_staged_file(temporary: Path, publication: _PublishedFile) -> Path | None:
+    """Return the remaining temporary link, or None if Windows consumed its name."""
+    try:
+        os.link(temporary, publication.path)
+        return temporary
+    except OSError as error:
+        # Keep hard links as the normal path. Unsupported operations and restricted
+        # Windows volumes may disallow them even within a writable output folder.
+        if os.name != "nt" or getattr(error, "winerror", None) not in {1, 5, 50}:
+            raise
+
+    if temporary.parent != publication.path.parent:
+        raise OSError("staged publication must stay in the prepared output directory")
+    # Read, verify and move the same open file. Deny concurrent writes/deletes
+    # until the kernel has checked the target and completed the rename.
+    with _open_windows_handle(
+        temporary, 0x80000000 | 0x00010000 | 0x00000080, share_mode=0x00000001
+    ) as handle:
+        if (
+            _file_identity_from_handle(handle) != publication.identity
+            or _sha256_windows_handle(handle) != publication.sha256
+        ):
+            raise OSError(f"staged output changed before publication: {publication.path.name}")
+        _rename_windows_handle(handle, publication.path)
+    return None
+
+
+def _rename_windows_handle(handle: int, destination: Path) -> None:
+    """FileRenameInfo with ReplaceIfExists=False, including on a last-moment race."""
+    name = str(destination.absolute()).encode("utf-16-le")
+
+    class RenameInfo(ctypes.Structure):
+        _fields_ = [
+            ("replace_if_exists", ctypes.c_uint32),
+            ("root_directory", ctypes.c_void_p),
+            ("name_length", ctypes.c_uint32),
+            ("file_name", ctypes.c_ubyte * (len(name) + 2)),
+        ]
+
+    info = RenameInfo()
+    info.name_length = len(name)
+    info.file_name[:len(name)] = name
+    set_info = ctypes.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+    set_info.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    set_info.restype = ctypes.c_int
+    if not set_info(handle, 3, ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _sha256_windows_handle(handle: int) -> str:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_pointer = kernel32.SetFilePointerEx
+    set_pointer.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_longlong,
+        ctypes.POINTER(ctypes.c_longlong),
+        ctypes.c_uint32,
+    ]
+    set_pointer.restype = ctypes.c_int
+    if not set_pointer(handle, 0, None, 0):
+        raise OSError(ctypes.get_last_error(), "SetFilePointerEx failed")
+    read_file = kernel32.ReadFile
+    read_file.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    ]
+    read_file.restype = ctypes.c_int
+    digest = hashlib.sha256()
+    buffer = ctypes.create_string_buffer(1024 * 1024)
+    while True:
+        count = ctypes.c_uint32()
+        if not read_file(handle, buffer, len(buffer), ctypes.byref(count), None):
+            raise OSError(ctypes.get_last_error(), "ReadFile failed")
+        if count.value == 0:
+            return digest.hexdigest()
+        digest.update(buffer.raw[: count.value])
+
+
 def _publish_atomic(
     source: Path,
     destination: Path,
@@ -930,7 +1021,8 @@ def _publish_atomic(
             prefix=f".{destination.name}.", suffix=".partial", dir=destination.parent
         )
         os.close(descriptor)
-        temporary = Path(temporary_name)
+        temporary: Path | None = Path(temporary_name)
+        candidate: _PublishedFile | None = None
         published: _PublishedFile | None = None
         cleanup_warnings: list[str] = []
         try:
@@ -944,25 +1036,37 @@ def _publish_atomic(
                 _capture_file_identity(temporary),
                 _sha256_file(temporary),
             )
-            os.link(temporary, destination)
+            temporary = _publish_staged_file(temporary, candidate)
             try:
                 current_identity = _capture_file_identity(destination)
+                matches = (
+                    current_identity == candidate.identity
+                    and _sha256_file(destination) == candidate.sha256
+                )
             except (OSError, ValueError, AutoCADExecutionError) as error:
                 partial = _cleanup_failed_publication(candidate)
                 raise AutoCADExecutionError(
                     "could not verify published destination identity: "
                     f"{destination}{partial}"
                 ) from error
-            if current_identity != candidate.identity:
+            if not matches:
                 partial = _cleanup_failed_publication(candidate)
                 raise AutoCADExecutionError(
-                    "published destination identity does not match the validated "
+                    "published destination identity or content does not match the validated "
                     f"temporary file: {destination}{partial}"
                 )
             published = candidate
         finally:
             try:
-                temporary.unlink()
+                if temporary is not None:
+                    if os.name == "nt" and candidate is not None:
+                        outcome = _delete_temporary_by_handle(
+                            temporary, candidate.identity, candidate.sha256
+                        )
+                        if outcome in {"owned-retained", "unverified"}:
+                            raise OSError(f"temporary file cleanup returned {outcome}")
+                    else:
+                        temporary.unlink()
             except FileNotFoundError:
                 pass
             except OSError as error:
@@ -1051,39 +1155,22 @@ def _capture_file_identity(path: Path) -> _FileIdentity:
 def _delete_owned_file_by_handle(published: _PublishedFile) -> str:
     """Delete only the file object opened and proven to be process-owned."""
 
-    if os.name != "nt":
-        return "unverified"
-    try:
-        with _open_delete_handle(published.path) as handle:
-            if _file_identity_from_handle(handle) != published.identity:
-                return "not-owned"
-            try:
-                current_sha256 = _sha256_file(published.path)
-            except OSError:
-                return "unverified"
-            if current_sha256 != published.sha256:
-                return "not-owned"
-            try:
-                _set_delete_disposition(handle)
-            except OSError:
-                return "owned-retained"
-            return "deleted"
-    except OSError:
-        return "unverified"
+    return _delete_temporary_by_handle(published.path, published.identity, published.sha256)
 
 
 def _delete_temporary_by_handle(
     path: Path, expected_identity: _FileIdentity, expected_sha256: str
 ) -> str:
-    """Delete only the uniquely-created temporary inode, never a path substitute."""
+    """Remove a staged or uncommitted output only after checking the same handle."""
 
     if os.name != "nt":
         return "unverified"
     try:
-        if _sha256_file(path) != expected_sha256:
-            return "not-owned"
         with _open_delete_handle(path) as handle:
             if _file_identity_from_handle(handle) != expected_identity:
+                return "not-owned"
+            # Reopening the path for reading conflicts with our own DELETE access.
+            if _sha256_windows_handle(handle) != expected_sha256:
                 return "not-owned"
             try:
                 _set_delete_disposition(handle)
@@ -1098,7 +1185,7 @@ def _delete_temporary_by_handle(
 def _open_delete_handle(path: Path):
     with _open_windows_handle(
         path,
-        0x00010000 | 0x00000080,
+        0x80000000 | 0x00010000 | 0x00000080,
         share_mode=0x00000001,
     ) as handle:
         yield handle

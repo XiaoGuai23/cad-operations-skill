@@ -1,0 +1,37 @@
+{
+  "schema": "cad-project-editability/v1",
+  "layers": [
+    {
+      "layer": "DIM",
+      "allowed_types": [
+        "DIMENSION"
+      ],
+      "minimum_counts": {
+        "DIMENSION": 2
+      },
+      "locked": false,
+      "visible": true,
+      "plottable": true,
+      "color_aci": 3,
+      "lineweight": 35
+    },
+    {
+      "layer": "OUTLINE",
+      "minimum_counts": {
+        "CIRCLE": 1,
+        "LWPOLYLINE": 1
+      },
+      "locked": false,
+      "visible": true,
+      "plottable": true,
+      "color_aci": 7,
+      "lineweight": 70
+    }
+  ],
+  "forbidden_objects": [
+    "xref",
+    "image",
+    "underlay",
+    "proxy"
+  ]
+}

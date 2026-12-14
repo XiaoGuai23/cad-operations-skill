@@ -203,8 +203,14 @@ def test_upgrade_2_context_aware_table_unrolling_colloquial_superlatives_and_llm
     assert set(by_h2.keys()) == {h_left, h_mid}
 
     # 3. Anti-hallucination filter on optional OpenAI-compatible LLM adapter
+    source_text = "做一个圆盘外圈180中间通眼60"
+    received: list[tuple[str, str]] = []
+
     class _MockLLMHandler(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
+            # Closing a socket with unread POST data can reset the response on Windows.
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, request["messages"][-1]["content"]))
             body = json.dumps(
                 {
                     "choices": [
@@ -239,7 +245,7 @@ def test_upgrade_2_context_aware_table_unrolling_colloquial_superlatives_and_llm
     th.start()
     try:
         llm_res = try_llm_semantic_brief_supplement(
-            "做一个圆盘外圈180中间通眼60",
+            source_text,
             api_key="test-local-key",
             base_url=f"http://127.0.0.1:{srv.server_port}/v1",
             timeout_sec=3.0,
@@ -248,6 +254,7 @@ def test_upgrade_2_context_aware_table_unrolling_colloquial_superlatives_and_llm
         srv.shutdown()
         srv.server_close()
 
+    assert received == [("/v1/chat/completions", source_text)]
     assert llm_res is not None
     assert llm_res["parameters"]["outer_diameter"] == pytest.approx(180.0)
     assert llm_res["parameters"]["bore_diameter"] == pytest.approx(60.0)

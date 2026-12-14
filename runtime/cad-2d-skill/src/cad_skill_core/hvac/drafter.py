@@ -21,7 +21,8 @@ from ezdxf.document import Drawing
 from ezdxf.layouts import Modelspace
 
 from cad_skill_core.civil.symbols import attach_sheet_metadata
-from cad_skill_core.geometry.dxf_writer import save_dxf_deterministic
+from cad_skill_core.fonts.style_map import apply_generated_style_fonts
+from cad_skill_core.geometry.dxf_writer import mark_titleblock_item, save_dxf_deterministic
 
 from .models import (
     HVAC_STEEL_PIPE_TABLE,
@@ -149,6 +150,7 @@ def _save_hvac_dxf_atomic(doc: Drawing, output_dxf_path: Path) -> Path:
     """Persist `doc` atomically via same-directory `NamedTemporaryFile`, `doc.audit()`, deterministic metadata, and `os.replace`."""
     out = Path(output_dxf_path).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
+    apply_generated_style_fonts(doc, ["HVAC_TEXT", "HVAC_TITLE", "ARCH_STYLE"])
     aud = doc.audit()
     if aud.has_errors:
         raise ValueError(f"Generated HVAC DXF failed pre-save audit ({out.name}): {len(aud.errors)} errors")
@@ -290,6 +292,18 @@ def _draw_plan_axis_grid_and_dims(
         placer.add_box((x_min - 4550.0, y_min - 600.0, x_min - 900.0, y_max + 600.0), kind="dim", penalty=1e6)
 
 
+def _sheet_trim(msp: Modelspace, x0: float, y0: float, x1: float, y1: float) -> None:
+    # Keep thin pen 8 for the paper cut line. FRAME distinguishes it from content.
+    msp.add_lwpolyline(
+        [(x0, y0), (x1, y0), (x1, y1), (x0, y1)], close=True,
+        dxfattribs={"layer": "FRAME", "lineweight": 15, "color": 8},
+    )
+
+
+def _title_field(msp: Modelspace, text: str, x: float, y: float, **style: Any) -> None:
+    mark_titleblock_item(add_hvac_text(msp, text, x, y, **style))
+
+
 def _update_or_draw_sheet_title_block(
     doc: Drawing,
     msp: Modelspace,
@@ -330,7 +344,7 @@ def _update_or_draw_sheet_title_block(
     if not updated:
         ix0, iy0 = sx0 + 2500.0, sy0 + 1000.0
         ix1, iy1 = sx1 - 1000.0, sy1 - 1000.0
-        msp.add_lwpolyline([(sx0, sy0), (sx1, sy0), (sx1, sy1), (sx0, sy1)], close=True, dxfattribs={"layer": "THIN"})
+        _sheet_trim(msp, sx0, sy0, sx1, sy1)
         msp.add_lwpolyline([(ix0, iy0), (ix1, iy0), (ix1, iy1), (ix0, iy1)], close=True, dxfattribs={"layer": "FRAME"})
         tb_w, tb_h = 26000.0, 5600.0
         tx0, ty0 = ix1 - tb_w, iy0
@@ -338,11 +352,11 @@ def _update_or_draw_sheet_title_block(
         msp.add_line((tx0, ty0 + 1850.0), (ix1, ty0 + 1850.0), dxfattribs={"layer": "FRAME"})
         msp.add_line((tx0, ty0 + 3750.0), (ix1, ty0 + 3750.0), dxfattribs={"layer": "FRAME"})
         msp.add_line((tx0 + 15000.0, ty0), (tx0 + 15000.0, ty0 + 3750.0), dxfattribs={"layer": "FRAME"})
-        add_hvac_text(msp, f"{organization}  ·  {project_name}", tx0 + 13000.0, ty0 + 4400.0, height=340.0, align="CENTER")
-        add_hvac_text(msp, f"图名：{sheet_title}", tx0 + 600.0, ty0 + 2500.0, height=360.0, style="HVAC_TITLE", align="LEFT")
-        add_hvac_text(msp, f"比例：{scale_label}    单位：mm", tx0 + 15600.0, ty0 + 2500.0, height=300.0, align="LEFT")
-        add_hvac_text(msp, f"指导教师：{advisors or '—'}    标准：GB/T 50114-2010", tx0 + 600.0, ty0 + 650.0, height=280.0, align="LEFT")
-        add_hvac_text(msp, f"图号：{drawing_no}", tx0 + 20500.0, ty0 + 650.0, height=360.0, style="HVAC_TITLE", align="CENTER")
+        _title_field(msp, f"{organization}  ·  {project_name}", tx0 + 13000.0, ty0 + 4400.0, height=340.0, align="CENTER")
+        _title_field(msp, f"图名：{sheet_title}", tx0 + 600.0, ty0 + 2500.0, height=360.0, style="HVAC_TITLE", align="LEFT")
+        _title_field(msp, f"比例：{scale_label}    单位：mm", tx0 + 15600.0, ty0 + 2500.0, height=300.0, align="LEFT")
+        _title_field(msp, f"指导教师：{advisors or '—'}    标准：GB/T 50114-2010", tx0 + 600.0, ty0 + 650.0, height=280.0, align="LEFT")
+        _title_field(msp, f"图号：{drawing_no}", tx0 + 20500.0, ty0 + 650.0, height=360.0, style="HVAC_TITLE", align="CENTER")
         tb_box = (tx0, ty0, ix1, ty0 + tb_h)
 
     cx = 0.5 * (sx0 + 2500.0 + sx1 - 1000.0)
@@ -1261,7 +1275,7 @@ def generate_hvac_axonometric_sheet(
     doc.header["$EXTMAX"] = (sheet_w, sheet_h, 0.0)
     msp = doc.modelspace()
 
-    msp.add_lwpolyline([(0.0, 0.0), (sheet_w, 0.0), (sheet_w, sheet_h), (0.0, sheet_h)], close=True, dxfattribs={"layer": "THIN"})
+    _sheet_trim(msp, 0.0, 0.0, sheet_w, sheet_h)
     ix0, iy0, ix1, iy1 = 25.0, 10.0, sheet_w - 10.0, sheet_h - 10.0
     msp.add_lwpolyline([(ix0, iy0), (ix1, iy0), (ix1, iy1), (ix0, iy1)], close=True, dxfattribs={"layer": "FRAME"})
 
@@ -1271,11 +1285,11 @@ def generate_hvac_axonometric_sheet(
     msp.add_line((tx0, ty0 + 16.0), (ix1, ty0 + 16.0), dxfattribs={"layer": "FRAME"})
     msp.add_line((tx0, ty0 + 32.0), (ix1, ty0 + 32.0), dxfattribs={"layer": "FRAME"})
     msp.add_line((tx0 + 145.0, ty0), (tx0 + 145.0, ty0 + 32.0), dxfattribs={"layer": "FRAME"})
-    add_hvac_text(msp, f"{model.organization}  ·  {model.project_name}", tx0 + 120.0, ty0 + 38.0, height=3.4, align="CENTER")
-    add_hvac_text(msp, f"图名：{sheet_title}", tx0 + 5.0, ty0 + 21.5, height=3.5, style="HVAC_TITLE", align="LEFT")
-    add_hvac_text(msp, "比例：轴测示意    单位：m / mm", tx0 + 150.0, ty0 + 21.5, height=2.9, align="LEFT")
-    add_hvac_text(msp, f"指导教师：{model.advisors or '—'}    标准：GB/T 50114-2010", tx0 + 5.0, ty0 + 5.5, height=2.7, align="LEFT")
-    add_hvac_text(msp, f"图号：{drawing_no}", tx0 + 192.0, ty0 + 5.5, height=3.6, style="HVAC_TITLE", align="CENTER")
+    _title_field(msp, f"{model.organization}  ·  {model.project_name}", tx0 + 120.0, ty0 + 38.0, height=3.4, align="CENTER")
+    _title_field(msp, f"图名：{sheet_title}", tx0 + 5.0, ty0 + 21.5, height=3.5, style="HVAC_TITLE", align="LEFT")
+    _title_field(msp, "比例：轴测示意    单位：m / mm", tx0 + 150.0, ty0 + 21.5, height=2.9, align="LEFT")
+    _title_field(msp, f"指导教师：{model.advisors or '—'}    标准：GB/T 50114-2010", tx0 + 5.0, ty0 + 5.5, height=2.7, align="LEFT")
+    _title_field(msp, f"图号：{drawing_no}", tx0 + 192.0, ty0 + 5.5, height=3.6, style="HVAC_TITLE", align="CENTER")
 
     riser_span = model.riser_span_label()
     hdr_scope = f"{riser_span} 全系统完整表达" if riser_span else "全系统完整表达"
@@ -1922,7 +1936,7 @@ def generate_hvac_notes_and_schedule_sheet(
     doc.header["$EXTMAX"] = (sheet_w, sheet_h, 0.0)
     msp = doc.modelspace()
 
-    msp.add_lwpolyline([(0.0, 0.0), (sheet_w, 0.0), (sheet_w, sheet_h), (0.0, sheet_h)], close=True, dxfattribs={"layer": "THIN"})
+    _sheet_trim(msp, 0.0, 0.0, sheet_w, sheet_h)
     ix0, iy0, ix1, iy1 = 25.0, 10.0, sheet_w - 10.0, sheet_h - 10.0
     msp.add_lwpolyline([(ix0, iy0), (ix1, iy0), (ix1, iy1), (ix0, iy1)], close=True, dxfattribs={"layer": "FRAME"})
 
@@ -1932,11 +1946,11 @@ def generate_hvac_notes_and_schedule_sheet(
     msp.add_line((tx0, ty0 + 14.5), (ix1, ty0 + 14.5), dxfattribs={"layer": "FRAME"})
     msp.add_line((tx0, ty0 + 29.0), (ix1, ty0 + 29.0), dxfattribs={"layer": "FRAME"})
     msp.add_line((tx0 + 135.0, ty0), (tx0 + 135.0, ty0 + 29.0), dxfattribs={"layer": "FRAME"})
-    add_hvac_text(msp, f"{model.organization}  ·  {model.project_name}", tx0 + 110.0, ty0 + 34.5, height=3.1, align="CENTER")
-    add_hvac_text(msp, f"图名：{sheet_title}", tx0 + 4.0, ty0 + 19.5, height=3.0, style="HVAC_TITLE", align="LEFT")
-    add_hvac_text(msp, "比例：无比例    单位：mm", tx0 + 140.0, ty0 + 19.5, height=2.6, align="LEFT")
-    add_hvac_text(msp, f"指导教师：{model.advisors or '—'}    标准：GB/T 50114-2010", tx0 + 4.0, ty0 + 5.0, height=2.5, align="LEFT")
-    add_hvac_text(msp, f"图号：{drawing_no}", tx0 + 178.0, ty0 + 5.0, height=3.3, style="HVAC_TITLE", align="CENTER")
+    _title_field(msp, f"{model.organization}  ·  {model.project_name}", tx0 + 110.0, ty0 + 34.5, height=3.1, align="CENTER")
+    _title_field(msp, f"图名：{sheet_title}", tx0 + 4.0, ty0 + 19.5, height=3.0, style="HVAC_TITLE", align="LEFT")
+    _title_field(msp, "比例：无比例    单位：mm", tx0 + 140.0, ty0 + 19.5, height=2.6, align="LEFT")
+    _title_field(msp, f"指导教师：{model.advisors or '—'}    标准：GB/T 50114-2010", tx0 + 4.0, ty0 + 5.0, height=2.5, align="LEFT")
+    _title_field(msp, f"图号：{drawing_no}", tx0 + 178.0, ty0 + 5.0, height=3.3, style="HVAC_TITLE", align="CENTER")
 
     cx_hdr = 0.5 * (ix0 + ix1)
     add_hvac_text(msp, sheet_title, cx_hdr, iy1 - 11.0, height=5.8, style="HVAC_TITLE", align="CENTER")

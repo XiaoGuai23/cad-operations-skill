@@ -424,7 +424,7 @@ class LiveDrawArgs(StrictInputModel):
         default="auto",
         description=(
             "auto: COM if a running AutoCAD/ZWCAD/GstarCAD is found (Windows), else not_connected; "
-            "com: force COM; watched_dxf: rewrite a DXF inside the workspace stage by stage; "
+            "com: force COM; watched_dxf: create a new DXF inside the workspace and update it stage by stage; "
             "script_only: only write live_draw.ps1."
         ),
     )
@@ -436,7 +436,7 @@ class LiveDrawArgs(StrictInputModel):
     upto_stage: int | None = Field(default=None, ge=0, description="Stop after this 0-based stage.")
     live_dxf_path: str | None = Field(
         default=None,
-        description="watched_dxf target inside the MCP workspace (relative paths resolve under the new task output dir).",
+        description="New watched_dxf target inside the MCP workspace (relative paths resolve under the new task output dir).",
     )
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = Field(default="auto")
 
@@ -463,6 +463,8 @@ class ScoreDrawingArgs(StrictInputModel):
     drawing_set_manifest_path: str | None = Field(default=None, description="Optional cad-drawing-set/v1 manifest JSON path.")
     comment_ledger_path: str | None = Field(default=None, description="Optional cad-comment-ledger/v1 JSON path.")
     prior_acceptance_report_path: str | None = Field(default=None, description="Optional prior acceptance-report.json path to verify hash freshness.")
+    editability_rules_path: str | None = Field(default=None, description="Project rules JSON for delivery DWG readback.")
+    plot_layouts: list[str] | Literal["auto", "all"] = "auto"
     run_native_delivery: bool | None = Field(default=None, description="Explicitly enable or skip native CAD console execution.")
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = Field(default="autocad")
     ctb_path: str | None = Field(
@@ -785,6 +787,11 @@ class RunAcceptanceArgs(StrictInputModel):
     authorized_handles: list[str] | None = Field(default=None, description="Optional authorized handle allowlist.")
     authorized_box: list[float] | None = Field(default=None, description="Optional [xmin, ymin, xmax, ymax] authorized region.")
     comment_ledger_path: str | None = Field(default=None, description="Optional comment-ledger.json path.")
+    editability_rules_path: str | None = Field(default=None, description="Project rules JSON for delivery DWG readback.")
+    plot_layouts: list[str] | Literal["auto", "all"] = "auto"
+    drawing_set_manifest_path: str | None = None
+    prior_acceptance_report_path: str | None = None
+    supersede_stale_acceptance: bool = False
     visual_gate: bool = Field(default=False)
     emit_redline_diag: bool = Field(default=False)
     merkle_manifest: bool = Field(default=False)
@@ -2346,6 +2353,32 @@ def _handle_app_load_scene(
     )
 
 
+def _project_rules_path(sandbox: MCPWorkspaceSandbox, raw: str | None, tier: str) -> Path | None:
+    if raw is None:
+        return None
+    if not raw.strip() or tier != "delivery":
+        raise ValueError("editability_rules_path requires a nonempty JSON path and delivery acceptance")
+    return sandbox.resolve_readable_file(raw)
+
+
+def _acceptance_artifacts(report: dict[str, Any], out: Path, *diagnostics: Path | None) -> list[dict[str, Any]]:
+    """Publish only files created in this task. Never expose external inputs or scratch readbacks."""
+    files: list[Path | str | None] = [out, out.with_suffix(".md"), *diagnostics]
+    delivery = report["checks_by_id"]["formal_dwg_pdf_delivery"]["evidence"]
+    bound = delivery.get("bound_files") or {}
+    for raw, ext in (
+        (delivery.get("evidence_path"), ".json"),
+        ((bound.get("delivered_dwg") or {}).get("path"), ".dwg"),
+        ((bound.get("delivered_pdf") or {}).get("path"), ".pdf"),
+    ):
+        if not raw:
+            continue
+        path = Path(raw)
+        if not path.is_symlink() and path.suffix.lower() == ext and path.resolve().parent == out.parent.resolve():
+            files.append(path)
+    return _collect_file_artifacts(files)
+
+
 def _handle_score_drawing(
     sandbox: MCPWorkspaceSandbox, args: ScoreDrawingArgs
 ) -> tuple[dict[str, Any], Path | bytes | None, bool]:
@@ -2353,6 +2386,9 @@ def _handle_score_drawing(
         raise MCPSandboxError(
             "MCP server is running in READ_ONLY policy mode; delivery-tier and native CAD execution in cad_score_drawing are disabled."
         )
+    if args.editability_rules_path is not None and not args.include_unified_acceptance:
+        raise ValueError("editability_rules_path requires include_unified_acceptance")
+    rules_p = _project_rules_path(sandbox, args.editability_rules_path, args.acceptance_tier)
     dxf_file = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
     audit_candidate = dxf_file.parent / "audit.json"
     report = score_dxf_drawing(
@@ -2419,6 +2455,8 @@ def _handle_score_drawing(
             drawing_set_manifest=man_p,
             comment_ledger=led_p,
             prior_acceptance_report=prior_p,
+            editability_rules=rules_p,
+            plot_layouts=args.plot_layouts,
             run_native_delivery=eff_run_native,
             driver_preference=args.driver_preference,
             ctb_path=ctb_p,
@@ -2427,24 +2465,16 @@ def _handle_score_drawing(
         )
         payload["unified_acceptance"] = acc_rep
         is_err = acc_rep["status"] == "failed"
-        if not sandbox.read_only and args.task_id and out_rep_p is not None and out_rep_p.is_file():
-            try:
-                meta = sandbox.read_task_metadata(args.task_id)
-                meta["unified_acceptance"] = acc_rep
-                arts = list(meta.get("artifacts") or [])
-                if not any(a.get("name") == out_rep_p.name for a in arts):
-                    arts.append(
-                        {
-                            "name": out_rep_p.name,
-                            "path": str(out_rep_p.resolve()),
-                            "size": out_rep_p.stat().st_size,
-                            "sha256": sha256_file(out_rep_p),
-                        }
-                    )
-                meta["artifacts"] = arts
-                sandbox.write_task_metadata(args.task_id, meta)
-            except Exception:
-                pass
+        task_id = args.task_id or payload.get("acceptance_task_id")
+        if not sandbox.read_only and task_id and out_rep_p is not None and out_rep_p.is_file():
+            published = _acceptance_artifacts(acc_rep, out_rep_p)
+            acc_rep.update(task_id=task_id, artifacts=published)
+            has_meta = (sandbox.resolve_task_dir(task_id) / "task-meta.json").is_file()
+            meta = sandbox.read_task_metadata(task_id) if has_meta else {"domain": "acceptance"}
+            meta["unified_acceptance"] = acc_rep
+            refreshed = {a["name"] for a in published}
+            meta["artifacts"] = [a for a in meta.get("artifacts", []) if a.get("name") not in refreshed] + published
+            sandbox.write_task_metadata(task_id, meta)
     return payload, None, is_err
 
 
@@ -3425,6 +3455,9 @@ def _handle_generate_civil_bridge(
 def _handle_run_acceptance(
     sandbox: MCPWorkspaceSandbox, args: RunAcceptanceArgs
 ) -> tuple[dict[str, Any], Path | None, bool]:
+    rules_p = _project_rules_path(sandbox, args.editability_rules_path, args.tier)
+    manifest = sandbox.resolve_readable_file(args.drawing_set_manifest_path) if args.drawing_set_manifest_path else None
+    prior = sandbox.resolve_readable_file(args.prior_acceptance_report_path) if args.prior_acceptance_report_path else None
     src_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
     base_dxf = sandbox.resolve_readable_file(args.baseline_dxf_path) if args.baseline_dxf_path else None
     ledger_p = sandbox.resolve_readable_file(args.comment_ledger_path) if args.comment_ledger_path else None
@@ -3450,6 +3483,11 @@ def _handle_run_acceptance(
         authorized_handles=args.authorized_handles,
         authorized_region_box=args.authorized_box,
         comment_ledger=ledger_p,
+        drawing_set_manifest=manifest,
+        prior_acceptance_report=prior,
+        supersede_stale_acceptance=args.supersede_stale_acceptance,
+        editability_rules=rules_p,
+        plot_layouts=args.plot_layouts,
         run_native_delivery=run_native,
         driver_preference=args.driver_preference,
         ctb_path=ctb_p,
@@ -3459,14 +3497,7 @@ def _handle_run_acceptance(
         emit_redline_png_path=diag_png,
         merkle_manifest=args.merkle_manifest,
     )
-    extra_arts = _collect_file_artifacts(
-        [
-            out_rep,
-            acc_dir / "merkle-delivery-manifest.json",
-            diag_dxf,
-            diag_png,
-        ]
-    )
+    extra_arts = _acceptance_artifacts(report, out_rep, acc_dir / "merkle-delivery-manifest.json", diag_dxf, diag_png)
     payload = {"task_id": acc_id, "domain": "acceptance", "artifacts": extra_arts, **report}
     merkle_file = acc_dir / "merkle-delivery-manifest.json"
     if args.merkle_manifest and merkle_file.is_file():

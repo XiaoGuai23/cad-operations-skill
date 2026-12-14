@@ -2,7 +2,7 @@
 
 Every revision operation emits explicit, typed `PostConditionSpec` assertions.
 After the deterministic CAD kernel writes `revised.dxf` to disk, this verifier
-reopens BOTH `baseline.dxf` and `revised.dxf` via `ezdxf.readfile()`, converts
+reopens both `baseline.dxf` and `revised.dxf` via `read_dxf_private()`, converts
 all geometry into physical millimetres (`mm`) via `$INSUNITS`, and checks each
 assertion item-by-item.
 
@@ -16,14 +16,15 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
-from math import atan, cos, hypot, isclose, pi, radians, sin
+from math import atan, cos, hypot, isclose, isfinite, pi, radians, sin
 from pathlib import Path
 import re
 from typing import Annotated, Any, Literal, Union
 
-import ezdxf
 from ezdxf import bbox
 from pydantic import BaseModel, ConfigDict, Field
+
+from cad_skill_core.dxf_safety import read_dxf_private
 
 from .common import RevisionError, compare_untouched, snapshot_modelspace
 
@@ -58,7 +59,7 @@ def _doc_scale_mm(doc_units: int) -> float:
 
 def _normalize_dimlfac_for_space(raw_lfac: float, *, is_paperspace: bool) -> float:
     """Apply AutoCAD `$DIMLFAC` sign semantics: negative values apply ONLY to PaperSpace viewport dimensions."""
-    if abs(raw_lfac) <= 1e-6:
+    if not isfinite(raw_lfac) or abs(raw_lfac) <= 1e-6:
         return 1.0
     if raw_lfac < 0.0:
         return abs(raw_lfac) if is_paperspace else 1.0
@@ -74,7 +75,7 @@ def resolve_effective_dimlfac(doc: Any, dim_ent: Any | None = None) -> float:
         except Exception:
             is_paperspace = False
         try:
-            ovr = dim_ent.get_acad_dstyle(doc)
+            ovr = dim_ent.get_acad_dstyle(dim_ent.get_dim_style())
             if "dimlfac" in ovr and abs(float(ovr["dimlfac"])) > 1e-6:
                 return _normalize_dimlfac_for_space(float(ovr["dimlfac"]), is_paperspace=is_paperspace)
         except Exception:
@@ -406,8 +407,8 @@ def verify_revision_post_conditions(
     checks: Sequence[PostConditionSpec | dict[str, Any]],
 ) -> dict[str, Any]:
     """Reopen `baseline_dxf` & `revised_dxf` from disk and verify every post-condition item."""
-    base_doc = ezdxf.readfile(Path(baseline_dxf))
-    rev_doc = ezdxf.readfile(Path(revised_dxf))
+    base_doc = read_dxf_private(Path(baseline_dxf))
+    rev_doc = read_dxf_private(Path(revised_dxf))
     doc_units = int(getattr(rev_doc, "units", 0) or 0)
     scale_mm = _doc_scale_mm(doc_units)
     doc_dimlfac = resolve_document_dimlfac(rev_doc)

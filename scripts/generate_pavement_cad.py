@@ -15,6 +15,8 @@ import math
 import os
 import re
 import subprocess
+import sys
+import warnings
 from datetime import date
 from pathlib import Path
 from typing import Any, Iterable
@@ -45,6 +47,17 @@ def mm_label(mm: float) -> str:
     return f"{mm:g}mm"
 
 
+def _length_mm(value: Any, unit: str, field: str) -> float:
+    """Normalize geometry before laying out either the R2010 or stdlib drawing."""
+    factor = {"mm": 1.0, "cm": 10.0, "m": 1000.0}.get(str(unit).strip().lower())
+    if factor is None:
+        raise ValueError(f"unsupported pavement {field} unit {unit!r}")
+    length = float(value) * factor
+    if not math.isfinite(length) or length <= 0.0:
+        raise ValueError(f"{field} 必须为有限正数")
+    return length
+
+
 def esc_dxf_text(s: Any) -> str:
     # Keep Unicode text directly; escape DXF-sensitive control chars.
     return str(s).replace("\r", " ").replace("\n", " ").replace("\\", "\\\\")
@@ -60,8 +73,17 @@ def _r12_unicode_escape(error: UnicodeEncodeError) -> tuple[str, int]:
 class DXF:
     """Dual-backend DXF builder (ezdxf R2010 primary + stdlib AC1009 R12 fallback)."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, font: str | None = None) -> None:
+        # Both writers store a STYLE filename. In R12 the value occupies one
+        # raw group-code line, so reject paths and record delimiters up front.
+        if font is not None and (
+            not isinstance(font, str) or not font or not font.isprintable()
+            or font != font.strip() or font.endswith(".") or re.search(r'[<>:"/\\|?*]', font)
+        ):
+            raise ValueError("font 必须是单个字库文件名，不能包含路径或控制字符")
+        self.font = font
         self.entities: list[str] = []
+        self._r12_edges: set[tuple[str, str, str]] = set()
         self._records: list[tuple[str, dict[str, Any]]] = []
         self.layers: dict[str, int] = {
             "0": 7,
@@ -77,13 +99,24 @@ class DXF:
         self.layers.setdefault(name, int(color))
         return name
 
+    def _r12_edge(self, x1: float, y1: float, x2: float, y2: float, layer: str) -> None:
+        # Adjacent layers share one outline and one dimension extension.
+        # Only merge identical R12 primitives on the same layer. Native
+        # closed outlines and DIMENSION records remain independently editable.
+        a, b = f"{x1:.3f},{y1:.3f}", f"{x2:.3f},{y2:.3f}"
+        key = (layer, min(a, b), max(a, b))
+        if key in self._r12_edges:
+            return
+        self._r12_edges.add(key)
+        self.entities.append(
+            f"0\nLINE\n8\n{layer}\n10\n{x1:.3f}\n20\n{y1:.3f}\n30\n0\n11\n{x2:.3f}\n21\n{y2:.3f}\n31\n0\n"
+        )
+
     def line(self, x1: float, y1: float, x2: float, y2: float, layer: str = "0", color: int | None = None) -> None:
         if color is not None:
             self.layer(layer, color)
         self._records.append(("line", {"x1": x1, "y1": y1, "x2": x2, "y2": y2, "layer": layer}))
-        self.entities.append(
-            f"0\nLINE\n8\n{layer}\n10\n{x1:.3f}\n20\n{y1:.3f}\n30\n0\n11\n{x2:.3f}\n21\n{y2:.3f}\n31\n0\n"
-        )
+        self._r12_edge(x1, y1, x2, y2, layer)
 
     def rect(self, x: float, y: float, w: float, h: float, layer: str = "OUTLINE") -> None:
         pts = [(x, y), (x + w, y), (x + w, y - h), (x, y - h)]
@@ -112,9 +145,7 @@ class DXF:
         if closed and len(pts_list) >= 3:
             pairs.append((pts_list[-1], pts_list[0]))
         for (x1, y1), (x2, y2) in pairs:
-            self.entities.append(
-                f"0\nLINE\n8\n{layer}\n10\n{x1:.3f}\n20\n{y1:.3f}\n30\n0\n11\n{x2:.3f}\n21\n{y2:.3f}\n31\n0\n"
-            )
+            self._r12_edge(x1, y1, x2, y2, layer)
 
     def arrow(self, x: float, y: float, angle: float, size: float = 90, layer: str = "DIM") -> None:
         for da in (math.radians(150), -math.radians(150)):
@@ -122,9 +153,12 @@ class DXF:
             y2 = y + size * math.sin(angle + da)
             self.line(x, y, x2, y2, layer)
 
-    def dim_horizontal(self, x1: float, x2: float, y: float, label: str, ext_top: float, layer: str = "DIM") -> None:
+    def dim_horizontal(
+        self, x1: float, x2: float, y: float, label: str, ext_top: float, layer: str = "DIM",
+        *, template: str | None = None,
+    ) -> None:
         self._records.append(
-            ("dim_h", {"x1": x1, "x2": x2, "y": y, "label": str(label), "ext_top": ext_top, "layer": layer})
+            ("dim_h", {"x1": x1, "x2": x2, "y": y, "label": template or str(label), "ext_top": ext_top, "layer": layer})
         )
         # Fallback R12 primitives
         for px, py, qx, qy in [(x1, ext_top, x1, y), (x2, ext_top, x2, y), (x1, y, x2, y)]:
@@ -143,9 +177,16 @@ class DXF:
             f"0\nTEXT\n8\n{layer}\n10\n{tx:.3f}\n20\n{ty:.3f}\n30\n0\n40\n120.000\n1\n{esc_dxf_text(label)}\n7\nCNSTYLE\n72\n1\n11\n{tx:.3f}\n21\n{ty:.3f}\n31\n0\n"
         )
 
-    def dim_vertical(self, x: float, y_top: float, y_bot: float, label: str, layer: str = "DIM", x_ref: float | None = None) -> None:
+    def dim_vertical(
+        self, x: float, y_top: float, y_bot: float, label: str, layer: str = "DIM",
+        x_ref: float | None = None, *, exaggeration: float | None = None, row: float | None = None,
+    ) -> None:
+        mid = (y_top + y_bot) / 2.0
+        left_side = x_ref is not None and x < x_ref
+        location = None if row is None else (x + (-480.0 if left_side else 480.0), row)
         self._records.append(
-            ("dim_v", {"x": x, "x_ref": x if x_ref is None else x_ref, "y_top": y_top, "y_bot": y_bot, "label": str(label), "layer": layer})
+            ("dim_v", {"x": x, "x_ref": x if x_ref is None else x_ref, "y_top": y_top, "y_bot": y_bot,
+                       "label": str(label), "layer": layer, "exaggeration": exaggeration, "location": location})
         )
         # Fallback R12 primitives
         self.entities.append(
@@ -158,9 +199,20 @@ class DXF:
                 self.entities.append(
                     f"0\nLINE\n8\n{layer}\n10\n{x:.3f}\n20\n{ay:.3f}\n30\n0\n11\n{bx:.3f}\n21\n{by:.3f}\n31\n0\n"
                 )
-        tx, ty = x + 80.0, (y_top + y_bot) / 2.0 - 45.0
+        tx, ty = x + 80.0, mid - 45.0
+        align = ""
+        if location is not None:
+            # Only R12 uses these lines. Keep them out of the native builder's records.
+            tx, ty = location[0], location[1] - 45.0
+            align = f"72\n1\n11\n{tx:.3f}\n21\n{ty:.3f}\n31\n0\n"
+            tip = tx + (290.0 if left_side else -290.0)
+            segments = [(x, mid, tip, location[1])]
+            if x_ref is not None:
+                segments.extend((x, y, x_ref, y) for y in (y_top, y_bot))
+            for x1, y1, x2, y2 in segments:
+                self._r12_edge(x1, y1, x2, y2, layer)
         self.entities.append(
-            f"0\nTEXT\n8\n{layer}\n10\n{tx:.3f}\n20\n{ty:.3f}\n30\n0\n40\n100.000\n1\n{esc_dxf_text(label)}\n7\nCNSTYLE\n"
+            f"0\nTEXT\n8\n{layer}\n10\n{tx:.3f}\n20\n{ty:.3f}\n30\n0\n40\n100.000\n1\n{esc_dxf_text(label)}\n7\nCNSTYLE\n{align}"
         )
 
     def hatch_diagonal(self, x: float, y_top: float, w: float, h: float, spacing: float = 180, layer: str = "HATCH") -> None:
@@ -171,6 +223,8 @@ class DXF:
         y_bot = y_top - h
         c_min = y_bot - (x + w)
         c_max = y_top - x
+        if not all(math.isfinite(v) and v + spacing > v for v in (c_min, c_max)):
+            raise ValueError("填充边界或间距超出有效范围")
         c = c_min
         while c <= c_max + 1e-6:
             candidates: list[tuple[float, float]] = []
@@ -198,7 +252,7 @@ class DXF:
         doc = ezdxf.new("R2010", setup=True)
         doc.units = ezdxf.units.MM
         if "CNSTYLE" not in doc.styles:
-            doc.styles.add("CNSTYLE", font="simsun.ttc")
+            doc.styles.add("CNSTYLE", font=self.font or "simsun.ttc")
         dimstyle = "PAVEMENT_MODEL_DIM"
         if dimstyle not in doc.dimstyles:
             doc.dimstyles.add(
@@ -211,7 +265,10 @@ class DXF:
                     "dimexo": 30.0,
                     "dimexe": 45.0,
                     "dimtad": 1,
-                    "dimdec": 0,
+                    "dimdec": 6,
+                    "dimrnd": 1e-6,  # Keep fractions when a saved style is reloaded and rendered.
+                    "dimzin": 8,
+                    "dimdsep": ord("."),
                     "dimclrd": 2,
                     "dimclre": 2,
                     "dimclrt": 2,
@@ -259,21 +316,54 @@ class DXF:
                 )
                 ov.render()
             elif kind == "dim_v":
+                name = dimstyle
+                label = data["label"]
+                if data["exaggeration"] is not None:
+                    unit = label[-2:]
+                    name = f"PAVEMENT_MODEL_THICKNESS_{unit.upper()}"
+                    if name not in doc.dimstyles:
+                        style = doc.dimstyles.duplicate_entry(dimstyle, name)
+                        style.dxf.dimlfac = (0.1 if unit == "cm" else 1.0) / data["exaggeration"]
+                        style.dxf.dimtih = style.dxf.dimtoh = 1
+                        style.dxf.dimasz = 36.0
+                    label = f"<>{unit}"
                 ov = msp.add_linear_dim(
                     base=(data["x"], (data["y_top"] + data["y_bot"]) / 2.0),
                     p1=(data["x_ref"], data["y_top"]),
                     p2=(data["x_ref"], data["y_bot"]),
                     angle=90.0,
-                    text=data["label"],
-                    dimstyle=dimstyle,
+                    text=label,
+                    dimstyle=name,
                     dxfattribs={"layer": layer},
                 )
+                if data["location"] is not None:
+                    ov.set_location(data["location"], leader=True)
                 ov.render()
+        if self.font is None:
+            self._apply_default_font(doc)
         doc.saveas(path)
         reopened = ezdxf.readfile(path)
         auditor = reopened.audit()
         if auditor.has_errors:
             raise RuntimeError(f"DXF audit failed with {len(auditor.errors)} error(s)")
+
+    @staticmethod
+    def _apply_default_font(doc: Any) -> None:
+        # Prefer this checkout over a different installed version. The standalone
+        # generator remains usable with ezdxf alone and in stdlib-only R12 mode.
+        src = Path(__file__).resolve().parents[1] / "runtime" / "cad-2d-skill" / "src"
+        local = src.is_dir() and (not sys.path or sys.path[0] != str(src))
+        if local:
+            sys.path.insert(0, str(src))
+        try:
+            from cad_skill_core.fonts.style_map import apply_generated_style_fonts
+        except ImportError as exc:
+            warnings.warn(f"Cannot verify CNSTYLE glyph coverage: {exc}", stacklevel=2)
+        else:
+            apply_generated_style_fonts(doc, ["CNSTYLE"])
+        finally:
+            if local:
+                sys.path.remove(str(src))
 
     def _write_r12_ascii(self, path: Path) -> None:
         # Valid AC1009 (R12) DXF requires no handles (5), owners (330), subclass markers (100), or OBJECTS section.
@@ -364,7 +454,7 @@ CNSTYLE
 42
 2.5
 3
-simsun.ttc
+{self.font or "simsun.ttc"}
 4
 
 0
@@ -408,17 +498,26 @@ def make_drawing(spec: dict[str, Any], outdir: Path, *, force_stdlib: bool = Fal
     basename = clean_basename(spec.get("output_basename") or spec.get("title") or "pavement_structure")
     dxf_path = outdir / f"{basename}.dxf"
 
-    width = float(spec.get("width", 10000))
-    vex = float(spec.get("vertical_exaggeration", 5))
-    title = spec.get("title", "路面结构图")
     units = spec.get("units", "mm")
+    if spec.get("width") is not None:
+        width = _length_mm(spec["width"], spec.get("width_unit", units), "width")
+    else:
+        width = next(
+            (_length_mm(spec[f"width_{u}"], u, "width")
+             for u in ("m", "cm", "mm") if spec.get(f"width_{u}") is not None),
+            10000.0,
+        )
+    vex = float(spec.get("vertical_exaggeration", 5))
+    if not math.isfinite(vex) or vex <= 0:
+        raise ValueError("vertical_exaggeration 必须为有限正数")
+    title = spec.get("title", "路面结构图")
 
     left = 1000.0
     top = 0.0
     label_x = left + width + 700
-    dim_x = left + width + 300
+    dim_x = left - 300
 
-    d = DXF()
+    d = DXF(font=spec.get("font"))
     d.layer("PAVEMENT", 7)
     d.layer("HATCH", 8)
     d.layer("DIM", 2)
@@ -442,17 +541,18 @@ def make_drawing(spec: dict[str, Any], outdir: Path, *, force_stdlib: bool = Fal
         edge_drop = (width / 2) * slope / 100.0
         d.line(left, top - edge_drop * 0.25, crown_x, top, "PAVEMENT")
         d.line(crown_x, top, left + width, top - edge_drop * 0.25, "PAVEMENT")
-        d.text(crown_x, top + 120, f"路拱横坡 {slope:g}%", 110, "TEXT", "C")
+        d.text(crown_x - 100, top + 170, f"路拱横坡 {slope:g}%", 110, "TEXT", "R")
     else:
         d.line(left, top, left + width, top, "PAVEMENT")
 
     y = top
     total = 0.0
+    last_row = math.inf
     for idx, layer in enumerate(layers):
-        th = float(layer.get("thickness", 0))
-        if th <= 0:
-            raise ValueError(f"第 {idx+1} 层 thickness 必须大于 0")
+        th = _length_mm(layer.get("thickness", 0), layer.get("unit", units), f"第 {idx+1} 层 thickness")
         draw_h = th * vex
+        if not math.isfinite(y - draw_h) or y - draw_h >= y:
+            raise ValueError(f"第 {idx+1} 层绘制高度超出有效范围")
         color = int(layer.get("color", ACI_COLORS[idx % len(ACI_COLORS)]))
         d.layer(f"LAYER_{idx+1:02d}", color)
         d.rect(left, y, width, draw_h, "PAVEMENT")
@@ -465,9 +565,12 @@ def make_drawing(spec: dict[str, Any], outdir: Path, *, force_stdlib: bool = Fal
         label = f"{label}  厚 {mm_label(th)}"
         if note:
             label += f"（{note}）"
-        d.text(label_x, y - draw_h / 2 - 45, label, 115, "TEXT", "L")
-        d.line(left + width, y - draw_h / 2, label_x - 100, y - draw_h / 2, "TEXT")
-        d.dim_vertical(dim_x, y, y - draw_h, mm_label(th), "DIM", x_ref=left + width)
+        mid = y - draw_h / 2
+        row = min(mid, last_row - 210.0)
+        last_row = row
+        d.text(label_x, row - 45, label, 115, "TEXT", "L")
+        d.line(left + width, mid, label_x - 100, row, "TEXT")
+        d.dim_vertical(dim_x, y, y - draw_h, mm_label(th), "DIM", x_ref=left, exaggeration=vex, row=row)
 
         y -= draw_h
         total += th
@@ -477,11 +580,11 @@ def make_drawing(spec: dict[str, Any], outdir: Path, *, force_stdlib: bool = Fal
     # Centerline
     if spec.get("centerline", True):
         cx = left + width / 2
-        d.line(cx, top + 300, cx, bottom - 450, "CENTER")
+        d.line(cx, top + 300, cx, bottom - 150, "CENTER")
         d.text(cx + 80, top + 170, "道路中心线", 110, "CENTER", "L")
 
     # Dimensions and notes
-    d.dim_horizontal(left, left + width, bottom - 380, f"路面宽度 {width:g}{units}", bottom, "DIM")
+    d.dim_horizontal(left, left + width, bottom - 380, f"路面宽度 {width:g}mm", bottom, "DIM", template="路面宽度 <>mm")
     d.text(left, bottom - 760, f"总结构厚度：{mm_label(total)}；竖向放大：{vex:g} 倍。", 130, "TEXT", "L")
     scale_note = spec.get("scale_note") or ("水平按实际尺寸绘制，竖向放大示意。" if vex != 1 else "按实际尺寸绘制。")
     d.text(left, bottom - 980, scale_note, 110, "TEXT", "L")
@@ -492,8 +595,9 @@ def make_drawing(spec: dict[str, Any], outdir: Path, *, force_stdlib: bool = Fal
 
     # Simple border around used area
     right = label_x + 5200
-    low = min(ann_y - 200, bottom - 1300)
-    d.rect(left - 500, top + 1050, right - left + 900, (top + 1050) - low, "OUTLINE")
+    low = min(ann_y - 200, bottom - 1300, last_row - 300)
+    # Include the title cap height and leave space on the left for dimensions.
+    d.rect(left - 1450, top + 1450, right - left + 1850, (top + 1450) - low, "OUTLINE")
 
     d.write(dxf_path, force_stdlib=force_stdlib)
     return dxf_path

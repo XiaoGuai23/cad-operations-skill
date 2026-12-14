@@ -432,6 +432,7 @@ class MCPWorkspaceSandbox:
                     )
             except OSError as exc:
                 raise MCPSandboxError(f"cannot inspect watched_dxf target {raw!r}: {exc}") from exc
+            raise MCPSandboxError("Choose a new watched DXF path; this file already exists")
         resolved.parent.mkdir(parents=True, exist_ok=True)
         return resolved
 

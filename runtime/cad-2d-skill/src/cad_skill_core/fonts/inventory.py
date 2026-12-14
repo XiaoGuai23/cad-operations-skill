@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import logging
+import os
 from pathlib import Path
 import threading
 from typing import Sequence
@@ -109,8 +111,16 @@ def discover_fonts(search_roots: Sequence[Path]) -> FontInventory:
     faces: list[FontFace] = []
     seen_names: set[str] = set()
     for root in search_roots:
-        for path in _font_paths(root):
-            face = _read_font_cached(path)
+        paths = _font_paths(root)
+        # Opening many newly installed files on Windows can dominate discovery.
+        # map yields in path order even when later names arrive first. Keep
+        # duplicate selection single-threaded and cmap loading demand-driven.
+        if os.name == "nt" and len(paths) >= 16 and TTFont is _DEFAULT_TTFONT:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                candidates = tuple(pool.map(_read_font_cached, paths))
+        else:
+            candidates = map(_read_font_cached, paths)
+        for face in candidates:
             if face is None or face.name.casefold() in seen_names:
                 continue
             seen_names.add(face.name.casefold())

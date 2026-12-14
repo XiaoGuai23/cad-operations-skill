@@ -72,6 +72,28 @@ For SolidWorks COM fallback:
 & "$env:SOLIDWORKS_MCP_HOME\.venv\Scripts\python.exe" -c "import win32com.client; print('win32com OK')"
 ```
 
+## 本机技能升级
+
+先在仓库根目录检查打包镜像和文档链接。可在独立目录预演安装，不影响其他项目或全局 Skill。每条命令单独执行。
+
+```powershell
+python scripts/sync_agent_skills.py --check
+python scripts/sync_agent_skills.py --report --dest output/skill-review
+python scripts/sync_agent_skills.py --dest output/skill-review
+python scripts/sync_agent_skills.py --report --dest output/skill-review
+```
+
+`--dest` 只更新指定的安装目录，生成主 Skill 和九个同级专业 Skill。不要指定仓库根、源 Skill 目录、重叠目标或链接目录。程序在安装前核对基线和本地文件，保留本地定制和有记录的本地删除。清单损坏、复制过程中发生外部改动或校验失败时，检查报错和备份目录，再重新生成报告。
+
+仅在确实需要更新全局 Skill 时使用以下命令。第一条只读比较上次安装清单、两处本机技能目录和当前源码。第二条会写入仓库镜像及全局 Skill 目录。
+
+```powershell
+python scripts/sync_agent_skills.py --global --report
+python scripts/sync_agent_skills.py --global
+```
+
+报告的 `updates` 是可更新项，`preserved` 是保留项，`local_deletions` 是本地已删除的路径，`conflicts` 表示本地和新版都改过同一路径。首次迁移优先以本地版本标签还原旧清单。无法核实旧版内容时，查看 `baseline` 和保留项，再决定如何合并。
+
 ## Workspace history
 
 Prior generated drawings, render crops, and patch scripts can be useful as examples, but treat them as provenance for one project rather than generic source of truth for new CAD tasks. For new work, start from an explicit JSON spec or CAD source file and regenerate outputs in the active workspace.

@@ -57,6 +57,30 @@ def test_discovery_reads_ttf_cmap_and_keeps_autocad_roots_first(tmp_path):
     assert shx.cmap == frozenset()
 
 
+def test_large_inventory_keeps_sorted_priority_and_lazy_cmaps(tmp_path, monkeypatch):
+    from cad_skill_core.fonts import inventory as fonts
+
+    primary, fallback = tmp_path / "CAD", tmp_path / "system"
+    primary.mkdir()
+    fallback.mkdir()
+    monkeypatch.setattr(fonts, "_FONT_FACE_CACHE", {})
+    monkeypatch.setattr(fonts, "_FONT_CMAP_CACHE", {})
+    _write_ttf(primary / "z.ttf", "Shared", {"文"})
+    _write_ttf(primary / "A.ttf", "Shared", {"中", "⌀"})
+    _write_ttf(fallback / "A.ttf", "Shared", {"字"})
+    for index in reversed(range(16)):
+        _write_ttf(primary / f"B{index:02d}.ttf", f"Other{index}", {"A"})
+    (primary / "broken.ttf").write_bytes(b"not a font")
+
+    for _ in range(2):
+        result = discover_fonts((primary, fallback))
+        assert tuple(result.names) == ("Shared", *(f"Other{i}" for i in range(16)))
+        assert result.find("Shared").path == primary / "A.ttf"
+        assert not fonts._FONT_CMAP_CACHE
+    assert result.find("Shared").cmap == frozenset({"中", "⌀"})
+    assert len(fonts._FONT_CMAP_CACHE) == 1
+
+
 def test_root_builder_enforces_autocad_precedence_for_duplicate_families(tmp_path):
     autocad_fonts = tmp_path / "autocad"
     windows_fonts = tmp_path / "windows"

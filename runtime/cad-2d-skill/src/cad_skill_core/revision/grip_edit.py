@@ -13,12 +13,11 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-import ezdxf
 from ezdxf.entities.dimstyleoverride import DimStyleOverride
 
-from cad_skill_core.dxf_safety import DEFAULT_MAX_ABS_COORD
+from cad_skill_core.dxf_safety import DEFAULT_MAX_ABS_COORD, read_dxf_private
 
-from .common import RevisionError, compare_untouched, sha256_file, snapshot_modelspace
+from .common import RevisionError, compare_untouched, save_revision_candidate, sha256_file, snapshot_modelspace
 from .dwg_ecosystem import guard_protected_ecosystem_handles
 from .transaction import DocumentCheckpoint
 
@@ -48,7 +47,7 @@ def apply_annotation_grip_drag(
     if expected_sha256 and expected_sha256.lower() != current_sha.lower():
         raise RevisionError("图纸版本哈希已变化，请刷新画布后再拖拽标注夹点。")
 
-    doc = ezdxf.readfile(src)
+    doc = read_dxf_private(src)
     hu = str(handle).strip().upper()
     guard_protected_ecosystem_handles(doc, [hu])
 
@@ -152,9 +151,9 @@ def apply_annotation_grip_drag(
     os.close(fd)
     tmp_p = Path(tmp_name)
     try:
-        doc.saveas(tmp_p)
+        save_revision_candidate(doc, tmp_p)
         if dtype == "DIMENSION":
-            rb_doc = ezdxf.readfile(tmp_p)
+            rb_doc = read_dxf_private(tmp_p)
             rb_ent = rb_doc.entitydb.get(hu)
             if rb_ent is None or not rb_ent.dxf.hasattr("text_midpoint"):
                 raise RevisionError(f"标注 #{hu} 保存回读校验失败：未找到标注文字中点")

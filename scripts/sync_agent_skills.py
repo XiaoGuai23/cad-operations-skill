@@ -17,12 +17,19 @@ from __future__ import annotations
 
 import argparse
 import ast
+from contextlib import contextmanager
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
+import subprocess
 import sys
+import tempfile
+import zipfile
 from typing import Any, Callable
 from urllib.parse import unquote
 import uuid
@@ -61,12 +68,21 @@ def _read_runtime_version(repo_root: Path = REPO_ROOT) -> str:
     return "2.15.1"
 
 
-def _win_long_path(p: Path) -> Path:
+def _win_long_path(p: Path, *, tree: bool = False) -> Path:
     if os.name == "nt":
         s = str(p)
-        if not s.startswith("\\\\?\\") and len(s) >= 220:
+        # copytree, rglob and temporary-directory cleanup create their own child paths.
+        # Extend the absolute root before recursion so those paths also work past MAX_PATH.
+        if not s.startswith("\\\\?\\") and (tree or len(s) >= 220):
+            if s.startswith("\\\\"):
+                return Path("\\\\?\\UNC\\" + s[2:])
             return Path("\\\\?\\" + s)
     return p
+
+
+def _temporary_tree():
+    root = _win_long_path(Path(tempfile.gettempdir()).resolve(), tree=True)
+    return tempfile.TemporaryDirectory(dir=root)
 
 
 def _fs_path(p: Path) -> Path:
@@ -248,9 +264,18 @@ def _is_external_or_anchor_target(target: str) -> bool:
 def verify_no_broken_markdown_links(skill_root: Path) -> list[str]:
     """Return broken relative Markdown links AND HTML `<img src=\"...\">` targets under `skill_root`."""
     broken: list[str] = []
+    display_root = skill_root
+    if skill_root.is_absolute():
+        skill_root = _win_long_path(skill_root, tree=True)
     md_files = [skill_root] if skill_root.is_file() else sorted(skill_root.rglob("*.md"))
     for md_file in md_files:
-        txt = md_file.read_text(encoding="utf-8")
+        if not md_file.is_file():
+            continue
+        try:
+            txt = md_file.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            broken.append(f"{md_file}: cannot validate links in non-UTF-8 Markdown")
+            continue
         stripped = re.sub(r"```.*?```", "", txt, flags=re.DOTALL)
         for m in _MD_REL_LINK_RE.finditer(stripped):
             target = m.group("target").strip()
@@ -268,6 +293,8 @@ def verify_no_broken_markdown_links(skill_root: Path) -> list[str]:
             resolved_img = (md_file.parent / decoded_img).resolve()
             if not resolved_img.exists():
                 broken.append(f"{md_file}: broken <img src> -> {img_target} (resolved: {resolved_img})")
+    if display_root != skill_root:
+        return [msg.replace(str(skill_root.parent), str(display_root.parent)) for msg in broken]
     return broken
 
 
@@ -401,31 +428,32 @@ def check_in_repo_bundles_drift(repo_root: Path = REPO_ROOT) -> list[str]:
     return drifts
 
 
-def _stage_router_skill(stage_root: Path, *, copy_function: CopyFn = shutil.copy2) -> Path:
+def _stage_router_skill(stage_root: Path, *, source: Path = REPO_ROOT, copy_function: CopyFn = shutil.copy2) -> Path:
     """Build `cad-operations` inside `stage_root` WITHOUT nested duplicate `companion-skills/*/SKILL.md`."""
     router_dst = stage_root / "cad-operations"
     router_dst.mkdir(parents=True, exist_ok=True)
-    copy_function(REPO_ROOT / "SKILL.md", router_dst / "SKILL.md")
+    copy_function(source / "SKILL.md", router_dst / "SKILL.md")
     _rewrite_installed_router_paths(router_dst / "SKILL.md")
-    if (REPO_ROOT / "agents").is_dir():
+    if (source / "agents").is_dir():
         _copy_tree_clean(
-            REPO_ROOT / "agents",
+            source / "agents",
             router_dst / "agents",
             include_agents_meta=True,
             copy_function=copy_function,
         )
-    _copy_tree_clean(REPO_ROOT / "references", router_dst / "references", copy_function=copy_function)
-    if (REPO_ROOT / "examples").is_dir():
-        _copy_tree_clean(REPO_ROOT / "examples", router_dst / "examples", copy_function=copy_function)
-    if SHOWCASE_SRC.is_dir():
+    _copy_tree_clean(source / "references", router_dst / "references", copy_function=copy_function)
+    if (source / "examples").is_dir():
+        _copy_tree_clean(source / "examples", router_dst / "examples", copy_function=copy_function)
+    showcase_src = source / "assets" / "showcase"
+    if showcase_src.is_dir():
         showcase_stage = router_dst / "assets" / "showcase"
         showcase_stage.parent.mkdir(parents=True, exist_ok=True)
-        _copy_tree_clean(SHOWCASE_SRC, showcase_stage, copy_function=copy_function)
+        _copy_tree_clean(showcase_src, showcase_stage, copy_function=copy_function)
     (router_dst / "skill-version.json").write_text(
         json.dumps(
             {
                 "name": "cad-operations",
-                "version": _read_runtime_version(REPO_ROOT),
+                "version": _read_runtime_version(source),
                 "mcp_service_version": "2.1.0",
                 "source_repository": str(REPO_ROOT),
             },
@@ -437,118 +465,480 @@ def _stage_router_skill(stage_root: Path, *, copy_function: CopyFn = shutil.copy
     return router_dst
 
 
+MANIFEST = ".cad-operations-manifest.json"
+DIR = "directory"
+
+
+def _stage_skills(source: Path, stage: Path, copy_function: CopyFn = shutil.copy2) -> list[str]:
+    _stage_router_skill(stage, source=source, copy_function=copy_function)
+    names = ["cad-operations"]
+    for comp in sorted((source / "companion-skills").iterdir()):
+        if comp.is_dir() and (comp / "SKILL.md").is_file():
+            _copy_tree_clean(comp, stage / comp.name, include_agents_meta=True, copy_function=copy_function)
+            _rewrite_flat_companion_paths(stage / comp.name)
+            names.append(comp.name)
+    return names
+
+
+def _is_link(path: Path) -> bool:
+    mode = path.lstat()
+    return stat.S_ISLNK(mode.st_mode) or bool(getattr(mode, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _inventory(root: Path, names: list[str]) -> dict[str, str]:
+    """Snapshot the managed trees, including untracked local data and empty directories."""
+    entries = {}
+
+    def visit(path: Path) -> None:
+        key = path.relative_to(root).as_posix()
+        if _is_link(path):
+            # Top-level skill links have always been swapped as opaque entries.
+            if key in names:
+                return
+            raise RuntimeError(f"Linked entry inside skill, leaving destination untouched: {path}")
+        if path.is_dir():
+            entries[key] = DIR
+            for child in path.iterdir():
+                visit(child)
+        elif path.is_file():
+            with path.open("rb") as stream:
+                entries[key] = hashlib.file_digest(stream, "sha256").hexdigest()
+        else:
+            raise RuntimeError(f"Unsupported file type inside skill: {path}")
+
+    for name in names:
+        if os.path.lexists(root / name):
+            visit(root / name)
+    return entries
+
+
+def _legacy_baseline(version: str, live: Path, current: dict[str, str]) -> dict[str, str] | None:
+    """Reconstruct the pre-manifest flat layout from local tagged data, without executing tagged code."""
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", version):
+        return None
+    paths = ["SKILL.md", "agents", "references", "examples", "assets/showcase", "companion-skills",
+             "runtime/cad-2d-skill/src/cad_skill_core/__init__.py"]
+    try:
+        archive = subprocess.run(["git", "-C", str(REPO_ROOT), "archive", "--format=zip",
+                                  f"refs/tags/v{version}", *paths], capture_output=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    with _temporary_tree() as temp:
+        source, flat = Path(temp) / "source", Path(temp) / "flat"
+        with zipfile.ZipFile(io.BytesIO(archive.stdout)) as snapshot:
+            snapshot.extractall(source)
+        if _read_runtime_version(source) != version:
+            return None
+        names = _stage_skills(source, flat)
+        baseline = _inventory(flat, names)
+        # Git archives contain canonical LF, while installations may have used a CRLF checkout.
+        for key in baseline.keys() & current.keys():
+            if baseline[key] == current[key] or DIR in (baseline[key], current[key]):
+                continue
+            original = (flat / key).read_bytes()
+            if b"\x00" not in original:
+                try:
+                    original.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                if original.replace(b"\r\n", b"\n") == (live / key).read_bytes().replace(b"\r\n", b"\n"):
+                    baseline[key] = current[key]
+        return baseline
+
+
+def _manifest_bytes(root: Path) -> bytes | None:
+    path = root / MANIFEST
+    if not os.path.lexists(path):
+        return None
+    if _is_link(path) or not path.is_file():
+        raise RuntimeError(f"Invalid skill manifest: {path}")
+    return path.read_bytes()
+
+
+def _parse_manifest(data: bytes, path: Path) -> dict:
+    def unique(items):
+        out = dict(items)
+        if len(items) != len(out):
+            raise ValueError("duplicate key")
+        return out
+
+    try:
+        obj = json.loads(data.decode("utf-8-sig"), object_pairs_hook=unique)
+        if (not isinstance(obj, dict) or type(obj.get("schema")) is not int or obj["schema"] != 1
+                or not isinstance(obj.get("version"), str) or not obj["version"].strip()
+                or not isinstance(obj.get("entries"), dict) or obj["entries"].get("cad-operations") != DIR
+                or not isinstance(obj.get("local_overrides", {}), dict)):
+            raise ValueError("invalid schema, version or inventory")
+        for field in ("entries", "local_overrides"):
+            inventory = obj.get(field, {})
+            seen = set()
+            for key, value in inventory.items():
+                parts = key.split("/")
+                if ("\\" in key or ":" in key or "\x00" in key
+                        or any(p in ("", ".", "..") for p in parts) or os.path.normcase(key) in seen):
+                    raise ValueError(f"invalid inventory path {key!r}")
+                seen.add(os.path.normcase(key))
+                if field == "entries" and len(parts) > 1 and inventory.get(key.rpartition("/")[0]) != DIR:
+                    raise ValueError(f"missing parent directory for {key!r}")
+                if field == "local_overrides" and value is None:
+                    continue
+                if value != DIR and (not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)):
+                    raise ValueError(f"invalid inventory digest for {key!r}")
+        return obj
+    except (ValueError, RecursionError) as exc:
+        raise RuntimeError(f"Invalid skill manifest {path}: {exc}") from exc
+
+
+def _make_plan(root: Path, stage: Path, names: list[str]) -> tuple[dict, dict, dict, dict]:
+    current = _inventory(root, names)
+    new = _inventory(stage, names)
+    metadata = "cad-operations/skill-version.json"
+    installed_version = None
+    if metadata in current:
+        try:
+            installed_version = json.loads((root / metadata).read_text(encoding="utf-8")).get("version")
+        except (ValueError, AttributeError, OSError):
+            pass
+    manifest_data = _manifest_bytes(root)
+    deleted: set[str] = set()
+    baseline = {}
+    baseline_version = None
+    origin = "unmanaged" if current else "empty"
+    if manifest_data is not None:
+        for name in names:
+            entry = root / name
+            if os.path.lexists(entry) and _is_link(entry):
+                raise RuntimeError(f"Managed skill replaced by a link, leaving destination untouched: {entry}")
+        manifest = _parse_manifest(manifest_data, root / MANIFEST)
+        baseline = manifest["entries"]
+        baseline_version = manifest["version"]
+        deleted = {k for k, v in manifest.get("local_overrides", {}).items() if v is None}
+        origin = "manifest"
+    elif installed_version:
+        baseline = _legacy_baseline(installed_version, root, current)
+        if baseline is None:
+            # Unknown historical bytes: preserve all collisions and possible deletions.
+            baseline = {key: new[key] for key in new if key not in current}
+            origin = "unverified_legacy"
+        else:
+            baseline_version = installed_version
+            origin = f"git_tag_v{installed_version}"
+
+    keep, updates, conflicts = [], [], []
+    merged = dict(new)
+    for key in sorted(new.keys() | baseline.keys() | current.keys() | deleted):
+        old, local, proposed = baseline.get(key), current.get(key), new.get(key)
+        # A previous local deletion survives a release that also removed this file.
+        # Recreating it locally (including restoring upstream bytes) clears this override.
+        if local is None and (key in deleted or (old is not None and proposed is None)):
+            keep.append(key)
+            merged.pop(key, None)
+            if proposed is not None and proposed != old:
+                conflicts.append(key)
+            continue
+        if proposed == local:
+            continue
+        if old == local:
+            updates.append(key)
+            continue
+        keep.append(key)
+        if proposed != old:
+            conflicts.append(key)
+        if local is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = local
+    # A local directory deletion also covers any newly added upstream descendants.
+    # Never allow a staged file to displace local descendants or overwrite a local parent file.
+    for key in sorted(list(merged), key=lambda key: (key.count("/"), key)):
+        parent = key.rpartition("/")[0]
+        if not parent or merged.get(parent) == DIR:
+            continue
+        if parent in current and current[parent] == DIR and key in current:
+            # An upstream file or deletion would hide a locally preserved descendant.
+            for ancestor in Path(key).parents:
+                path = ancestor.as_posix()
+                if path != "." and current.get(path) == DIR and merged.get(path) != DIR:
+                    merged[path] = DIR
+                    keep.append(path)
+                    conflicts.append(path)
+        else:
+            merged.pop(key)
+            keep.append(key)
+            conflicts.append(key)
+    preserved = sorted(set(keep))
+    report = {"installed_version": installed_version, "source_version": _read_runtime_version(REPO_ROOT),
+              "baseline_version": baseline_version, "baseline": origin, "updates": sorted(set(updates) - set(preserved)),
+              "preserved": preserved, "local_deletions": [key for key in preserved if key not in current],
+              "conflicts": sorted(set(conflicts))}
+    return report, current, new, merged
+
+
+def _overlay_local(root: Path, stage: Path, new: dict, merged: dict) -> None:
+    for key in sorted(new, key=lambda key: -key.count("/")):
+        if new[key] != merged.get(key) and (key not in merged or DIR in (new[key], merged[key])):
+            _remove_entry(stage / key)
+    for key in sorted(merged, key=lambda key: (key.count("/"), key)):
+        if merged[key] == new.get(key):
+            continue
+        target = stage / key
+        if merged[key] == DIR:
+            target.mkdir(exist_ok=True)
+        else:
+            _ensure_writable(target)
+            shutil.copy2(root / key, target)
+
+
+@contextmanager
+def _install_lock(root: Path):
+    """Advisory process lock, released by the OS even if the installer exits abruptly."""
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / ".cad-operations-sync.lock"
+    if os.path.lexists(lock_path) and (_is_link(lock_path) or not lock_path.is_file()):
+        raise RuntimeError(f"Invalid install lock: {lock_path}")
+    with lock_path.open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(f"Another skill sync is running for {root}") from exc
+        yield
+
+
+def _destination_roots(roots: list[Path]) -> list[Path]:
+    source = REPO_ROOT.resolve()
+    staged_sources = [source / folder for folder in (
+        "companion-skills", "references", "agents", "examples", "assets/showcase",
+        "runtime/cad-2d-skill/src/cad_skill_core/web_assets",
+    )]
+    targets = []
+    for path in roots:
+        raw = Path(path).expanduser().absolute()
+        # Inspect the original path before resolve() erases links and Windows junctions.
+        for part in (*reversed(raw.parents), raw):
+            if os.path.lexists(part) and _is_link(part):
+                raise ValueError(f"Linked skill destination component: {part}")
+        resolved = raw.resolve()
+        if resolved not in targets:
+            targets.append(resolved)
+    for root in targets:
+        if (source.is_relative_to(root) or any(root.is_relative_to(p) for p in staged_sources)
+                or any(ancestor in targets or os.path.lexists(ancestor / MANIFEST) for ancestor in root.parents)):
+            raise ValueError(f"Skill destination overlaps a source or installed tree: {root}")
+    return targets
+
+
+def _broken_links(root: Path, names: list[str]) -> dict[str, set[str]]:
+    return {
+        name: {message.replace(str(root), "<root>") for message in verify_no_broken_markdown_links(root / name)}
+        for name in names if (root / name).is_dir() and not _is_link(root / name)
+    }
+
+
+def _prepare_upgrade(root: Path, stage: Path, names: list[str]):
+    for name, broken in _broken_links(stage, names).items():
+        if broken:
+            raise RuntimeError(f"Broken links in staged skill {name}: {sorted(broken)}")
+    staged_skill_mds = [p for p in stage.rglob("SKILL.md") if p.is_file()]
+    if len(staged_skill_mds) != len(names):
+        raise RuntimeError(f"Expected {len(names)} SKILL.md files in staging, got {len(staged_skill_mds)}")
+    plan, current, new, merged = _make_plan(root, stage, names)
+    _overlay_local(root, stage, new, merged)
+    if _inventory(stage, names) != merged:
+        raise RuntimeError("Local skill files changed while staging; retry sync.")
+    staged_broken = _broken_links(stage, names) if plan["preserved"] else {}
+    if any(staged_broken.values()):
+        previous = _broken_links(root, names)
+        for name, broken in staged_broken.items():
+            introduced = broken - previous.get(name, set())
+            if introduced:
+                raise RuntimeError(f"Upgrade would introduce a broken link in {name}: {sorted(introduced)}")
+        plan["preserved_link_issues"] = sorted(msg for problems in staged_broken.values() for msg in problems)
+    return plan, current, new, merged, staged_broken
+
+
+def report_skill_roots(roots: list[Path]) -> dict:
+    """Compute a plan using temporary source staging only; never create or modify a destination."""
+    reports = {}
+    for root in _destination_roots(roots):
+        with _temporary_tree() as temp:
+            stage = Path(temp)
+            names = _stage_skills(REPO_ROOT, stage)
+            reports[str(root)] = _prepare_upgrade(_win_long_path(root, tree=True), stage, names)[0]
+    return reports
+
+
 def sync_global_skill_roots(
     roots: list[Path],
     *,
     copy_function: CopyFn = shutil.copy2,
     post_swap_validator: Callable[[Path], None] | None = None,
+    plans: dict | None = None,
 ) -> dict[str, list[str]]:
     """Atomically stage, link-verify, and swap the 10 CAD skills into each target host root."""
     installed: dict[str, list[str]] = {}
-    companion_dirs = sorted(p for p in COMPANIONS_SRC.iterdir() if p.is_dir() and (p / "SKILL.md").is_file())
-    expected_names = ["cad-operations", *[c.name for c in companion_dirs]]
+    for root in _destination_roots(roots):
+        fs_root = _win_long_path(root, tree=True)
+        with _install_lock(fs_root):
+            names, plan = _install_root(root, copy_function, post_swap_validator)
+            installed[str(root)] = names
+            if plans is not None:
+                plans[str(root)] = plan
+    return installed
 
-    for root in roots:
-        root = Path(root).expanduser().resolve()
-        root.mkdir(parents=True, exist_ok=True)
-        token = uuid.uuid4().hex[:6]
-        stage_dir = root / f".stg-{token}"
-        backup_dir = root / f".bak-{token}"
-        published_ok = False
-        rollback_verified = False
+
+def _install_root(root: Path, copy_function: CopyFn, post_swap_validator: Callable[[Path], None] | None):
+    # Keep the public, normalized destination for validators and reporting. Only the
+    # filesystem operations need a Windows extended path prefix.
+    public_root = root
+    root = _win_long_path(root, tree=True)
+    token = uuid.uuid4().hex[:6]
+    stage_dir = root / f".stg-{token}"
+    backup_dir = root / f".bak-{token}"
+    published_ok = False
+    rollback_verified = False
+
+    # Never clean up an unrelated directory when a staging name already exists.
+    stage_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        # 1. Stage router + 9 flat companions in same-volume temporary directory first
+        expected_names = _stage_skills(REPO_ROOT, stage_dir, copy_function)
+
+        # 2. Use exactly the same validation as the read-only report.
+        previous_manifest = _manifest_bytes(root)
+        plan, current, new, merged, staged_broken = _prepare_upgrade(root, stage_dir, expected_names)
+        (stage_dir / MANIFEST).write_text(json.dumps({
+            "schema": 1, "version": plan["source_version"], "entries": new,
+            "local_overrides": {key: merged.get(key) for key in plan["preserved"]},
+        }, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+        staged_manifest = _manifest_bytes(stage_dir)
+        if _inventory(root, expected_names) != current or _manifest_bytes(root) != previous_manifest:
+            raise RuntimeError("Local skill files changed while staging; retry sync.")
+        if merged == current and staged_manifest == previous_manifest:
+            if post_swap_validator is not None:
+                post_swap_validator(public_root)
+            return expected_names, plan
+        swap_names = [*expected_names, MANIFEST]
+
+        # 3. Record pre-existing live entries BEFORE touching disk so rollback is 100% disk-driven
+        #    (zero interrupt window between `os.replace(live_fs, bak_fs)` and in-memory bookkeeping!)
+        backup_dir.mkdir(parents=True, exist_ok=False)
+        preexisting_modes: dict[str, int | None] = {}
+        for name in swap_names:
+            live_fs_pre = _entry_fs_path(root / name)
+            if os.path.lexists(live_fs_pre):
+                mode_pre: int | None = None
+                if not live_fs_pre.is_symlink() and live_fs_pre.is_dir():
+                    try:
+                        mode_pre = live_fs_pre.stat().st_mode
+                    except OSError:
+                        mode_pre = None
+                preexisting_modes[name] = mode_pre
 
         try:
-            stage_dir.mkdir(parents=True, exist_ok=False)
-            # 1. Stage router + 9 flat companions in same-volume temporary directory first
-            _stage_router_skill(stage_dir, copy_function=copy_function)
-            for comp in companion_dirs:
-                comp_dst = stage_dir / comp.name
-                _copy_tree_clean(comp, comp_dst, include_agents_meta=True, copy_function=copy_function)
-                _rewrite_flat_companion_paths(comp_dst)
-
-            # 2. Verify all relative links (<img src> included) & exact SKILL.md count inside `stage_dir` BEFORE touching `root`
-            for name in expected_names:
-                broken = verify_no_broken_markdown_links(stage_dir / name)
-                if broken:
-                    raise RuntimeError(f"Broken links in staged skill {name}: {broken}")
-            staged_skill_mds = list(stage_dir.rglob("SKILL.md"))
-            if len(staged_skill_mds) != len(expected_names):
-                raise RuntimeError(
-                    f"Expected {len(expected_names)} SKILL.md files in staging, got {len(staged_skill_mds)}"
-                )
-
-            # 3. Swap staged directories into `root` AND run final live verification inside BaseException rollback scope
-            backup_dir.mkdir(parents=True, exist_ok=False)
-            # Capture pre-swap state before a rename can succeed and be interrupted.
-            original_modes = {}
-            for name in expected_names:
-                live = _entry_fs_path(root / name)
-                if os.path.lexists(live):
-                    original_modes[name] = live.stat().st_mode if not live.is_symlink() and live.is_dir() else None
-            try:
-                for name in expected_names:
-                    live_path = root / name
-                    bak_path = backup_dir / name
-                    staged_path = stage_dir / name
-                    live_fs = _entry_fs_path(live_path)
-                    bak_fs = _entry_fs_path(bak_path)
-                    staged_fs = _entry_fs_path(staged_path)
-                    if os.path.lexists(live_fs):
-                        saved_mode: int | None = None
-                        try:
+            for name in swap_names:
+                live_path = root / name
+                bak_path = backup_dir / name
+                staged_path = stage_dir / name
+                live_fs = _entry_fs_path(live_path)
+                bak_fs = _entry_fs_path(bak_path)
+                staged_fs = _entry_fs_path(staged_path)
+                if os.path.lexists(live_fs):
+                    try:
+                        os.replace(live_fs, bak_fs)
+                    except PermissionError:
+                        if not live_fs.is_symlink() and live_fs.is_dir():
+                            cur_mode = preexisting_modes.get(name) or live_fs.stat().st_mode
+                            preexisting_modes[name] = cur_mode
+                            os.chmod(live_fs, cur_mode | 0o700)
                             os.replace(live_fs, bak_fs)
-                        except PermissionError:
-                            if not live_fs.is_symlink() and live_fs.is_dir():
-                                saved_mode = live_fs.stat().st_mode
-                                os.chmod(live_fs, saved_mode | 0o700)
-                                os.replace(live_fs, bak_fs)
-                            else:
-                                raise
+                        else:
+                            raise
+                if os.path.lexists(staged_fs):
                     os.replace(staged_fs, live_fs)
 
-                # 4. Final link & SKILL.md verification in live root (rollback-protected!)
-                for name in expected_names:
-                    broken_live = verify_no_broken_markdown_links(root / name)
-                    if broken_live:
-                        raise RuntimeError(f"Broken links in installed skill {root / name}: {broken_live}")
-                live_skill_mds = [
-                    md for name in expected_names for md in (root / name).rglob("SKILL.md")
-                ]
-                if len(live_skill_mds) != len(expected_names):
-                    raise RuntimeError(
-                        f"Expected {len(expected_names)} installed SKILL.md files, got {len(live_skill_mds)}"
-                    )
-                if post_swap_validator is not None:
-                    post_swap_validator(root)
-                published_ok = True
-            except BaseException:
-                all_restored = True
-                for name in reversed(expected_names):
-                    live = _entry_fs_path(root / name)
-                    backup = _entry_fs_path(backup_dir / name)
+            if _inventory(backup_dir, expected_names) != current or _manifest_bytes(backup_dir) != previous_manifest:
+                raise RuntimeError("Local skill files changed before publication; restoring them.")
+            # Validate published bytes, allowing pre-existing local deletions and custom Markdown.
+            if _inventory(root, expected_names) != merged or _manifest_bytes(root) != staged_manifest:
+                raise RuntimeError("Installed files differ from the verified staging tree.")
+            for name in expected_names:
+                broken_live = {
+                    message.replace(str(public_root), "<root>")
+                    for message in verify_no_broken_markdown_links(public_root / name)
+                } - staged_broken.get(name, set())
+                if broken_live:
+                    raise RuntimeError(f"Broken links in installed skill {root / name}: {broken_live}")
+            if post_swap_validator is not None:
+                post_swap_validator(public_root)
+            published_ok = True
+        except BaseException:
+            all_restored = True
+            # Inspect actual disk state in `backup_dir` and `root` across all `expected_names` + any backup entries
+            bak_on_disk = (
+                {p.name for p in backup_dir.iterdir()}
+                if os.path.lexists(_entry_fs_path(backup_dir)) and backup_dir.is_dir()
+                else set()
+            )
+            rollback_names = list(dict.fromkeys([*reversed(swap_names), *sorted(bak_on_disk)]))
+            for name in rollback_names:
+                live_path = root / name
+                bak_path = backup_dir / name
+                live_fs = _entry_fs_path(live_path)
+                bak_fs = _entry_fs_path(bak_path)
+                if os.path.lexists(bak_fs):
+                    if os.path.lexists(live_fs):
+                        try:
+                            _remove_entry(live_path)
+                        except OSError:
+                            all_restored = False
+                    if not os.path.lexists(live_fs):
+                        try:
+                            os.replace(bak_fs, live_fs)
+                            saved_mode = preexisting_modes.get(name)
+                            if saved_mode is not None and not live_fs.is_symlink():
+                                os.chmod(live_fs, saved_mode)
+                        except OSError:
+                            all_restored = False
+                elif preexisting_modes.get(name) is not None and os.path.lexists(live_fs) and not _is_link(live_fs):
+                    # Permission retry may have changed the mode before the backup move failed.
                     try:
-                        if os.path.lexists(backup):
-                            if os.path.lexists(live):
-                                _remove_entry(live)
-                            os.replace(backup, live)
-                        elif name not in original_modes and os.path.lexists(live):
-                            _remove_entry(live)
-                        if name in original_modes:
-                            if not os.path.lexists(live):
-                                all_restored = False
-                            elif original_modes[name] is not None:
-                                os.chmod(live, original_modes[name])
+                        os.chmod(live_fs, preexisting_modes[name])
                     except OSError:
                         all_restored = False
-                rollback_verified = all_restored
-                raise
-            installed[str(root)] = list(expected_names)
-        finally:
-            _rmtree_readonly_safe(stage_dir, ignore_errors=True)
-            if published_ok or rollback_verified:
-                _rmtree_readonly_safe(backup_dir, ignore_errors=True)
+                elif name not in preexisting_modes:
+                    # Newly staged skill that did not exist prior to sync -> remove cleanly
+                    if os.path.lexists(live_fs):
+                        try:
+                            _remove_entry(live_path)
+                        except OSError:
+                            all_restored = False
+                        if os.path.lexists(live_fs):
+                            all_restored = False
 
-    return installed
+            # Strict post-rollback verification: every pre-existing entry must exist in `root` and `backup_dir` must be empty
+            for orig_name in preexisting_modes:
+                if not os.path.lexists(_entry_fs_path(root / orig_name)):
+                    all_restored = False
+            try:
+                if os.path.lexists(_entry_fs_path(backup_dir)) and any(backup_dir.iterdir()):
+                    all_restored = False
+            except OSError:
+                all_restored = False
+            rollback_verified = all_restored
+            raise
+        return expected_names, plan
+    finally:
+        _rmtree_readonly_safe(stage_dir, ignore_errors=True)
+        if published_ok or rollback_verified:
+            _rmtree_readonly_safe(backup_dir, ignore_errors=True)
+
+
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -572,7 +962,19 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Install flat-rewritten cad-operations + 9 companion skills into one or more custom directories (e.g. .agents/skills).",
     )
+    parser.add_argument("--report", "--dry-run", action="store_true",
+                        help="Report installed/source versions, pending upgrades and preserved paths without writing to destinations.")
     args = parser.parse_args(argv)
+    home = Path.home()
+    target_roots = [home / ".agents" / "skills"]
+    if (home / ".codex").exists():
+        target_roots.append(home / ".codex" / "skills")
+    if args.report:
+        roots = list(args.dest_roots or [])
+        if args.sync_global or not roots:
+            roots.extend(target_roots)
+        print(json.dumps({"roots": report_skill_roots(roots)}, ensure_ascii=False, indent=2))
+        return 0
 
     if args.check:
         drifts = check_in_repo_bundles_drift(REPO_ROOT)
@@ -588,15 +990,13 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dest_roots or args.sync_global:
         report["in_repo_synced"] = sync_in_repo_bundles()
 
+    plans = {}
     if args.sync_global:
-        home = Path.home()
-        target_roots = [home / ".agents" / "skills"]
-        if (home / ".codex").exists():
-            target_roots.append(home / ".codex" / "skills")
-        report["global_synced"] = sync_global_skill_roots(target_roots)
-
+        report["global_synced"] = sync_global_skill_roots(target_roots, plans=plans)
     if args.dest_roots:
-        report["dest_synced"] = sync_global_skill_roots(list(args.dest_roots))
+        report["dest_synced"] = sync_global_skill_roots(list(args.dest_roots), plans=plans)
+    if plans:
+        report["roots"] = plans
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0

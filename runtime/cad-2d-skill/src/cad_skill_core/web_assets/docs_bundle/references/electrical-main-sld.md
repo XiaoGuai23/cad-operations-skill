@@ -26,6 +26,10 @@ CLI options verified:
 - `--stem STEM`
 - `--no-dxf`, `--no-pdf`, `--no-svg`
 
+The script accepts UTF-8 JSON with or without a byte order mark. Use a file stem without a path. It refuses existing output names and renders the requested formats in a temporary directory before publication. If a second job claims a name during publication, review any files listed in the error and retry with a fresh stem. The DXF journal is published last. Check its SHA-256 against the delivered DXF.
+
+Read generation and audit output with a JSON parser. A legacy Windows pipe can carry escaped Unicode. The decoded paths, Chinese text and diagnostic fields keep their original characters.
+
 Minimal spec:
 
 ```json
@@ -85,16 +89,26 @@ Bay order heuristics: line bays left-to-right, transformers near center, PT near
 Run after every non-trivial generation or coordinate edit:
 
 - Bay counts exactly match the requirement.
+- On compact single-level sheets, check the title block below terminal transformer branches. Where there is sufficient headroom, the layout uses the area above the title block. Verify that transformer labels clear nearby windings and PT leads, and that the taps remain on their assigned sections in the requested order. The layout estimates label widths and retains the previous placement method when the clear spans are too short. Always review dense sheets with the intended font.
+- Check both sides of each feeder breaker and PT disconnector where collinear WIRE leads meet the outer symbol ports. A small gap or overlap can be hidden by the plotted lineweight. The generator now derives those endpoints from the symbol scale and centre. Check legacy drawings separately. Preserve open contacts, equipment graphics and jumpers when reviewing gap warnings.
 - Every tap lands on the intended bus section, not in the physical sectionalizing gap or beyond bus endpoints.
 - Different voltage levels are not directly wired except through intended transformer paths.
 - Every intentional bus tap and branch join has an explicit conductor and visible junction dot.
 - No junction dot appears where conductors only visually cross.
 - Accidental non-connection crossings are removed or clearly bridged.
+- Review `OPEN_CONTOUR_GAP` findings against the schematic and run `cad-skill audit-sld <drawing.dxf> --json` on the source and readback. Keep intentional openings in disconnectors and equipment symbols. Never snap every nearby endpoint on a schematic. Check blank title cells against the requested title fields before release.
 - Labels render in Chinese without raw newline squares, mojibake, or overlaps.
+- Check the plotted clearance between adjacent horizontal feeder labels and the margins of the title, drawing number and date cells. The generator estimates glyph advances relative to the DXF capital-letter height. Font substitutions can change the actual widths, so inspect the printed sheet after a font change.
+- Check the inside frame, the sloping arrow wings and the first digits of each bus voltage on both plots. The horizontal divider above the drawing number ends at the central column. It must leave the four metadata rows on the left intact. Text outlines on a replot may prevent extraction even when the glyphs are visible.
 - If title/title block is removed, keep the right-bottom area intentionally blank or relayout deliberately.
 
 ## Delivery checklist
 
+- For a dense sheet, compare the incoming transformer taps with the outgoing feeders on each bus section. A feeder must be distinguishable from the transformer connection. The generator reserves nearby space for rotated labels, arrowheads and the transformer windings. Verify the printed cap height against the project's scale and legibility requirements.
+- After the connectivity audit, inspect `connectivity_checks.bus_band_counts` in `audit_electrical_sld` or under `sld_audit` in the bundle audit. Entries follow horizontal bus bands from top to bottom. Compare `section_feeder_counts` from left to right with the specified circuit schedule. Check `feeder_branch_count` and `feeder_breaker_branch_count` against the intended topology. These counts come from recognized geometry. An empty list gives no branch count evidence.
+- For output containing ⌀, Ø or ∅, check `symbol_font` in the generator script's JSON or the bundle's `audit.json`. Both paths require one font covering all printed characters. Confirm the same characters in DXF, SVG and PDF. The viewing workstation needs the matching face. Direct low-level DXF and SVG exporter calls retain legacy Φ substitution unless supplied with a verified Unicode font.
+- Bus captions are placed after the wire routes are known. Review the `bus-captions` drafting stage. Enable the visual gate to flag conductors on WIRE or BUS crossing labels on TEXT (`TEXT_WIRE_OVERLAP`). Review the redline handles and the rendered sheet for crowded bays, arrows and clearances.
+- Check nominal TEXT heights at the intended plot scale. On 1:1 sheets, small horizontal feeder, PT and compact transformer captions below 1.5 mm can grow to 1.8 mm when space allows. Tight margins or bay spacing can leave smaller text. Review the plotted characters and clearances against the project lettering requirements. These placement values do not certify a minimum printed size.
 - DXF opens or is syntactically valid with `ezdxf.readfile`.
 - PDF exists and page size matches the requested/assumed sheet.
 - SVG/PNG preview exists when useful for visual review.

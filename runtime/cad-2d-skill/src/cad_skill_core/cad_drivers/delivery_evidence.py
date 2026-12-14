@@ -43,7 +43,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ContentStream
 
 from cad_skill_core.autocad.models import _reject_reparse_components
-from cad_skill_core.revision.common import sha256_file
+from cad_skill_core.revision.common import atomic_write_text, sha256_file
 from cad_skill_core.revision.dwg_ecosystem import (
     compute_dwg_structure_digest,
     compute_dxf_entity_graph_digest,
@@ -56,6 +56,7 @@ from .models import (
 )
 from .native_ops import (
     _DXFOUT_SENTINEL,
+    _checked_output_stem,
     _get_base_exec,
     _hold_installation_binaries,
     _minimal_driver_env,
@@ -64,7 +65,7 @@ from .native_ops import (
     _validate_dxf_file,
 )
 from .registry import select_preferred_installation
-from .roundtrip import verify_dxf_structural_equivalence
+from .roundtrip import EDIT_GEOMETRY_SCHEMA, _edit_geometry_check, _layer_state_check, verify_dxf_structural_equivalence
 from .vendors import build_console_command
 
 DELIVERY_EVIDENCE_SCHEMA = "cad-delivery-evidence/v1"
@@ -113,6 +114,33 @@ def _safe_layout_token(layout_name: str) -> str:
     return validate_safe_plot_layout_name(layout_name)
 
 
+def _delivery_json_path(root: Path, name: str) -> Path:
+    dest = root / name
+    if (not name or Path(name).name != name or dest.suffix.casefold() != ".json"
+            or any(c in name for c in ("/", "\\", ":"))):
+        raise ValueError("Delivery evidence must use a separate JSON filename")
+    _reject_reparse_components(dest, "delivery_evidence")
+    return dest
+
+
+def publish_companion_evidence(source: Path, destination: Path, digest: str) -> None:
+    """Copy only the checked evidence bytes, never write through a link to a drawing."""
+    data = source.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("Delivery evidence changed before publication")
+    if source.resolve() == destination:
+        return
+    dest = _delivery_json_path(destination.parent, destination.name)
+    # Preserve bytes (including BOM and line endings) and replace the directory entry.
+    with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".delivery-", delete=False) as stream:
+        tmp = Path(stream.name)
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def resolve_plot_layouts(
     source_dxf: Path,
     plot_layouts: Sequence[str] | Literal["auto", "all"] | None = None,
@@ -121,30 +149,31 @@ def resolve_plot_layouts(
 ) -> list[str]:
     """Resolve ordered plot layout names from `source_dxf` without duplicating layouts or permitting injection."""
     doc = dxf_doc if dxf_doc is not None else ezdxf.readfile(source_dxf)
-    available_layouts = [layout.name for layout in doc.layouts]
-    non_model: list[str] = []
-    seen_auto: set[str] = set()
-    for name in available_layouts:
-        if name.lower() == "model":
-            continue
-        if not name.isascii():
-            continue
-        tok = _safe_layout_token(name)
-        if tok not in seen_auto:
-            seen_auto.add(tok)
-            non_model.append(tok)
-
-    if plot_layouts is None or plot_layouts == "auto":
-        return non_model if non_model else ["Model"]
-    if plot_layouts == "all":
-        ordered = ["Model", *non_model]
-        return ordered
+    available = {layout.name.casefold(): layout.name for layout in doc.layouts}
+    if plot_layouts is None or plot_layouts in ("auto", "all"):
+        non_model: list[str] = []
+        for layout in doc.layouts:
+            if layout.name.casefold() == "model":
+                continue
+            # Never discard a Unicode sheet just because a console script is ASCII-only.
+            name = _safe_layout_token(layout.name)
+            if plot_layouts == "all" or any(
+                ent.dxftype() != "VIEWPORT" or ent.dxf.id != 1 for ent in layout
+            ):
+                non_model.append(name)
+        if plot_layouts == "all":
+            return ["Model", *non_model]
+        return non_model or ["Model"]
     if isinstance(plot_layouts, str):
-        return [_safe_layout_token(plot_layouts)]
+        plot_layouts = [plot_layouts]
     resolved: list[str] = []
     seen: set[str] = set()
     for raw in plot_layouts:
-        tok = _safe_layout_token(str(raw))
+        name = _safe_layout_token(raw)
+        tok = available.get(name.casefold())
+        if tok is None:
+            raise ValueError(f"Requested layout {name!r} does not exist in {source_dxf.name}")
+        tok = _safe_layout_token(tok)
         if tok not in seen:
             seen.add(tok)
             resolved.append(tok)
@@ -192,13 +221,36 @@ def _extract_tj_text(op_bytes: bytes, operands: Sequence[Any]) -> str:
 _FAST_VEC_COMMENT_RE = re.compile(rb"%[^\r\n]*")
 _FAST_SIMPLE_PAREN_STR_RE = re.compile(rb"\((?:\\.|[^\\()])*\)")
 _FAST_HEX_STR_RE = re.compile(rb"<[^>]*>")
-_EQUIV_DIAM_TRANS = str.maketrans({
-    "\u2300": "Φ",
-    "\u2205": "Φ",
-    "\u00d8": "Φ",
-    "\u00f8": "Φ",
-    "\u03c6": "Φ",
-})
+_ENGINEERING_TEXT = re.compile(r"[\u3400-\u9fff⌀∅ØøΦφ±°]")
+_SYMBOL_VALUE = re.compile(r"[⌀∅ØøΦφ±][ \t]*[+-]?\d+(?:\.\d+)?|\d+(?:\.\d+)?[ \t]*°")
+_CJK_PAIRS = re.compile(r"(?=([\u3400-\u9fff]{2}))")
+_NUMBERED_LABEL = re.compile(r"[A-Za-z]*[+-]?\d+(?:\.\d+)?")
+
+
+def _matches_source_labels(expected: Sequence[str], printed: str) -> bool:
+    """Check source glyphs as well as paired values, independently of PDF text run order."""
+    original = "\n".join(expected)
+    compact = "".join(original.split())
+    actual = "".join(printed.split())
+    if compact != actual:
+        # ReportLab is searchable even when the independent layout uses outlines.
+        # Equal bags of glyphs alone cannot distinguish DN105 from DN150.
+        if Counter(compact) != Counter(actual):
+            return False
+        if Counter(_NUMBERED_LABEL.findall(original)) != Counter(_NUMBERED_LABEL.findall(printed)):
+            return False
+    if not _ENGINEERING_TEXT.search(original):
+        return True
+    # Keep Chinese word order within a label while allowing layout-dependent run order.
+    pairs = Counter(_CJK_PAIRS.findall(original))
+    if pairs and pairs - Counter(_CJK_PAIRS.findall(actual)):
+        return False
+    # A page may contain both Ø and ⌀. Swapping their associated sizes must still fail.
+    def measurements(text: str) -> Counter:
+        return Counter("".join(val.split()) for val in _SYMBOL_VALUE.findall(text))
+
+    values = measurements(original)
+    return not values or not (values - measurements(printed))
 
 
 def _resolve_inherited_pdf_attr(page_obj: Any, attr_name: str, *, max_depth: int = 16) -> Any:
@@ -2147,14 +2199,16 @@ def compare_pdf_pages_independent(
             runs_b = sig_b.get("text_runs", [])
             exp_texts_page: list[str] | None = None
             if expected_plotted_texts_per_page is not None and idx < len(expected_plotted_texts_per_page):
-                exp_texts_page = [
-                    "".join(str(t).translate(_EQUIV_DIAM_TRANS).split())
-                    for t in expected_plotted_texts_per_page[idx]
-                    if "".join(str(t).split())
-                ]
+                exp_texts_page = [str(t) for t in expected_plotted_texts_per_page[idx] if str(t).strip()]
 
-            norm_txt_a = "".join(sig_a["extracted_text"].translate(_EQUIV_DIAM_TRANS).split())
-            norm_txt_b = "".join(sig_b["extracted_text"].translate(_EQUIV_DIAM_TRANS).split())
+            norm_txt_a = "".join(sig_a["extracted_text"].split())
+            norm_txt_b = "".join(sig_b["extracted_text"].split())
+            if exp_texts_page:
+                # Both engines can substitute the same unsupported character. Compare each
+                # searchable output with the source too. The replot may only contain outlines.
+                if (not _matches_source_labels(exp_texts_page, sig_a["extracted_text"])
+                        or (runs_b and not _matches_source_labels(exp_texts_page, sig_b["extracted_text"]))):
+                    page_issues.append("PDF_PAGE_SOURCE_TEXT_MISMATCH")
 
             if runs_a and runs_b:
                 if Counter(norm_txt_a) != Counter(norm_txt_b):
@@ -2168,8 +2222,8 @@ def compare_pdf_pages_independent(
                     else:
                         page_issues.append("PDF_PAGE_TEXT_MISMATCH")
                 elif norm_txt_a != norm_txt_b:
-                    toks_a = Counter(sig_a["extracted_text"].translate(_EQUIV_DIAM_TRANS).split())
-                    toks_b = Counter(sig_b["extracted_text"].translate(_EQUIV_DIAM_TRANS).split())
+                    toks_a = Counter(sig_a["extracted_text"].split())
+                    toks_b = Counter(sig_b["extracted_text"].split())
                     if toks_a != toks_b:
                         page_issues.append("PDF_PAGE_TEXT_MISMATCH")
             elif runs_a and sig_b["text_op_count"] == 0:
@@ -2177,7 +2231,7 @@ def compare_pdf_pages_independent(
                     if not exp_texts_page:
                         page_issues.append("PDF_PAGE_UNMATCHED_TEXT_ANNOTATION")
                     else:
-                        exp_joined = "".join(exp_texts_page)
+                        exp_joined = "".join("".join(exp_texts_page).split())
                         if not norm_txt_a or bool(Counter(norm_txt_a) - Counter(exp_joined)):
                             page_issues.append("PDF_PAGE_UNMATCHED_TEXT_ANNOTATION")
                 else:
@@ -2542,20 +2596,22 @@ def run_formal_delivery_verification(
         _validate_dxf_file(src_dxf)
     src_dxf_sha = sha256_file(src_dxf)
 
-    out_root = Path(output_dir).expanduser().resolve()
-    _reject_reparse_components(out_root, "output_dir")
+    stem = _checked_output_stem(output_stem if output_stem is not None else src_dxf.stem)
+    raw_output = Path(output_dir).expanduser()
+    _reject_reparse_components(raw_output, "output_dir")
+    out_root = raw_output.resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
     work_root = (
-        Path(task_work_dir).expanduser().resolve()
+        Path(task_work_dir).expanduser()
         if task_work_dir is not None
         else out_root / ".delivery-work"
     )
     _reject_reparse_components(work_root, "task_work_dir")
+    work_root = work_root.resolve()
     work_root.mkdir(parents=True, exist_ok=True)
 
-    stem = output_stem or src_dxf.stem
-    safe_ev_name = Path(evidence_filename).name or "delivery-evidence.json"
+    safe_ev_name = _delivery_json_path(out_root, evidence_filename).name
     if str(driver_preference or "").strip().lower() == "opensource":
         from .vector_pdf_delivery import run_opensource_vector_delivery_verification
 
@@ -2646,7 +2702,7 @@ def run_formal_delivery_verification(
             "missing_evidence": list(ALL_FORMAL_DELIVERY_CHECKS),
         }
         ev_path = out_root / safe_ev_name
-        ev_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_text(ev_path, json.dumps(report, ensure_ascii=False, indent=2))
         report["evidence_path"] = str(ev_path)
         return report
 
@@ -2858,6 +2914,8 @@ def run_formal_delivery_verification(
             timeout_seconds=timeout_seconds,
         )
         rt_ok = False
+        layer_state_check = None
+        edit_geometry_check = None
         rt_payload: dict[str, Any] = {}
         rt_summary = msg_dxfout
         if ok_dxfout:
@@ -2868,8 +2926,11 @@ def run_formal_delivery_verification(
                     src_dxf,
                     readback_dxf,
                     bbox_tolerance_mm=bbox_tolerance_mm,
+                    compare_edit_geometry=True,
                 )
                 rt_payload = rt_report.to_dict()
+                layer_state_check = _layer_state_check(rt_report)
+                edit_geometry_check = _edit_geometry_check(rt_report)
                 rt_ok = rt_report.status == "passed"
                 rt_summary = (
                     "Native DXFOUT readback matches source DXF layers, blocks, layouts, styles, entity counts, and extents."
@@ -2885,6 +2946,8 @@ def run_formal_delivery_verification(
             "status": "passed" if rt_ok else "failed",
             "summary": rt_summary,
             "roundtrip_report": rt_payload,
+            "layer_state_check": layer_state_check,
+            "edit_geometry_check": edit_geometry_check,
             "missing_evidence": [] if rt_ok else ["dxf_readback_equivalence"],
         }
 
@@ -2985,7 +3048,7 @@ def run_formal_delivery_verification(
             "missing_evidence": missing_ev,
         }
         ev_path = out_root / safe_ev_name
-        ev_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_text(ev_path, json.dumps(report, ensure_ascii=False, indent=2))
         report["evidence_path"] = str(ev_path)
         return report
 
@@ -3042,8 +3105,8 @@ def _failed_delivery_report(
         "checks": checks_out,
         "missing_evidence": list(ALL_FORMAL_DELIVERY_CHECKS),
     }
-    ev_path = out_root / (Path(evidence_filename).name or "delivery-evidence.json")
-    ev_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    ev_path = _delivery_json_path(out_root, evidence_filename)
+    atomic_write_text(ev_path, json.dumps(report, ensure_ascii=False, indent=2))
     report["evidence_path"] = str(ev_path)
     return report
 
@@ -3400,6 +3463,46 @@ def _verify_dwg_structural_integrity(path: Path) -> str:
     return magic_str
 
 
+def _passing_plot_records(
+    check: dict[str, Any], layouts: list[str], pdf: dict[str, Any], *, opensource: bool,
+) -> bool:
+    """Match each page of a claimed pass to the delivery, without opening paths in nested reports."""
+    def pages_match(record: Any, *, check_layout: bool = False) -> bool:
+        if not isinstance(record, dict) or record.get("status") != "passed" or record.get("issues"):
+            return False
+        pages = record.get("pages")
+        if not isinstance(pages, list) or len(pages) != len(layouts):
+            return False
+        for number, (page, layout) in enumerate(zip(pages, layouts), 1):
+            if (not isinstance(page, dict) or type(page.get("page_number")) is not int
+                    or page["page_number"] != number or page.get("status") != "passed" or page.get("issues")):
+                return False
+            if check_layout and (page.get("layout_name") != layout or page.get("missing_strokes")
+                                 or page.get("missing_fills") or page.get("entity_style_mismatch_count")):
+                return False
+        return True
+
+    comparison = check.get("pdf_compare" if opensource else "comparison")
+    if not pages_match(comparison):
+        return False
+    if any(type(v) is not int or v != len(layouts) for v in (
+        pdf.get("page_count"), comparison.get("page_count"), comparison.get("replot_page_count"),
+    )):
+        return False
+    if comparison.get("delivered_pdf_sha256") != pdf.get("sha256"):
+        return False
+    replot_sha = comparison.get("replot_pdf_sha256")
+    if not isinstance(replot_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", replot_sha):
+        return False
+    if not opensource:
+        # Native re-plots can legitimately produce byte-identical files.
+        return comparison.get("comparison_mode") == "same_engine_strict"
+    ctb = check.get("ctb_stream_verification")
+    return (comparison.get("comparison_mode") == "cross_engine_independent"
+            and comparison.get("engines_distinct") is True and replot_sha != pdf.get("sha256")
+            and pages_match(ctb, check_layout=True) and ctb.get("passed") is True)
+
+
 def verify_delivery_evidence_freshness(
     evidence_or_path: dict[str, Any] | Path | str,
     *,
@@ -3409,11 +3512,18 @@ def verify_delivery_evidence_freshness(
     """Validate that a `delivery-evidence.json` record still matches current on-disk file SHA-256 digests."""
     ev_path: Path | None = None
     if isinstance(evidence_or_path, (Path, str)):
-        ev_path = Path(evidence_or_path).expanduser().resolve(strict=True)
-        payload = json.loads(ev_path.read_text(encoding="utf-8"))
+        try:
+            ev_path = Path(evidence_or_path).expanduser().resolve(strict=True)
+            payload = json.loads(ev_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return {"fresh": False, "status": "failed", "reason": "unreadable delivery evidence",
+                    "mismatches": ["invalid_delivery_evidence"]}
     else:
-        payload = dict(evidence_or_path)
+        payload = evidence_or_path
 
+    if not isinstance(payload, dict) or not isinstance(payload.get("bound_files", {}), dict):
+        return {"fresh": False, "status": "failed", "reason": "invalid delivery evidence",
+                "mismatches": ["invalid_binding"]}
     if payload.get("schema") != DELIVERY_EVIDENCE_SCHEMA:
         return {
             "fresh": False,
@@ -3432,17 +3542,104 @@ def verify_delivery_evidence_freshness(
 
     bound = payload.get("bound_files") or {}
     mismatches: list[str] = []
+    missing_proof: list[str] = []
     status = payload.get("status")
     if status not in ("passed", "failed", "pending_confirmation"):
         mismatches.append("invalid_delivery_status")
+    layouts = payload.get("plot_layouts")
+    if ("plot_layouts" in payload or status == "passed") and (
+        not isinstance(layouts, list) or not layouts
+        or any(not isinstance(item, str) or not item.strip() for item in layouts)
+        or len({item.strip().casefold() for item in layouts}) != len(layouts)
+    ):
+        mismatches.append("plot_layouts:invalid")
+    if "missing_evidence" in payload and (
+        not isinstance(payload["missing_evidence"], list)
+        or any(not isinstance(item, str) for item in payload["missing_evidence"])
+    ):
+        mismatches.append("invalid_missing_evidence")
     if status == "passed":
         checks = payload.get("checks") or {}
         for key in ALL_FORMAL_DELIVERY_CHECKS:
             check = checks.get(key) if isinstance(checks, dict) else None
-            if not isinstance(check, dict) or check.get("status") != "passed" or check.get("missing_evidence"):
+            if (not isinstance(check, dict) or check.get("id") != key
+                    or check.get("status") != "passed" or check.get("missing_evidence") != []):
                 mismatches.append(f"{key}:missing_passing_result")
         if payload.get("missing_evidence"):
             mismatches.append("passed_with_missing_evidence")
+        backend = payload.get("verification_backend")
+        opensource = backend == "opensource_vector_closed_loop"
+        driver = payload.get("driver")
+        if (not isinstance(driver, dict) or not driver.get("driver_id")
+                or driver.get("status") != ("ready" if opensource else "executed")
+                or (not opensource and (backend is not None or driver.get("requested") == "opensource"))):
+            mismatches.append("driver:invalid_verification_backend")
+        if not mismatches:
+            pdf = bound.get("delivered_pdf")
+            if not isinstance(pdf, dict) or not _passing_plot_records(
+                checks["pdf_independent_replot_compare"], layouts, pdf, opensource=opensource,
+            ):
+                mismatches.append("pdf_independent_replot_compare:inconsistent_records")
+        if not mismatches:
+            equivalence = checks["dxf_readback_equivalence"]
+            layers = equivalence.get("layer_state_check")
+            if "layer_state_check" not in equivalence:
+                missing_proof.append("layer_state_check")
+            elif (not isinstance(layers, dict)
+                  or type(layers.get("source_layers")) is not int or layers["source_layers"] < 1
+                  or type(layers.get("compared_layers")) is not int
+                  or layers["compared_layers"] != layers["source_layers"]
+                  or layers.get("changes") != []):
+                mismatches.append("dxf_readback_equivalence:invalid_layer_state_check")
+            geometry = equivalence.get("edit_geometry_check")
+            if "edit_geometry_check" not in equivalence:
+                missing_proof.append("edit_geometry_check")
+            elif (not isinstance(geometry, dict)
+                  or type(geometry.get("source_units")) is not int
+                  or type(geometry.get("readback_units")) is not int
+                  or geometry["source_units"] != geometry["readback_units"]
+                  or not isinstance(geometry.get("source_digest"), str)
+                  or not re.fullmatch(r"[0-9a-f]{64}", geometry["source_digest"])
+                  or geometry["source_digest"] != geometry.get("readback_digest")):
+                mismatches.append("dxf_readback_equivalence:invalid_edit_geometry_check")
+            elif "schema" not in geometry:
+                # Unversioned digests did not bind populated paper settings.
+                missing_proof.append("edit_geometry_check")
+            elif geometry["schema"] != EDIT_GEOMETRY_SCHEMA:
+                mismatches.append("dxf_readback_equivalence:unsupported_edit_geometry_check")
+            elif "text_styles" not in geometry:
+                # Earlier v1 receipts compared style names, not their definitions.
+                missing_proof.append("text_style_check")
+            else:
+                styles = geometry["text_styles"]
+                if (not isinstance(styles, dict)
+                        or type(styles.get("source_styles")) is not int or styles["source_styles"] < 0
+                        or type(styles.get("readback_styles")) is not int
+                        or styles["readback_styles"] != styles["source_styles"] or styles.get("changes") != []):
+                    mismatches.append("dxf_readback_equivalence:invalid_text_style_check")
+        if opensource and not mismatches:
+            # Earlier reports could use the source document in place of the
+            # readback and only tested a newly added line. Keep valid file
+            # bindings but require a new probe before accepting those claims.
+            reopened = checks["dwg_reopen_audit"]
+            if "conversion_reused" not in reopened:
+                missing_proof.append("conversion_reused")
+            elif type(reopened["conversion_reused"]) is not bool:
+                mismatches.append("dwg_reopen_audit:invalid_conversion_reuse")
+            digest = reopened.get("readback_dxf_sha256")
+            if digest is None:
+                missing_proof.append("readback_dxf_sha256")
+            elif not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+                mismatches.append("dwg_reopen_audit:invalid_readback_sha256")
+            probe = checks["representative_object_editability"].get("probe")
+            if probe is None:
+                missing_proof.append("readback_entity_copy")
+            elif (not isinstance(probe, dict) or probe.get("mode") != "readback_entity_copy"
+                  or probe.get("entity_type") not in ("LINE", "CIRCLE", "ARC", "LWPOLYLINE", "TEXT", "MTEXT")
+                  or not all(probe.get(k) is True for k in ("translated", "removed", "original_unchanged"))
+                  or not all(isinstance(probe.get(k), str) and probe[k].strip()
+                             for k in ("handle", "layout", "layer", "entity_type"))):
+                mismatches.append("representative_object_editability:invalid_probe")
 
     source_dxf_resolved: Path | None = None
     for key in ("source_dxf", "delivered_dwg", "delivered_pdf"):
@@ -3510,12 +3707,18 @@ def verify_delivery_evidence_freshness(
                 mismatches.append("delivered_pdf:invalid_pdf_structure")
                 continue
             rec_pages = entry.get("page_count")
+            if isinstance(layouts, list) and live_pdf_digest["page_count"] != len(layouts):
+                mismatches.append("plot_layouts:page_count_mismatch")
             if isinstance(rec_pages, int) and rec_pages > 0 and live_pdf_digest["page_count"] != rec_pages:
                 mismatches.append("delivered_pdf:page_count_mismatch")
-            rec_digest = entry.get("pdf_stream_digest") or payload.get("pdf_stream_digest")
-            if isinstance(rec_digest, dict) and rec_digest.get("digest_sha256"):
-                if str(rec_digest["digest_sha256"]).lower() != live_pdf_digest["digest_sha256"].lower():
+            for record in (entry, payload):
+                if "pdf_stream_digest" not in record:
+                    continue
+                rec_digest = record["pdf_stream_digest"]
+                if (not isinstance(rec_digest, dict)
+                        or str(rec_digest.get("digest_sha256", "")).lower() != live_pdf_digest["digest_sha256"].lower()):
                     mismatches.append("delivered_pdf:stream_digest_mismatch")
+                    break
 
         actual_sha = sha256_file(fpath)
         if actual_sha.lower() != str(entry.get("sha256", "")).lower():
@@ -3537,9 +3740,9 @@ def verify_delivery_evidence_freshness(
 
     return {
         "fresh": True,
-        "status": payload.get("status", "pending_confirmation"),
+        "status": "pending_confirmation" if missing_proof else status,
         "mismatches": [],
-        "missing_evidence": list(payload.get("missing_evidence") or []),
+        "missing_evidence": list(payload.get("missing_evidence") or []) + missing_proof,
     }
 
 
@@ -4786,6 +4989,8 @@ def build_merkle_delivery_manifest(
     if output_manifest_path is not None:
         out_manifest = Path(output_manifest_path).expanduser()
         _reject_reparse_components(out_manifest, "output_manifest_path")
+        if out_manifest.suffix.casefold() != ".json":
+            raise ValueError("Merkle delivery manifest requires a separate JSON filename")
 
     if base_dir is not None:
         raw_base = Path(base_dir).expanduser()
@@ -5006,7 +5211,7 @@ def build_merkle_delivery_manifest(
         )
 
     if out_manifest is not None:
-        out_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_text(out_manifest, json.dumps(manifest, ensure_ascii=False, indent=2))
     return manifest
 
 

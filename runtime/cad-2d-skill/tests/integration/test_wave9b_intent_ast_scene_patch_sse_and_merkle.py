@@ -851,6 +851,29 @@ console.log(JSON.stringify({{ undoMs: Number(undoMs.toFixed(3)), redoMs: Number(
 # ---------------------------------------------------------------------------
 
 
+def test_merkle_delivery_rejects_external_pdf_link(tmp_path: Path, external_file_link) -> None:
+    bundle = tmp_path / "delivery_bundle"
+    bundle.mkdir()
+    sibling = tmp_path / "delivery_bundle_sibling"
+    sibling.mkdir()
+    dxf = _make_plate_dxf(bundle / "part.dxf")
+    pdf = bundle / "part.pdf"
+    export_dxf_vector_pdf_with_ctb(dxf, pdf, ctb_source="gb-standard.ctb")
+    manifest = build_merkle_delivery_manifest(
+        dxf, pdf_path=pdf, dwg_path=None, audit_report={"status": "passed"}, base_dir=bundle,
+    )
+    assert verify_merkle_delivery_manifest(manifest, base_dir=bundle)["verified"]
+    secret = sibling / "secret.pdf"
+    secret.write_bytes(pdf.read_bytes())
+    relpath = external_file_link(bundle, secret)
+    manifest["leaves"]["pdf_painted_stream_leaf"]["artifact_relpath"] = relpath
+    ver_sym = verify_merkle_delivery_manifest(manifest, base_dir=bundle)
+    assert ver_sym["verified"] is False
+    assert ver_sym["tampered_leaves"] == ["pdf_painted_stream_leaf"]
+    expected = "symlink_forbidden" if (bundle / relpath).is_symlink() else "path_outside_base_dir"
+    assert expected in ver_sym["leaf_results"]["pdf_painted_stream_leaf"]["errors"]
+
+
 def test_wave9b_pillar5c_merkle_delivery_manifest_tamper_and_ci_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -979,15 +1002,6 @@ def test_wave9b_pillar5c_merkle_delivery_manifest_tamper_and_ci_fallback(
         # Identical error code for existing vs non-existing outside-root files (zero side channel!)
         assert ver_probe["leaf_results"]["pdf_painted_stream_leaf"]["errors"][0] == "path_outside_base_dir"
         assert secret_sha12 not in json.dumps(ver_probe)
-
-    # Symlink inside `base_dir` pointing outside must be rejected
-    symlink_pdf = bundle_dir / "evil_link.pdf"
-    symlink_pdf.symlink_to(secret_pdf)
-    sym_m = copy.deepcopy(manifest)
-    sym_m["leaves"]["pdf_painted_stream_leaf"]["artifact_relpath"] = "evil_link.pdf"
-    ver_sym = verify_merkle_delivery_manifest(sym_m, base_dir=bundle_dir)
-    assert ver_sym["verified"] is False
-    assert "symlink_forbidden" in ver_sym["leaf_results"]["pdf_painted_stream_leaf"]["errors"]
 
     # 4f. Headless CI fallback: `probe_dwg_converter_status` -> `export_ready=False`, `dwg_path=None`
     monkeypatch.setattr(

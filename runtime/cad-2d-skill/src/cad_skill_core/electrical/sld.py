@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 import gc
+import hashlib
 from itertools import chain, count
 import json
 from math import atan2, cos, degrees, floor, hypot, isfinite, radians, sin
@@ -30,6 +31,7 @@ from cad_skill_core.dxf_safety import (
     DEFAULT_MAX_INPUT_BYTES,
     _READONLY_DXF_CACHE,
     _READONLY_DXF_CACHE_LOCK,
+    DXFContentKey,
     dxf_file_stat_key,
     read_dxf_readonly_cached,
 )
@@ -50,6 +52,7 @@ from .diagram_engine import (
     export_dxf,
     export_pdf,
     export_svg,
+    resolve_bundle_symbol_font,
     normalize_bus_topology,
     solve_sld_layout_plan,
     stage_records_with_handles,
@@ -83,7 +86,11 @@ def _text_value(entity: Any) -> str:
 
 def _is_entity_invisible(entity: Any) -> bool:
     try:
-        if int(getattr(entity.dxf, "invisible", 0) or 0) != 0:
+        # Group 60 is optional and defaults to zero. Avoid resolving a
+        # missing DXF attribute via the schema for every visible line.
+        attrs = getattr(entity.dxf, "__dict__", None)
+        invisible = attrs.get("invisible", 0) if attrs is not None else getattr(entity.dxf, "invisible", 0)
+        if invisible and int(invisible) != 0:
             return True
         if entity.dxftype() in {"ATTRIB", "ATTDEF"} and bool(getattr(entity, "is_invisible", False)):
             return True
@@ -131,41 +138,35 @@ def _text_xy(entity: Any) -> tuple[float, float]:
 
 
 def _expand_modelspace_entities(
-    entities: Sequence[Any],
+    entities: Iterable[Any],
     *,
     parent_layer: str | None = None,
     depth: int = 0,
     max_depth: int = 16,
-) -> list[tuple[Any, str]]:
-    """Recursively expand `INSERT` block references with standard AutoCAD/DXF `"0"`-layer inheritance."""
-    expanded: list[tuple[Any, str]] = []
+) -> Iterator[tuple[Any, str, str]]:
+    """Expand visible block content, respecting DXF layer 0 inheritance."""
     for ent in entities:
         if _is_entity_invisible(ent):
             continue
+        dtype = ent.dxftype()
         raw_layer = str(getattr(ent.dxf, "layer", "0") or "0")
         eff_layer = parent_layer if (parent_layer is not None and raw_layer.strip() == "0") else raw_layer
-        if ent.dxftype() == "INSERT" and depth < max_depth:
+        if dtype == "INSERT" and depth < max_depth:
             for attrib in getattr(ent, "attribs", ()):
                 if _is_entity_invisible(attrib):
                     continue
                 raw_att = str(getattr(attrib.dxf, "layer", "0") or "0")
                 att_layer = eff_layer if raw_att.strip() == "0" else raw_att
-                expanded.append((attrib, att_layer))
+                yield attrib, att_layer, attrib.dxftype()
             try:
                 virt = list(ent.virtual_entities())
             except Exception:
                 virt = []
-            expanded.extend(
-                _expand_modelspace_entities(
-                    virt,
-                    parent_layer=eff_layer,
-                    depth=depth + 1,
-                    max_depth=max_depth,
-                )
+            yield from _expand_modelspace_entities(
+                virt, parent_layer=eff_layer, depth=depth + 1, max_depth=max_depth,
             )
         else:
-            expanded.append((ent, eff_layer))
-    return expanded
+            yield ent, eff_layer, dtype
 
 
 def _line_segment(entity: Any) -> tuple[float, float, float, float] | None:
@@ -247,11 +248,15 @@ def _conductor_segments(entity: Any) -> list[tuple[float, float, float, float]]:
 
 def _extract_wire_segments_with_jumpers(
     wire_entities: Sequence[Any],
+    *, line_segments: Sequence[tuple[float, float, float, float] | None] | None = None,
 ) -> tuple[list[tuple[float, float, float, float]], set[int]]:
     """Extract `WIRE` segments while preserving small semicircular crossover arcs as insulated jumper bridges."""
     wire_segs: list[tuple[float, float, float, float]] = []
     jumper_indices: set[int] = set()
-    for ent in wire_entities:
+    for index, ent in enumerate(wire_entities):
+        if line_segments is not None and (line := line_segments[index]) is not None:
+            wire_segs.append(line)
+            continue
         dtype = ent.dxftype()
         if dtype == "ARC":
             c = ent.dxf.center
@@ -971,12 +976,42 @@ def _segment_intersects_open_rect(
     return t0 <= t1
 
 
+def _segment_rows(rows: Sequence[tuple[float, float, float, float]]) -> Any:
+    """Build the numeric view once without asking NumPy to infer each row's shape."""
+    assert _np is not None
+    return _np.fromiter(chain.from_iterable(rows), dtype=_np.float64, count=4 * len(rows)).reshape(-1, 4)
+
+
+def _single_line_containment(
+    segments: Sequence[tuple[float, float, float, float]],
+    frame: tuple[float, float, float, float] | None,
+    title: tuple[float, float, float, float] | None,
+) -> tuple[int, int]:
+    """Filter single LINE entities by bounds, then clip title candidates exactly."""
+    assert _np is not None
+    rows = _segment_rows(segments)
+    left = _np.minimum(rows[:, 0], rows[:, 2])
+    right = _np.maximum(rows[:, 0], rows[:, 2])
+    bottom = _np.minimum(rows[:, 1], rows[:, 3])
+    top = _np.maximum(rows[:, 1], rows[:, 3])
+    oob = hits = 0
+    if frame is not None:
+        x0, y0, x1, y1 = frame
+        oob = int(_np.count_nonzero((left < x0) | (right > x1) | (bottom < y0) | (top > y1)))
+    if title is not None:
+        x0, y0, x1, y1 = title
+        candidates = _np.flatnonzero((right >= x0) & (left <= x1) & (top >= y0) & (bottom <= y1))
+        hits = sum(_segment_intersects_open_rect(segments[i], *title) for i in candidates.tolist())
+    return oob, hits
+
+
 def _audit_frame_and_title_block_containment(
     expanded_items: Sequence[tuple[Any, str]],
     prims_by_idx: Sequence[list[tuple[str, tuple[float, ...]]]],
     *,
     frame_tol_mm: float = 0.5,
     title_inset_mm: float = 0.5,
+    line_segments: Sequence[tuple[float, float, float, float]] = (),
 ) -> dict[str, Any]:
     """Verify all BUS / WIRE / EQUIP primitives stay inside the inner frame and out of the title block."""
     frame_rects: list[tuple[float, float, float, float]] = []
@@ -1053,6 +1088,12 @@ def _audit_frame_and_title_block_containment(
             ix1 = title_block_bbox[2] - title_inset_mm
             iy1 = title_block_bbox[3] - title_inset_mm
 
+        if line_segments:
+            oob_count, tb_intrusion_count = _single_line_containment(
+                line_segments,
+                (fx0, fy0, fx1, fy1) if inner_frame_bbox is not None else None,
+                (ix0, iy0, ix1, iy1) if title_block_bbox is not None else None,
+            )
         for idx, (ent_obj, eff_layer) in enumerate(expanded_items):
             lu = eff_layer.strip().upper()
             dtype = getattr(ent_obj, "_dtype", None) or ent_obj.dxftype()
@@ -2434,7 +2475,7 @@ def _audit_equipment_wire_bus_graph(
                     eq_kinds_build[idx_eq] = 3
                     eq_multi_map[idx_eq] = prims
             eq_kind_arr = _np.asarray(eq_kinds_build, dtype=_np.int8)
-            eq_geom_arr = _np.asarray(eq_geom_rows, dtype=_np.float64)
+            eq_geom_arr = _segment_rows(eq_geom_rows)
             eq_bbox_arr = _np.zeros((n_equip, 4), dtype=_np.float64)
             s_m = eq_kind_arr == 1
             if _np.any(s_m):
@@ -4594,6 +4635,9 @@ def _audit_equipment_wire_bus_graph(
         "same_voltage_bus_short_count": same_voltage_bus_shorts,
         "wire_bus_crossing_count": wire_bus_crossing_count,
         "section_balance_failures": section_balance_failures,
+        # Reuse the measured branches in top-to-bottom order. A balanced
+        # section check alone cannot establish that every feeder was seen.
+        "bus_band_counts": list(band_stats_map.values()),
         "bus_unreachable_equip_entity_count": bus_unreachable_equip_entities,
         "disconnected_wire_segment_count": disconnected_wire_segments,
         "bridge_topology_checks": bridge_topology_checks,
@@ -4607,7 +4651,7 @@ def find_axis_crossings(
     segments_arr: Any | None = None,
 ) -> list[tuple[float, float]]:
     if _np is not None and (segments_arr is not None or len(segments) >= 64):
-        arr = segments_arr if segments_arr is not None else _np.asarray(segments, dtype=_np.float64)
+        arr = segments_arr if segments_arr is not None else _segment_rows(segments)
         if arr.shape[0] == 0:
             return []
         is_h = _np.abs(arr[:, 1] - arr[:, 3]) < 1e-6
@@ -4798,7 +4842,7 @@ class _FastSegArrayView(Sequence[tuple[float, float, float, float]]):
 
 _FAST_SLD_CACHE_MAX = 16
 _FAST_SLD_CACHE_LOCK = threading.Lock()
-_FAST_SLD_CACHE: OrderedDict[tuple[str, int, int, int], dict[str, Any]] = OrderedDict()
+_FAST_SLD_CACHE: OrderedDict[DXFContentKey, dict[str, Any]] = OrderedDict()
 _FAST_ALLOWED_TYPES = frozenset({"LINE", "CIRCLE", "ARC", "TEXT", "LWPOLYLINE"})
 _DXF_CODE_MAP: dict[str, int] = {}
 for _c_num in (0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 20, 21, 30, 31, 38, 39, 40, 41, 42, 43, 48, 50, 51, 60, 62, 67, 70, 71, 72, 73, 90, 100, 210, 220, 230, 330, 370, 410, 1000, 1001, 1002, 1070, 1071):
@@ -4848,8 +4892,8 @@ _FAST_NONLINE_BYTES_RE = re.compile(
 
 
 def _try_fast_parse_ascii_sld(
-    dxf_path: Path,
-    cache_key: tuple[str, int, int, int],
+    raw_bytes: bytes,
+    cache_key: DXFContentKey,
 ) -> dict[str, Any] | None:
     """Fast C-slice extractor for flat ASCII SLD DXFs; returns `None` to fall back to `ezdxf` on any complex/binary entity."""
     with _FAST_SLD_CACHE_LOCK:
@@ -4860,10 +4904,6 @@ def _try_fast_parse_ascii_sld(
 
     st_size = cache_key[1]
     if st_size <= 0 or st_size > DEFAULT_MAX_INPUT_BYTES:
-        return None
-    try:
-        raw_bytes = dxf_path.read_bytes()
-    except Exception:
         return None
     if raw_bytes.startswith(BINARY_DXF_SENTINEL):
         return None
@@ -6351,22 +6391,13 @@ def _try_fast_parse_ascii_sld(
                     if _segment_intersects_open_rect((x1_s, y1_s, x2_s, y2_s), ix0, iy0, ix1, iy1):
                         tb_intrusion_count += 1
         elif _np is not None and len(contain_single_segs) >= 256:
-            cs_arr = _np.asarray(contain_single_segs, dtype=_np.float64)
-            cs_bx0 = _np.minimum(cs_arr[:, 0], cs_arr[:, 2])
-            cs_bx1 = _np.maximum(cs_arr[:, 0], cs_arr[:, 2])
-            cs_by0 = _np.minimum(cs_arr[:, 1], cs_arr[:, 3])
-            cs_by1 = _np.maximum(cs_arr[:, 1], cs_arr[:, 3])
-            if has_fb:
-                oob_count += int(
-                    _np.sum((cs_bx0 < fx0) | (cs_bx1 > fx1) | (cs_by0 < fy0) | (cs_by1 > fy1))
-                )
-            if has_tb:
-                tb_hit_cs = _np.flatnonzero(
-                    (cs_bx1 >= ix0) & (cs_bx0 <= ix1) & (cs_by1 >= iy0) & (cs_by0 <= iy1)
-                )
-                for idx_cs in tb_hit_cs.tolist():
-                    if _segment_intersects_open_rect(contain_single_segs[idx_cs], ix0, iy0, ix1, iy1):
-                        tb_intrusion_count += 1
+            n_outside, n_hits = _single_line_containment(
+                contain_single_segs,
+                (fx0, fy0, fx1, fy1) if has_fb else None,
+                (ix0, iy0, ix1, iy1) if has_tb else None,
+            )
+            oob_count += n_outside
+            tb_intrusion_count += n_hits
         else:
             for x1_s, y1_s, x2_s, y2_s in contain_single_segs:
                 bx0 = x1_s if x1_s <= x2_s else x2_s
@@ -6654,21 +6685,30 @@ def _audit_electrical_sld_impl(
         if p_in.is_dir():
             raise ValueError(f"expected a DXF file path, got directory: {p_in}")
         dxf_path = p_in
-        if not needs_visual_gate:
-            _, stat_key = dxf_file_stat_key(dxf_path)
+        identity = dxf_file_stat_key(dxf_path)[1] if not needs_visual_gate else None
+        if identity and 0 < identity[1] <= DEFAULT_MAX_INPUT_BYTES:
+            # Hash the very bytes being parsed. A second file open can observe
+            # an editor's later save and associate it with the previous digest.
+            with dxf_path.open("rb") as stream:
+                raw = stream.read(identity[1] + 1)
+            if len(raw) != identity[1]:
+                raise ValueError("DXF changed while reading the electrical drawing")
+            stat_key: DXFContentKey = (*identity, hashlib.sha256(raw).hexdigest())
             with _READONLY_DXF_CACHE_LOCK:
                 cached_doc = _READONLY_DXF_CACHE.get(stat_key)
                 if cached_doc is not None:
                     _READONLY_DXF_CACHE.move_to_end(stat_key)
                     doc = cached_doc
             if doc is None:
-                fast_snap = _try_fast_parse_ascii_sld(dxf_path, stat_key)
+                fast_snap = _try_fast_parse_ascii_sld(raw, stat_key)
+            del raw
         if fast_snap is None and doc is None:
             doc = read_dxf_readonly_cached(dxf_path)
     else:
         dxf_path = None
         doc = path
 
+    line_segments: list[tuple[float, float, float, float]] = []
     if fast_snap is not None:
         raw_entity_count = int(fast_snap["raw_entity_count"])
         total_entity_count = raw_entity_count
@@ -6693,7 +6733,7 @@ def _audit_electrical_sld_impl(
         fast_wire_bboxes_arr: Any = fast_snap.get("wire_bboxes_arr")
         jumper_wire_indices: set[int] = fast_snap["jumper_wire_indices"]
         fast_containment_checks: dict[str, Any] | None = fast_snap["containment_checks"]
-        expanded_items: Sequence[tuple[Any, str]] = ()
+        containment_items: list[tuple[Any, str]] = []
         prims_by_idx: list[list[tuple[str, tuple[float, ...]]]] = []
     else:
         fast_containment_checks = None
@@ -6702,56 +6742,106 @@ def _audit_electrical_sld_impl(
         fast_wire_arr = None
         fast_wire_bboxes_arr = None
         msp = doc.modelspace()
-        raw_entities = [e for e in msp if not _is_entity_invisible(e)]
-        raw_entity_count = len(raw_entities)
-        expanded_items = _expand_modelspace_entities(raw_entities)
-        total_entity_count = len(expanded_items)
-        type_counts_dict = dict(sorted(Counter(e.dxftype() for e, _ in expanded_items).items()))
-        layer_counts_dict = dict(sorted(Counter(eff_layer for _, eff_layer in expanded_items).items()))
-        text_items = [(tv, *_text_xy(e)) for e, _ in expanded_items if (tv := _text_value(e))]
-        texts = [tv for tv, _, _ in text_items]
-        fault_badge_entities = [e for e, eff_layer in expanded_items if eff_layer.strip().upper() == "EL-FAULT-BADGE"]
-        fault_badge_entity_count = len(fault_badge_entities)
-        fault_badge_texts = [tv for e in fault_badge_entities if (tv := _text_value(e))]
-        prims_by_idx = [_entity_primitives(e) for e, _ in expanded_items]
-        segments = [
-            seg
-            for (_, eff_layer), prims in zip(expanded_items, prims_by_idx)
-            if eff_layer.strip().upper() not in {"EL-FAULT-BADGE", "QA-REDLINE-DIAG"}
-            for kind, seg in prims
-            if kind == "seg"
-        ]  # type: ignore[misc]
+        raw_entity_count = 0
+
+        def visible_items() -> Iterator[tuple[Any, str, str]]:
+            nonlocal raw_entity_count
+            for ent in msp:
+                kind = ent.dxftype()
+                # A LINE has no attribute flags or child objects. Group 60
+                # is its only entity visibility flag and defaults to zero.
+                if kind == "LINE" and not ent.dxf.__dict__.get("invisible"):
+                    raw_entity_count += 1
+                    yield ent, ent.dxf.layer or "0", kind
+                elif not _is_entity_invisible(ent):
+                    raw_entity_count += 1
+                    if kind == "INSERT":
+                        yield from _expand_modelspace_entities((ent,))
+                    else:
+                        yield ent, str(getattr(ent.dxf, "layer", "0") or "0"), kind
+
+        type_counts: dict[str, int] = {}
+        layer_counts: dict[str, int] = {}
+        text_items, fault_badge_texts = [], []
+        fault_badge_entity_count = 0
+        prims_by_idx, segments = [], []
         equip_entities = []
         equip_prims_cached = []
-        bus_entities: list[Any] = []
+        equip_circle_count = equip_line_count = bus_entity_count = 0
         bus_segs = []
         wire_entities: list[Any] = []
-        for idx_e, (ent_e, eff_layer) in enumerate(expanded_items):
-            lu_e = eff_layer.upper()
+        wire_lines: list[tuple[float, float, float, float] | None] = []
+        batch_lines = _np is not None and len(msp) >= 256
+        containment_items = []
+        # Derive all views of the current document in one pass. Do not
+        # cache decisions across calls: callers may edit the document.
+        for ent_e, eff_layer, dtype in visible_items():
+            type_counts[dtype] = type_counts.get(dtype, 0) + 1
+            layer_counts[eff_layer] = layer_counts.get(eff_layer, 0) + 1
+            lu_e = eff_layer.strip().upper()
+            # For a straight conductor there is exactly one segment for
+            # crossings, graph topology and clipping. Keep curved jumpers
+            # and multi-segment entities on the per-entity path below.
+            if batch_lines and dtype == "LINE" and lu_e in {"WIRE", "EQUIP", "BUS"}:
+                start, end = ent_e.dxf.start, ent_e.dxf.end
+                line = (start.x, start.y, end.x, end.y)
+                segments.append(line)
+                line_segments.append(line)
+                if lu_e == "WIRE":
+                    wire_entities.append(ent_e)
+                    wire_lines.append(line)
+                elif lu_e == "EQUIP":
+                    equip_entities.append(ent_e)
+                    equip_prims_cached.append([("seg", line)])
+                    equip_line_count += 1
+                else:
+                    bus_entity_count += 1
+                    bus_segs.append(line)
+                continue
+            if dtype in {"TEXT", "MTEXT", "ATTRIB", "ATTDEF"}:
+                tv = _text_value(ent_e)
+                if tv:
+                    text_items.append((tv, *_text_xy(ent_e)))
+                    if lu_e == "EL-FAULT-BADGE":
+                        fault_badge_texts.append(tv)
+            prims = _entity_primitives(ent_e)
+            containment_items.append((ent_e, eff_layer))
+            prims_by_idx.append(prims)
+            if lu_e == "EL-FAULT-BADGE":
+                fault_badge_entity_count += 1
+            elif lu_e != "QA-REDLINE-DIAG":
+                for kind, seg in prims:
+                    if kind == "seg":
+                        segments.append(seg)
             if lu_e == "EQUIP":
                 equip_entities.append(ent_e)
-                equip_prims_cached.append(prims_by_idx[idx_e])
+                equip_prims_cached.append(prims)
+                if dtype == "CIRCLE":
+                    equip_circle_count += 1
+                elif dtype in {"LINE", "LWPOLYLINE", "POLYLINE", "ARC", "SPLINE", "ELLIPSE"}:
+                    equip_line_count += 1
             elif lu_e == "BUS":
-                bus_entities.append(ent_e)
-                if ent_e.dxftype() in {"ARC", "CIRCLE"}:
+                bus_entity_count += 1
+                if dtype in {"ARC", "CIRCLE"}:
                     bus_segs.extend(seg for k, seg in _flatten_entity_path_segments(ent_e) if k == "seg")  # type: ignore[misc]
                 else:
-                    bus_segs.extend(seg for k, seg in prims_by_idx[idx_e] if k == "seg")  # type: ignore[misc]
+                    bus_segs.extend(seg for k, seg in prims if k == "seg")  # type: ignore[misc]
             elif lu_e == "WIRE":
                 wire_entities.append(ent_e)
-        bus_entity_count = len(bus_entities)
+                wire_lines.append(None)
+        total_entity_count = sum(type_counts.values())
+        type_counts_dict = dict(sorted(type_counts.items()))
+        layer_counts_dict = dict(sorted(layer_counts.items()))
+        texts = [tv for tv, _, _ in text_items]
         wire_entity_count = len(wire_entities)
-        equip_circle_count = sum(1 for e in equip_entities if e.dxftype() == "CIRCLE")
-        equip_line_count = sum(
-            1 for e in equip_entities if e.dxftype() in {"LINE", "LWPOLYLINE", "POLYLINE", "ARC", "SPLINE", "ELLIPSE"}
-        )
-        wire_segs, jumper_wire_indices = _extract_wire_segments_with_jumpers(wire_entities)
+        wire_segs, jumper_wire_indices = _extract_wire_segments_with_jumpers(wire_entities, line_segments=wire_lines)
+        if _np is not None and len(wire_segs) >= 96:
+            fast_wire_arr = _segment_rows(wire_segs)
 
     crossings = find_axis_crossings(segments, segments_arr=fast_segments_arr)
 
     def _count_label_matches(pat_s: str) -> int:
-        alt_s = pat_s.replace("\u2300", "\u03a6") if "\u2300" in pat_s else pat_s
-        return sum(1 for text in texts if (pat_s in text or alt_s in text))
+        return sum(1 for text in texts if pat_s in text)
 
     label_checks: dict[str, dict[str, Any]] = {}
     for pattern, expected, exact_mode in norm_expectations_ex:
@@ -6855,7 +6945,9 @@ def _audit_electrical_sld_impl(
     containment_checks = (
         fast_containment_checks
         if fast_containment_checks is not None
-        else _audit_frame_and_title_block_containment(expanded_items, prims_by_idx)
+        else _audit_frame_and_title_block_containment(
+            containment_items, prims_by_idx, line_segments=line_segments,
+        )
     )
 
     if labels_only:
@@ -6993,6 +7085,7 @@ def _audit_electrical_sld_impl(
             "out_of_frame_entity_count": containment_checks["out_of_frame_entity_count"],
             "title_block_intrusion_count": containment_checks["title_block_intrusion_count"],
             "section_balance_failures": graph_stats.get("section_balance_failures", []),
+            "bus_band_counts": graph_stats.get("bus_band_counts", []),
             "equip_cluster_count": graph_stats["equip_cluster_count"],
             "connected_equip_cluster_count": graph_stats["connected_equip_cluster_count"],
             "detached_equip_cluster_count": graph_stats["detached_equip_cluster_count"],
@@ -7176,13 +7269,19 @@ def generate_electrical_sld_bundle(
     svg_path = _safe_child(out_root, f"{clean_stem}.svg")
     pdf_path = _safe_child(out_root, f"{clean_stem}.pdf")
 
-    handles = export_dxf(diagram, dxf_path)
-    export_svg(diagram, svg_path)
     if render_lock is not None:
         with render_lock:
-            export_pdf(diagram, pdf_path)
+            symbol_font = resolve_bundle_symbol_font(diagram)
     else:
-        export_pdf(diagram, pdf_path)
+        symbol_font = resolve_bundle_symbol_font(diagram)
+    handles = export_dxf(diagram, dxf_path, unicode_font=symbol_font["filename"] if symbol_font else None)
+    export_svg(diagram, svg_path, unicode_family=symbol_font["family"] if symbol_font else None)
+    pdf_font = symbol_font["pdf_name"] if symbol_font else None
+    if render_lock is not None:
+        with render_lock:
+            export_pdf(diagram, pdf_path, font_name=pdf_font)
+    else:
+        export_pdf(diagram, pdf_path, font_name=pdf_font)
 
     journal = build_process_journal(
         dxf_path,
@@ -7225,6 +7324,7 @@ def generate_electrical_sld_bundle(
     audit_json_path = out_root / "audit.json"
     audit_payload = {
         "domain": "electrical_sld",
+        "symbol_font": symbol_font,
         "status": status,
         "ezdxf_audit_errors": len(ez_audit.errors),
         "failed_text_expectations": failed_expectations,
@@ -7263,6 +7363,7 @@ def generate_electrical_sld_bundle(
     )
     res_bundle: dict[str, Any] = {
         "status": status,
+        "symbol_font": symbol_font,
         "artifacts": artifacts,
         "dxf_path": str(dxf_path.resolve()),
         "preview_png_path": png_path,

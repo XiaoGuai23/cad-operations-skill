@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -397,26 +398,53 @@ def test_wave10b_sse_semaphore_integrity_cooperative_cancellation_and_http_route
     monkeypatch.setattr(redline_mod, "run_redline_pdf_to_closeout", _blocking_redline)
     app = create_mcp_http_app(ws, max_workers=1)
 
+    async def disconnect_while_blocked() -> None:
+        # TestClient buffers the entire ASGI response, including the worker's timeout.
+        # Send a real ASGI disconnect as soon as the first SSE event has been delivered.
+        path = "/api/v1/tasks/redline-closeout/stream"
+        body = json.dumps({"dxf_path": "uploads/p.dxf", "redline_pdf_path": "uploads/m.pdf"}).encode()
+        events = asyncio.Queue()
+        await events.put({"type": "http.request", "body": body, "more_body": False})
+        started = asyncio.Event()
+        statuses = []
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                statuses.append(message["status"])
+            if message["type"] == "http.response.body" and message.get("body"):
+                started.set()
+
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
+            "method": "POST", "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
+            "headers": [(b"host", b"localhost"), (b"content-type", b"application/json")],
+            "client": ("127.0.0.1", 54321), "server": ("localhost", 80),
+        }
+        task = asyncio.create_task(app(scope, events.get, send))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            assert statuses == [200]
+            assert await asyncio.to_thread(worker_entered.wait, 3)
+            await events.put({"type": "http.disconnect"})
+            await asyncio.wait_for(task, timeout=3)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     with TestClient(app) as client:
-        # Open SSE stream #1 and immediately close it once worker enters
-        with client.stream(
-            "POST",
-            "/api/v1/tasks/redline-closeout/stream",
-            json={"dxf_path": "uploads/p.dxf", "redline_pdf_path": "uploads/m.pdf"},
-        ) as resp1:
-            assert resp1.status_code == 200
-            assert worker_entered.wait(timeout=3.0)
-        # Client disconnected, so cancel_token is set, BUT worker is still blocked on `allow_worker_exit`!
-        assert observed_tokens and observed_tokens[0] is not None
-        # Semaphore(1) MUST still be held while worker hasn't exited -> stream #2 must get HTTP 429!
-        resp2 = client.post(
-            "/api/v1/tasks/redline-closeout/stream",
-            json={"dxf_path": "uploads/p.dxf", "redline_pdf_path": "uploads/m.pdf"},
-        )
-        assert resp2.status_code == 429, f"Expected 429 while disconnected worker still active, got {resp2.status_code}"
+        try:
+            client.portal.call(disconnect_while_blocked)
+            assert observed_tokens and observed_tokens[0].is_cancelled
+            resp2 = client.post(
+                "/api/v1/tasks/redline-closeout/stream",
+                json={"dxf_path": "uploads/p.dxf", "redline_pdf_path": "uploads/m.pdf"},
+            )
+            assert resp2.status_code == 429, f"Expected 429 while disconnected worker still active, got {resp2.status_code}"
+        finally:
+            allow_worker_exit.set()
 
         # Now release the worker and verify semaphore is returned cleanly
-        allow_worker_exit.set()
         for _ in range(40):
             time.sleep(0.025)
             probe = client.post(

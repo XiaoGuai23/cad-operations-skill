@@ -2,17 +2,104 @@
 
 from __future__ import annotations
 
+import json
 from math import isclose
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 import ezdxf
 from ezdxf.math import Vec3
 
 _BINARY_DXF_SENTINEL = b"AutoCAD Binary DXF\r\n\x1a\x00"
+
+
+def nonplot_layers_for_writer(doc, writer: Path) -> tuple[str, ...]:
+    """Only the pinned Windows encoder is known to force the DWG plot bit."""
+    names = tuple(layer.dxf.name for layer in doc.layers
+                  if layer.dxf.name.casefold() != "defpoints" and layer.dxf.get("plot", 1) == 0)
+    if names:
+        from ._libredwg_plot import supported
+
+        if supported(writer):
+            return names
+    return ()
+
+
+def encode_dwg(writer: Path, source: Path, target: Path, *, env: dict[str, str],
+               timeout: float, nonplot: tuple[str, ...]) -> None:
+    """Encode a private candidate. The caller must still reopen and verify it."""
+    def convert(destination: Path) -> None:
+        subprocess.run(
+            [str(writer), "-y", "-o", str(destination), str(source)],
+            cwd=str(target.parent), env=env, capture_output=True, timeout=timeout, check=True,
+        )
+
+    if not nonplot:
+        convert(target)
+        return
+
+    # LibreDWG 0.15 forces plotflag=1 on DXF input. Only alter this bit on
+    # the intermediate DWG. Do not edit the drawing returned by dwg2dxf.
+    worker = Path(__file__).with_name("_libredwg_plot.py").resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="layer-plot-", dir=target.parent) as folder:
+        stage = Path(folder)
+        convert(stage / "input.dwg")
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-X", "utf8", str(worker), str(writer.resolve(strict=True))],
+            cwd=stage, env=env, capture_output=True, timeout=timeout, check=False,
+            input=json.dumps(nonplot, ensure_ascii=True).encode("ascii"),
+        )
+        corrected = stage / "output.dwg"
+        if result.returncode or corrected.is_symlink() or not corrected.is_file() or not corrected.stat().st_size:
+            raise ValueError("LibreDWG 禁打图层写入或对象核对失败，未采用该 DWG")
+        with corrected.open("rb") as src, target.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+
+
+def prepare_converter_input(doc) -> bool:
+    """Adapt a private, independently loaded drawing for LibreDWG encoding."""
+    legacy = doc.dxfversion == ezdxf.DXF12
+    if legacy:
+        # The R12 loader can retain the record handle in the pattern tags.
+        # Modern export already writes it in the record header. A second 5
+        # can produce duplicate ByLayer records on DWG readback.
+        for linetype in doc.linetypes:
+            tags = linetype.pattern_tags.tags
+            handles = [tag.value for tag in tags if tag.code == 5]
+            if handles:
+                if handles != [linetype.dxf.handle]:
+                    raise ValueError(f"ambiguous R12 linetype handle for {linetype.dxf.name}")
+                tags.remove_tags({5})
+        # LibreDWG 0.15 reads legacy GBK as UTF-8 and assigns a zero line
+        # weight to layers without group 370. Preserve the reader's decoded
+        # text, units and defaults by writing a modern private input.
+        doc.dxfversion = ezdxf.DXF2010
+    return prepare_paper_views(doc) or legacy
+
+
+def prepare_paper_views(doc) -> bool:
+    """Keep floating views and their layer names intact on a private converter input."""
+    from .roundtrip import _implicit_main_viewport
+
+    changed = False
+    for layout in doc.layouts:
+        if not layout.is_any_paperspace:
+            continue
+        if _implicit_main_viewport(layout) is not None:
+            main = layout.add_new_main_viewport()
+            main.dxf.layer = "0"
+            changed = True
+        # page_setup() can reference VIEWPORTS without declaring it.
+        for viewport in layout.viewports():
+            name = viewport.dxf.layer
+            if name not in doc.layers:
+                doc.layers.add(name)
+                changed = True
+    return changed
 
 
 def stage_dxf(source: Path, destination: Path) -> None:

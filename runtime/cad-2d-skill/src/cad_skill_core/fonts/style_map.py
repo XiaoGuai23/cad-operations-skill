@@ -9,7 +9,7 @@ import re
 from typing import TYPE_CHECKING, Sequence
 
 import ezdxf
-from fontTools.ttLib import TTCollection, TTFont
+from fontTools.ttLib import TTFont
 from matplotlib.font_manager import findfont
 
 if TYPE_CHECKING:
@@ -25,15 +25,10 @@ def _cached_font_codepoints(font_path_str: str) -> frozenset[int]:
         return frozenset()
     cps: set[int] = set()
     try:
-        if p.suffix.lower() == ".ttc":
-            with TTCollection(p) as coll:
-                for tt in coll.fonts:
-                    cmap = tt.getBestCmap() or {}
-                    cps.update(cmap.keys())
-        else:
-            with TTFont(p, lazy=True) as tt:
-                cmap = tt.getBestCmap() or {}
-                cps.update(cmap.keys())
+        # The preview renderer binds face 0. A union of TTC faces can claim
+        # coverage for glyphs that the selected face cannot actually draw.
+        with TTFont(p, lazy=True, fontNumber=0 if p.suffix.lower() == ".ttc" else -1) as tt:
+            cps.update(cp for cp, name in (tt.getBestCmap() or {}).items() if name and name != ".notdef")
     except Exception:
         return frozenset()
     return frozenset(cps)
@@ -56,13 +51,20 @@ def _collect_style_used_chars(doc: ezdxf.document.Drawing) -> dict[str, set[str]
             if not ent.is_alive:
                 continue
             dt = ent.dxftype()
+            if dt == "INSERT":
+                for attrib in ent.attribs:
+                    style = str(attrib.dxf.get("style", "standard") or "standard").casefold()
+                    chars = {c for c in attrib.plain_text() if c.isprintable() and not c.isspace()}
+                    by_style.setdefault(style, set()).update(chars)
+                    all_chars.update(chars)
+                continue
             if dt not in {"TEXT", "MTEXT", "ATTRIB", "ATTDEF", "DIMENSION"}:
                 continue
             txt = ""
             sname = "standard"
             if dt in {"TEXT", "ATTRIB", "ATTDEF"}:
                 sname = str(ent.dxf.get("style", "standard") or "standard").casefold()
-                txt = str(ent.dxf.get("text", "") or "")
+                txt = ent.plain_text()  # include rendered %%c, %%d and %%p control codes
             elif dt == "MTEXT":
                 sname = str(ent.dxf.get("style", "standard") or "standard").casefold()
                 txt = _MTEXT_ESCAPE_RE.sub("", ent.plain_text() or "")
@@ -332,7 +334,12 @@ def build_auto_style_font_map_for_doc(
     names like ``txt``) are mapped so missing explicit ``.ttf/.ttc/.otf`` references
     still fail loudly.
     """
-    used_by_style = _collect_style_used_chars(doc)
+    return _style_map_for_chars(doc, _collect_style_used_chars(doc), shx_only=shx_only)
+
+
+def _style_map_for_chars(
+    doc: ezdxf.document.Drawing, used_by_style: dict[str, set[str]], *, shx_only: bool,
+) -> dict[str, str]:
     all_used = used_by_style.get("*", set())
 
     win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
@@ -343,6 +350,7 @@ def build_auto_style_font_map_for_doc(
         win_fonts / "simhei.ttf",
         win_fonts / "simsun.ttc",
         win_fonts / "simfang.ttf",
+        win_fonts / "ARIALUNI.ttf",
         win_fonts / "cad-ci-unifont-16.0.04.otf",
         Path.home() / ".local" / "share" / "fonts" / "cad-ci-unifont-16.0.04.otf",
         Path.home() / ".fonts" / "cad-ci-unifont-16.0.04.otf",
@@ -384,13 +392,50 @@ def build_auto_style_font_map_for_doc(
             else:
                 chosen = next(
                     (p for p in existing_cjk if _font_covers_text(p, style_chars)),
-                    default_cjk if default_cjk is not None else default_latin,
+                    default_latin if _font_covers_text(default_latin, style_chars) else (default_cjk or default_latin),
                 )
         mapping[exact_name if shx_only else sname] = str(chosen)
     return mapping
 
 
+def verified_style_replacements(
+    doc: ezdxf.document.Drawing, names: Sequence[str] | None = None,
+) -> dict[str, tuple[Path, str]]:
+    """Return only full-coverage substitutions for used non-ASCII styles. Never edit the document."""
+    allowed = None if names is None else {name.casefold() for name in names}
+    used = _collect_style_used_chars(doc)
+    choices: dict[str, str] | None = None
+    result: dict[str, tuple[Path, str]] = {}
+    for style in doc.styles:
+        name = str(style.dxf.name)
+        key = name.casefold()
+        if allowed is not None and key not in allowed:
+            continue
+        chars = used.get(key, set())
+        if not any(ord(ch) > 127 for ch in chars):
+            continue
+        requested = resolve_trusted_requested_font(style.dxf.get("font", ""))
+        if requested and _font_covers_text(requested, chars):
+            continue
+        if choices is None:
+            choices = _style_map_for_chars(doc, used, shx_only=False)
+        if key not in choices:
+            continue
+        candidate = Path(choices[key]).resolve()
+        if _font_covers_text(candidate, chars):
+            result[name] = (candidate, "".join(sorted(chars)))
+    return result
+
+
+def apply_generated_style_fonts(doc: ezdxf.document.Drawing, names: Sequence[str]) -> None:
+    """Bind generator-owned defaults after all block, dimension and annotation text is known."""
+    for name, (font, _) in verified_style_replacements(doc, names).items():
+        doc.styles.get(name).dxf.font = font.name
+
+
 def build_auto_style_font_map(dxf_path: Path) -> dict[str, str]:
     """Build a verified style->TTF/TTC path mapping for every STYLE in a DXF."""
-    doc = ezdxf.readfile(dxf_path)
+    from cad_skill_core.dxf_safety import read_dxf_readonly_cached
+
+    doc = read_dxf_readonly_cached(dxf_path)
     return build_auto_style_font_map_for_doc(doc, shx_only=False)

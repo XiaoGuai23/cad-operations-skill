@@ -10,7 +10,7 @@ from typing import Any
 import ezdxf
 from ezdxf.enums import TextEntityAlignment
 
-from cad_skill_core.fonts.style_map import build_auto_style_font_map
+from cad_skill_core.fonts.style_map import apply_generated_style_fonts, build_auto_style_font_map
 from cad_skill_core.revision.common import sha256_file
 from cad_skill_core.revision.preview import preview_file
 
@@ -46,6 +46,9 @@ def _ensure_dimstyle(doc: ezdxf.document.Drawing, style_name: str = "FANGSONG") 
             "dimclrd": 2,
             "dimclre": 2,
             "dimclrt": 2,
+            # ezdxf 1.4 rounds explicit DIMRND=0 to a whole number on
+            # regeneration. Match the six displayed decimal places.
+            "dimrnd": 1e-6,
         },
     )
     return dim_name
@@ -109,27 +112,44 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
         )
         return hatch
 
-    def dim_v(x: float, x_ref: float, y1: float, y2: float, label: str):
+    def dim_v(x: float, x_ref: float, y1: float, y2: float, unit: str, row: float):
+        # Persist the scale on the style. Keep the suffix in the measurement
+        # template because ezdxf 1.4 omits DIMPOST on R2007+ style export.
+        name = f"PAVEMENT_THICKNESS_{unit.upper()}"
+        if name not in doc.dimstyles:
+            style = doc.dimstyles.duplicate_entry(dimstyle, name)
+            style.dxf.dimlfac = (0.1 if unit == "cm" else 1.0) / vscale
+            style.dxf.dimdec = 6
+            style.dxf.dimzin = 8
+            style.dxf.dimdsep = ord(".")
+            style.dxf.dimtih = style.dxf.dimtoh = 1
+            style.dxf.dimasz = 0.8
         override = msp.add_linear_dim(
             base=(x, (y1 + y2) / 2.0),
             p1=(x_ref, y1),
             p2=(x_ref, y2),
             angle=90.0,
-            text=str(label),
-            dimstyle=dimstyle,
+            text=f"<>{unit}",
+            dimstyle=name,
             dxfattribs={"layer": "DIM"},
         )
+        override.set_location((x + (-11.0 if x < x_ref else 10.0), row), leader=True)
         override.render()
         return override.dimension
 
     def dim_h(x1: float, x2: float, y: float, y_ref: float, label: str):
+        style = doc.dimstyles.duplicate_entry(dimstyle, "PAVEMENT_WIDTH_M")
+        style.dxf.dimlfac = (width / 1000.0) / (x2 - x1)
+        style.dxf.dimdec = 6
+        style.dxf.dimzin = 8
+        style.dxf.dimdsep = ord(".")
         override = msp.add_linear_dim(
             base=((x1 + x2) / 2.0, y),
             p1=(x1, y_ref),
             p2=(x2, y_ref),
             angle=0.0,
             text=str(label),
-            dimstyle=dimstyle,
+            dimstyle=style.dxf.name,
             dxfattribs={"layer": "DIM"},
         )
         override.render()
@@ -176,19 +196,20 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
     if not math.isfinite(vscale) or vscale <= 0.0:
         raise ValueError(f"paper_vscale 必须为有限正数: {vscale!r}")
     label_x = float(spec.get("label_x", 252))
-    dim_x = float(spec.get("dim_x", x1 + 8))
+    dim_x = float(spec.get("dim_x", x0 - 8))
     hatch_spacing = float(spec.get("hatch_spacing", 4.0))
     if not (math.isfinite(label_x) and math.isfinite(dim_x) and math.isfinite(hatch_spacing)) or hatch_spacing <= 0.0:
         raise ValueError("label_x / dim_x / hatch_spacing 必须为有效有限正数")
     y = ytop
     total = 0.0
+    last_row = math.inf
     for layer in layers:
         name = layer.get("name", "结构层")
         mat = layer.get("material", "")
         raw_th = float(layer.get("thickness", 0))
         if not math.isfinite(raw_th):
             raise ValueError(f"结构层厚度必须为有限正数(不得为NaN/Inf): {layer}")
-        l_unit = str(layer.get("unit", "mm")).strip().lower()
+        l_unit = str(layer.get("unit", spec.get("units", "mm"))).strip().lower()
         if l_unit == "cm":
             th = raw_th * 10.0
         elif l_unit == "m":
@@ -201,22 +222,29 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
             raise ValueError(f"结构层厚度必须大于0: {layer}")
         h = th * vscale
         y2 = y - h
+        if not math.isfinite(y2) or y2 >= y:
+            raise ValueError(f"结构层绘制高度超出有效范围: {layer}")
         rect(x0, y, x1, y2, "STRUCT")
         hatch_rect(x0, y, x1, y2, hatch_spacing)
         mid = (y + y2) / 2
-        text(f"{name}：{mat}，厚 {fmt_th(th)}", label_x, mid - 1.3, 3.0, "TEXT")
-        line(x1, mid, label_x - 2, mid, "TEXT")
-        dim_v(dim_x, x1, y, y2, fmt_th(th))
+        # Keep thin layers to scale. Spread their notes and arrow leaders,
+        # preserving top-to-bottom order and the actual definition points.
+        row = min(mid, last_row - 6.0)
+        last_row = row
+        thickness = fmt_th(th)
+        text(f"{name}：{mat}，厚 {thickness}", label_x, row - 1.3, 3.0, "TEXT")
+        line(x1, mid, label_x - 2, row, "TEXT")
+        dim_v(dim_x, x0 if dim_x < x0 else x1, y, y2, thickness[-2:], row)
         y = y2
         total += th
 
     if spec.get("centerline", True):
         cx = (x0 + x1) / 2
-        line(cx, ytop + 8, cx, y - 6, "CENTER")
+        line(cx, ytop + 8, cx, y - 3, "CENTER")
         text("道路中心线", cx + 3, ytop + 4, 2.8, "CENTER")
     if "width" in spec and spec["width"] is not None:
         raw_width = float(spec["width"])
-        w_unit = str(spec.get("width_unit", "mm")).strip().lower()
+        w_unit = str(spec.get("width_unit", spec.get("units", "mm"))).strip().lower()
         if w_unit == "m":
             width = raw_width * 1000.0
         elif w_unit == "cm":
@@ -235,14 +263,16 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
         width = 10000.0
     if not math.isfinite(width) or width <= 0.0:
         raise ValueError(f"路面宽度必须大于0: {width}")
-    dim_h(x0, x1, y - 10, y, f"路面宽度{width/1000:g}m（示意）")
-    text(f"总厚度：{total:g}mm", 45, y - 23, 3.5, "TEXT")
+    dim_h(x0, x1, y - 10, y, "<>m（示意）")
+    text(f"总厚度：{total:g}mm    路面宽度{width/1000:g}m", 45, y - 23, 3.5, "TEXT")
     text(spec.get("scale_note", default_scale_note), 45, y - 32, 3.0, "TEXT")
     for i, ann in enumerate(spec.get("annotations", [])):
         text(str(ann), 45, y - 40 - i * 7, 3.0, "TEXT")
 
     doc.header["$EXTMIN"] = (0, 0, 0)
     doc.header["$EXTMAX"] = (420, 297, 0)
+    if "font" not in spec:
+        apply_generated_style_fonts(doc, ["FANGSONG"])
     doc.saveas(path)
     reopened = ezdxf.readfile(path)
     auditor = reopened.audit()
