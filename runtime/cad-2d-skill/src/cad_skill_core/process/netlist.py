@@ -2208,6 +2208,7 @@ def _build_fast_ent_slice(
     height = 2.5
     flags = 0
     degree = 3
+    knot_tolerance: float | None = None
     attribs_follow = False
     xyb_list: list[list[float]] | None = [] if etype == "LWPOLYLINE" else None
     knots: list[float] | None = [] if etype == "SPLINE" else None
@@ -2269,6 +2270,8 @@ def _build_fast_ent_slice(
                 xyb_list[-1][2] = float(raw_v)
             elif etype == "INSERT":
                 yscale = float(raw_v)
+            elif etype == "SPLINE":
+                knot_tolerance = float(raw_v)
         elif code == "40":
             fv = float(raw_v)
             if knots is not None:
@@ -2346,6 +2349,17 @@ def _build_fast_ent_slice(
     elif etype == "SPLINE":
         if (flags & (1 | 2 | 4)) or (not ctrl_pts and degree != 3):
             return None
+        if ctrl_pts and knots:
+            # Spline.construction_tool() rounds control knots using group 42
+            # before flattening. Fit-point splines do not use these knots.
+            try:
+                from ezdxf.entities.spline import Spline, round_knots
+
+                if knot_tolerance is None:
+                    knot_tolerance = Spline.DXFATTRIBS.get("knot_tolerance").default
+                knots = round_knots(knots, knot_tolerance)
+            except (ImportError, AttributeError, TypeError, ValueError, OverflowError):
+                return None
         ent._spline_degree = degree
         ent._spline_knots = knots
         ent._spline_ctrl = [(p[0], p[1], p[2]) for p in ctrl_pts] if ctrl_pts else None

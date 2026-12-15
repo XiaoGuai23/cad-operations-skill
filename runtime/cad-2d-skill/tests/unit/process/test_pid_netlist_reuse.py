@@ -156,6 +156,45 @@ def test_fit_spline_uses_absolute_coordinates_and_independent_samples(tmp_path: 
             assert fast.sample_spline_xy(distance) == expected
 
 
+@pytest.mark.parametrize("tolerance", [None, 0.1, 1e-7, 1e-13])
+def test_control_spline_respects_knot_tolerance(tmp_path: Path, tolerance: float | None) -> None:
+    path = tmp_path / "control.dxf"
+    doc = ezdxf.new("R2010")
+    spline = doc.modelspace().add_open_spline(
+        [(0, 0), (3, 5), (7, -5), (9, 1), (14, 2)],
+        degree=3,
+        knots=[0, 0, 0, 0, 0.4234567891234, 1, 1, 1, 1],
+        dxfattribs={"layer": "PIPE"},
+    )
+    if tolerance is not None:
+        spline.dxf.knot_tolerance = tolerance
+    doc.saveas(path)
+    reference = ezdxf.readfile(path)
+    expected = next(iter(reference.modelspace()))
+    fast = pn._try_fast_load_ascii_pid_dxf(path)
+    if not hasattr(ezdxf.entities.spline, "round_knots"):
+        assert fast is None
+        assert pn.extract_pid_netlist(path) == pn.extract_pid_netlist(reference)
+        return
+    assert fast is not None
+    curve = next(iter(fast.modelspace()))
+    for distance in (0.25, 0.01):
+        points = list(expected.flattening(distance))
+        assert curve.sample_spline_xy(distance) == [(v.x, v.y) for v in points]
+        assert list(curve.flattening(distance)) == points
+    assert pn.extract_pid_netlist(path) == pn.extract_pid_netlist(reference)
+
+
+def test_control_spline_falls_back_without_knot_rounding(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "fallback.dxf"
+    doc = ezdxf.new("R2010")
+    doc.modelspace().add_open_spline([(0, 0), (3, 5), (7, -5), (9, 1)], degree=3)
+    doc.saveas(path)
+    monkeypatch.delattr(ezdxf.entities.spline, "round_knots", raising=False)
+    assert pn._try_fast_load_ascii_pid_dxf(path) is None
+    assert isinstance(pn._load_dxf_doc(path), ezdxf.document.Drawing)
+
+
 def test_fit_spline_with_out_of_plane_values_uses_full_parser(tmp_path: Path) -> None:
     p = tmp_path / "nonplanar.dxf"
     doc = ezdxf.new("R2010")
