@@ -4,7 +4,7 @@
 
 > **组件版本与兼容边界说明**
 > - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.16.0`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
-> - **MCP 服务端接口协议版本 (`serverInfo.version`)**：`2.1.0`（标识 `/mcp` JSON-RPC 2.0 42 项工具契约、按专业域 `--domain` 动态裁剪与 `/api/v1/*` 网关版本，兼容 MCP `2024-11-05` 与 `2025-03-26`）。
+> - **MCP 服务端版本** `serverInfo.version` 与运行时一致，本版为 `2.16.0`。`/mcp` 使用 JSON-RPC 2.0，提供 42 项工具，可通过 `--domain` 按专业裁剪。初始化默认协商 MCP `2025-06-18`，也支持 `2025-03-26` 和 `2024-11-05`。
 
 ---
 
@@ -121,9 +121,9 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 27. `cad_civil_bridge_calc`：零外部软件依赖的公路桥梁结构计算与跨图一致性/电算表超限校核引擎（`JTG D60-2015` / `JTG 3362-2018`）。
 28. `cad_generate_civil_bridge`：生成 5 类公路桥梁与结构力学审计级 CAD 图纸（原生 `ARCHTICK` 建筑斜线标注、圆柱桩 S 折断符、地面线、100 分制审图评分）。
 29. `cad_get_drawing_process`：说明一张图是怎么画出来的——按顺序的制图阶段（生成时实录，或按图层推断并明确标注）及每步依据参数，加上按坐标标注的检查发现、已通过项与未检查项（只读）。
-30. `cad_live_draw`：在运行中的 AutoCAD/中望/浩辰 里按步骤重画（Windows COM，默认新建文档）、写入监听 DXF，或只生成 `live_draw.ps1`；逐步发送进度并列出跳过的图元类型。
+30. `cad_live_draw` 支持 Windows COM 新文档、监听 DXF 和仅生成脚本。用 `entities_planned`、`entities_drawn`、`skipped_by_type` 和 `font_warnings` 区分计划、确认写入、未支持对象及待核实字体。
 31. `cad_propagate_fixture_change`：声明式三维/二维装配联动工程变更引擎（支持 `drilling_jig`、`flange_bolted_joint`、`bearing_cap_assembly` 多体 STEP/GLB 贴合面与同轴度实测校核、`GB/T 70.1` / `5782` 紧固件自动选型、二维全剖视图与 BOM 明细表同步及工程师决策一键重算）。
-32. `cad_run_acceptance`：统一分级验收工具（`light` / `delivery`，支持本机 AutoCAD/中望/浩辰或 `--driver opensource` 无 GUI 纯服务端 `.ctb` 双引擎矢量 PDF 交付核验）。
+32. `cad_run_acceptance` 支持 `light` 和 `delivery`。选择 `driver_preference="opensource"` 可运行开源 DWG 回读和双引擎 PDF 核验。
 33. `cad_project_external_3d`：外部 `.step/.stp/.stl/.glb` 三维实体消隐（HLR）与全剖/半剖 `ANSI31` 剖面二维三视图投射（可选前置 `boolean_step`）。
 34. `cad_grip_edit`：零漂移单句柄微调 `DIMENSION` / `LEADER` / `TEXT` / `MTEXT` 夹点坐标（严格锁定公称测量值与未改图元）。
 35. `cad_generate_wwtp` 支持水力高程图 `hydraulic_profile`、管综审查 `yard_piping`、自动避让 `auto_route_yard`、阀门井 `valve_vault`、管底标高优化 `lp_inverts`、暴雨演算 `storm_routing` 和调蓄比选 `optimize_storm`。详见[污水厂示例](command-examples.md)。
@@ -159,6 +159,24 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 | Studio 回放 | `/studio` 画布底部时间轴 | ▶ 回放 / 上一步 / 下一步 / 拖动进度条；当前阶段橙色高亮并框出范围，标出依据参数；“步骤与检查”面板可点选任一步。 |
 | 检查上图 | `<stem>.checks.json`（`cad-process-checks/v1`） | 无接点的线路交叉、文字重叠等发现按图纸坐标标在图上，并随所属阶段出现；同时列出“已检查通过”和“没有检查的内容”，干净的画布不等于工程审批通过。 |
 | 实时推送 | `POST /api/v1/tasks/generate-stream`、MCP `notifications/progress` | Studio “🎬 边画边看”逐阶段画到画布；主接线图为生成时直播（临时句柄 `~n`，完成后换成正式 DXF 句柄），其它领域为成图后按日志回放（`replay: true`）。 |
-| CAD 逐步重画 | `POST /api/v1/live-draw`、Studio “🖥️ CAD 重画” | Windows 上通过 COM 在运行中的 AutoCAD/中望/浩辰 **新建文档** 里按阶段画出并自动缩放（需显式 `target=active_document` 才画进当前图；脚本从不保存或关闭用户图纸）；`watched_dxf` 模式在任意平台按阶段原子改写沙箱内 DXF；`script_only` 只生成 `live_draw.ps1`。COM 不支持的图元类型（标注、填充、块）会计数并在报告中列出。 |
+| CAD 逐步重画 | `POST /api/v1/live-draw`、Studio “🖥️ CAD 重画” | Windows COM 默认新建文档。明确指定 `target=active_document` 才写入当前文档。回放不会保存或关闭用户图纸。`watched_dxf` 每轮需指定全新路径，发现外部改写即停止。`script_only` 只生成脚本。详见[回放边界](review-and-environment.md)。 |
 
 > MCP 入口：`cad_get_drawing_process`（只读，读取步骤与检查）、`cad_live_draw`（按步骤重画，READ_ONLY 模式下禁用）、`cad_preview_and_diff` 的 `process_stage`、`cad_app_load_scene` 的 `process` 字段，以及 `cad://tasks/{task_id}/process` 资源。
+
+### 项目交付规则和布局
+
+`cad_run_acceptance` 和 `POST /api/v1/tasks/acceptance` 接受以下字段。请替换路径，并确保图纸和规则位于本机服务允许的目录。
+
+```json
+{
+  "dxf_path": "project/sheet.dxf",
+  "tier": "delivery",
+  "driver_preference": "opensource",
+  "editability_rules_path": "project/rules.json",
+  "plot_layouts": ["一层平面", "二层平面"],
+  "visual_gate": true,
+  "merkle_manifest": true
+}
+```
+
+打分接口使用 `include_unified_acceptance=true` 和 `acceptance_tier="delivery"` 启用同一套[项目规则](unified-acceptance-and-delivery.md)。`plot_layouts` 也接受字符串 `auto` 或 `all`。下载结果时只按任务公布的文件清单取件，核对哈希，规则原件和内部回读副本不随任务发布。

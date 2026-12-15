@@ -64,12 +64,19 @@ def _new_mm_doc() -> ezdxf.document.Drawing:
     doc = ezdxf.new("R2018", setup=True)
     doc.units = 4
     doc.header["$INSUNITS"] = 4
+    # setup=True defaults to a metre-based EZDXF style. These coordinates are mm.
+    doc.header["$DIMLFAC"] = 1.0
+    style = doc.dimstyles.get("EZDXF")
+    style.update_dxf_attribs({
+        "dimlfac": 1.0, "dimtxt": 2.5, "dimasz": 2.5, "dimgap": 0.75,
+        "dimexo": 1.0, "dimexe": 2.0, "dimdec": 2, "dimdsep": ord("."),
+    })
     if "OUTLINE" not in doc.layers:
-        doc.layers.add("OUTLINE", color=7)
+        doc.layers.add("OUTLINE", color=7, lineweight=70)
     if "DIM" not in doc.layers:
-        doc.layers.add("DIM", color=3)
+        doc.layers.add("DIM", color=3, lineweight=35)
     if "CENTER" not in doc.layers:
-        doc.layers.add("CENTER", color=1)
+        doc.layers.add("CENTER", color=1, lineweight=35)
     return doc
 
 
@@ -177,6 +184,7 @@ def _build_case_01_fake_dim_wrong_geometry(out_root: Path, tmp_dir: Path) -> dic
         ),
         faulty_dxf_path=faulty_path,
         fixed_dxf_path=fixed_path,
+        fixed_filename="fixed-mm.dxf",
         drawing_set_manifest_path=manifest_path,
         expected_failed_checks=["geometry_and_dimension_truth", "cross_drawing_set_consistency"],
     )

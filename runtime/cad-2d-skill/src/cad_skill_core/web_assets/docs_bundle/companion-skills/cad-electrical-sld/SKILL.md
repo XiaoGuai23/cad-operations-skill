@@ -17,8 +17,10 @@ single-line diagrams from voltage levels, busbar schemes, and bay schedules from
    - CLI: `cad-skill generate-sld --spec <electrical_sld_spec.json> --out output/sld --stem main_sld`
    - MCP: `cad_generate_electrical_sld`
 3. **Verify Labels, `EQUIP` Equipment Geometry & Bus Connectivity**:
+   - For title-only revisions of large diagrams, inspect the new title fields and compare the retained bay geometry with the schedule. Reopen the saved DXF for the independent check. The optional C++17 reader and topology kernels retain the Python audit rules.
    - CLI: `cad-skill audit-sld output/sld/main_sld.dxf --expect 110kV=3 --expect 35kV=6 --expect 主变=2 --json`
    - Reports `label_checks`, `equipment_checks` (`EQUIP` entity & transformer winding circle counts), and `connectivity_checks` (busbar segments & bay tap landings) separately; pass `--labels-only` only when checking text labels alone (`status="labels_passed_equipment_unverified"`, `"标签通过、设备未核验"`).
+   - Compare the exported DXF, SVG and PDF labels with the bay schedule, including rotation and the exact diameter character. Check dense feeder labels and the drawing frame on the final page. Review open ends at device symbols against the intended connection before editing any wire.
 4. **IEC 60909 Short-Circuit Stability & DC Secondary Control Schematics (`cad_electrical_analysis`)**:
    - Run `cad_electrical_analysis(mode="short_circuit")` for 3-phase symmetrical `Ik''`, peak `ip`, thermal `Ith^2*t`, and HV/LV breaker checks, or `mode="secondary_schematic"` for audited A3 DC110V/220V trip/close anti-pumping (`TBJ`) + `1XD` terminal strip DXFs.
 

@@ -1097,6 +1097,7 @@ def audit_single_hvac_dxf(
                 )
 
     plan_station_count: int | None = None
+    required_floor_ids = list(range(1, expected_floor_count + 1)) if expected_floor_count is not None else None
     if model is not None:
         from .drafter import _derive_model_floor_profile
 
@@ -1110,8 +1111,9 @@ def audit_single_hvac_dxf(
             expected_riser_ids = tuple(r.riser_id for r in model.risers)
         if expected_riser_count is None:
             expected_riser_count = len(model.risers)
-        if expected_floor_count is None:
-            expected_floor_count = m_floors[-1]
+        if required_floor_ids is None:
+            # A network may serve e.g. floors 1, 2 and 5. The drafter uses these same IDs.
+            required_floor_ids = m_floors
         if expected_roof_elevation_m is None:
             expected_roof_elevation_m = m_roof_z
         if resolved_role == "axonometric":
@@ -1625,9 +1627,10 @@ def audit_single_hvac_dxf(
                         f"轴测散热器图元与图面说明不符(实绘 {actual_axon_rads} < 说明推算 {implied_min_stations})"
                     )
 
-        if expected_floor_count is not None:
-            req_floors = list(range(1, expected_floor_count + 1))
-            missing_fl_markers = [f"{fl}F" for fl in req_floors if fl not in axon_coverage["floor_numbers_drawn"]]
+        if required_floor_ids is not None:
+            missing_fl_markers = [
+                f"{fl}F" for fl in required_floor_ids if fl not in axon_coverage["floor_numbers_drawn"]
+            ]
             if missing_fl_markers:
                 issues.append(
                     {
@@ -1899,7 +1902,6 @@ def audit_hvac_drawing_set(
             sheet_role=eff_role,
             expected_riser_count=len(riser_ids),
             expected_radiator_count=exp_rads,
-            expected_floor_count=len(floors_sorted) if is_axon else None,
             expected_radiators_by_floor=(
                 {fl: sum(1 for r in model.radiators if r.floor == fl) for fl in floors_sorted} if is_axon else None
             ),

@@ -36,6 +36,123 @@ def drawing(text=None):
     return doc
 
 
+@pytest.mark.parametrize("character", ["Ø", "∅", "Φ"])
+@pytest.mark.parametrize("kind", ["TEXT", "MTEXT", "INSERT"])
+def test_preview_preserves_glyph_counters_and_diagonals(preview, tmp_path, font, character, kind):
+    """A diagonal divides Ø into two unpainted counters. Neither side may be filled."""
+    from fontTools.pens.areaPen import AreaPen
+    from fontTools.pens.boundsPen import BoundsPen
+    from fontTools.ttLib import TTFont
+
+    with TTFont(font) as face:
+        glyphs = face.getGlyphSet()
+        glyph = glyphs[face.getBestCmap()[ord(character)]]
+        area, bounds = AreaPen(glyphs), BoundsPen(glyphs)
+        glyph.draw(area)
+        glyph.draw(bounds)
+        x, y, x2, y2 = bounds.bounds
+        ink_ratio = abs(area.value) / ((x2 - x) * (y2 - y))
+    doc = ezdxf.new("R2018")
+    if kind == "MTEXT":
+        doc.modelspace().add_mtext(character, dxfattribs={"char_height": 5})
+    elif kind == "INSERT":
+        doc.blocks.new("Symbol").add_text(character, dxfattribs={"height": 5})
+        doc.modelspace().add_blockref("Symbol", (0, 0))
+    else:
+        doc.modelspace().add_text(character, dxfattribs={"height": 5})
+    src = tmp_path / "symbol.dxf"
+    doc.saveas(src)
+    result = preview.preview_file(src, tmp_path / "out", font_map={"standard": str(font)})
+    with Image.open(tmp_path / "out" / result["images"][0]) as image:
+        ink = np.array(image.convert("L"))[int(image.height * .08):] < 128  # omit caption
+    rows, cols = np.nonzero(ink)
+    box_area = (rows.max() - rows.min() + 1) * (cols.max() - cols.min() + 1)
+    assert ink.sum() / box_area == pytest.approx(ink_ratio, abs=.02)
+
+
+def test_symbol_winding_fix_keeps_same_direction_hatch_islands(preview, tmp_path, font):
+    doc = ezdxf.new("R2018")
+    # An earlier text entity must not affect the next filled geometry.
+    doc.modelspace().add_text("Ø", dxfattribs={"height": 2, "insert": (-9, 2)})
+    hatch = doc.modelspace().add_hatch(color=7)
+    for k in (0, 2):
+        hatch.paths.add_polyline_path([(k, k), (10-k, k), (10-k, 10-k), (k, 10-k)], is_closed=True)
+    result = preview.render_regions(doc, [[-1, -1, 11, 11]], tmp_path, "ring", font_map={"standard": font})
+    with Image.open(tmp_path / result["images"][0]) as image:
+        ink = np.array(image.convert("L")) < 128
+    assert ink[420, 300] and not ink[420, 560] and ink[420, 820]
+
+
+@pytest.fixture
+def patterned_section(tmp_path):
+    doc = ezdxf.new("R2018")
+    hatch = doc.modelspace().add_hatch(color=7)
+    hatch.set_pattern_fill("ANSI31", color=7, scale=2)
+    hatch.paths.add_polyline_path([(0, 0), (80, 0), (80, 50), (0, 50)], is_closed=True)
+    src = tmp_path / "section.dxf"
+    doc.saveas(src)
+    return src
+
+
+def test_pattern_review_repeats_uncached_pixels_and_pdf_paths(preview, patterned_section, tmp_path):
+    import random
+
+    before = patterned_section.read_bytes()
+    state = random.getstate()
+    results = []
+    try:
+        for seed in (11, 29):
+            random.seed(seed)
+            initial = random.getstate()
+            dest = tmp_path / f"cold-{seed}"
+            report = preview.preview_file(patterned_section, dest, pdf=True)
+            assert not report["cache_hit"] and report["drawing_pass_count"] == 1
+            assert random.getstate() == initial
+            with Image.open(dest / report["images"][0]) as im:
+                pixels = np.array(im.convert("L"))[100:-100, 100:-100]
+            assert 1000 < (pixels < 240).sum() < pixels.size // 2
+            pdf = PdfReader(dest / report["pdf"])
+            results.append((pixels.tobytes(), pdf.pages[0].get_contents().get_data()))
+    finally:
+        random.setstate(state)
+    assert results[0] == results[1]
+    assert patterned_section.read_bytes() == before
+
+
+def test_pattern_review_invalidates_old_jitter_cache(preview, patterned_section, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    with monkeypatch.context() as previous:
+        previous.setattr(preview, "_RENDER_VERSION", "cad-region-renderer/v5")
+        old = preview.preview_file(patterned_section, tmp_path / "old", cache=cache)
+    cold = preview.preview_file(patterned_section, tmp_path / "new", cache=cache)
+    warm = preview.preview_file(patterned_section, tmp_path / "again", cache=cache)
+    assert cold["cache_key"] != old["cache_key"] and not cold["cache_hit"]
+    assert warm["cache_hit"] and cold["cache_key"] == warm["cache_key"]
+    assert cold["artifacts"] == warm["artifacts"]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "unsupported"])
+def test_pattern_review_does_not_publish_incomplete_hatch(
+    preview, patterned_section, tmp_path, monkeypatch, failure,
+):
+    from types import SimpleNamespace
+    from cad_skill_core.rendering import deterministic_hatch
+
+    if failure == "timeout":
+        times = iter((0.0, 1e9))
+        monkeypatch.setattr(deterministic_hatch, "time", SimpleNamespace(perf_counter=times.__next__))
+        reason = "hatching timeout"
+    else:
+        monkeypatch.setattr(deterministic_hatch, "_SUPPORTED_EZDXF_MINOR", (-1, -1))
+        reason = "unsupported ezdxf hatch rendering API"
+    dest, cache = tmp_path / "unpublished", tmp_path / "cache"
+    before = patterned_section.read_bytes()
+    with pytest.raises(RevisionError, match=reason):
+        preview.preview_file(patterned_section, dest, pdf=True, cache=cache)
+    assert not dest.exists() and not list(cache.glob("*"))
+    assert patterned_section.read_bytes() == before
+
+
 def test_multiple_crops_draw_entities_once_and_have_equal_paper_scale(preview, tmp_path, monkeypatch):
     from ezdxf.addons.drawing import Frontend
     original = Frontend.draw_layout
@@ -51,6 +168,44 @@ def test_multiple_crops_draw_entities_once_and_have_equal_paper_scale(preview, t
     assert len(report['images']) == 2
     assert len(set(v['pixels_per_unit'] for v in report['views'])) == 1
     assert [Image.open(tmp_path / p).size for p in report['images']] == [(1120, 840)] * 2
+
+
+@pytest.mark.parametrize("kind", ["TEXT", "MTEXT", "LINE"])
+def test_light_aci_foreground_stays_visible_on_white_without_restyling_dxf(preview, tmp_path, font, kind):
+    doc = ezdxf.new("R2018")
+    layer = doc.layers.add("DIM", color=2)
+    msp = doc.modelspace()
+    if kind == "TEXT":
+        item = msp.add_text("100", height=3, dxfattribs={"layer": "DIM", "insert": (0, 0)})
+    elif kind == "MTEXT":
+        item = msp.add_mtext("100", dxfattribs={"layer": "DIM", "char_height": 3, "insert": (0, 3)})
+    else:
+        item = msp.add_line((0, 0), (9, 0), dxfattribs={"layer": "DIM", "lineweight": 70})
+    before = item.dxf.all_existing_dxf_attribs()
+    result = preview.render_regions(doc, [[-2, -3, 12, 6]], tmp_path, "dim", font_map={"Standard": font})
+    with Image.open(tmp_path / result["images"][0]) as png:
+        pixels = np.array(png.convert("L"))
+    # Exclude the region title. Only the layer's test entity lies in the crop.
+    ink = pixels[100:-80, 100:-100]
+    assert (ink < 128).sum() > 300
+    assert layer.color == 2 and item.dxf.all_existing_dxf_attribs() == before
+
+
+@pytest.mark.parametrize(("entity_type", "before", "after"), [
+    ("TEXT", "#ffff0080", "#66666680"),
+    ("LINE", "#303030", "#303030"),
+    ("SOLID", "#ffffff", "#ffffff"),
+    ("HATCH", "#ffdd99", "#ffdd99"),
+])
+def test_review_foreground_preserves_alpha_dark_colors_and_fills(preview, entity_type, before, after):
+    from ezdxf.addons.drawing.properties import Properties
+
+    doc = ezdxf.new("R2018")
+    entity = doc.modelspace().new_entity(entity_type, dxfattribs={})
+    resolved = Properties()
+    resolved.color = before
+    preview._review_foreground(entity, resolved)
+    assert resolved.color == after
 
 
 @pytest.mark.parametrize('fill', ['canvas', (255, 255, 255)])

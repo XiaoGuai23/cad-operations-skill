@@ -605,7 +605,11 @@ def test_near_manhole_crossing_and_pipe_tank_footprint_clash(tmp_path: Path) -> 
     assert any(iss["code"] == "PIPE_TANK_FOOTPRINT_CLASH" and iss["tank_id"] == "T02" for iss in ca["issues"])
 
 
-def test_iec60909_split_hv_lv_voltage_factors_and_pdf_diameter_glyph_normalization(tmp_path: Path) -> None:
+def test_iec60909_split_hv_lv_voltage_factors_and_pdf_diameter_glyph_normalization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from cad_skill_core.electrical import diagram_engine as engine
     from cad_skill_core.electrical.diagram_engine import _normalize_pdf_text_for_font, export_pdf
 
     # 1. 10kV / 0.4kV transformer defaults to c_hv = 1.10 (>1kV) and c_lv = 1.05 (<=1kV) per IEC 60909-0 Table 1
@@ -641,7 +645,14 @@ def test_iec60909_split_hv_lv_voltage_factors_and_pdf_diameter_glyph_normalizati
 
     # 2. PDF STSong-Light fallback normalizes U+2300 (`⌀`) -> `Φ` (`U+03A6`)
     assert _normalize_pdf_text_for_font("铜母线 \u230025mm", "STSong-Light") == "铜母线 Φ25mm"
-    assert _normalize_pdf_text_for_font("铜母线 \u230025mm", "NotoSansSC") == "铜母线 \u230025mm"
+    # Registered fonts vary by machine and earlier tests. Exercise both actual cmap branches.
+    with monkeypatch.context() as mp:
+        mp.setattr(engine.pdfmetrics, "getRegisteredFontNames", lambda: ["Covered", "Missing"])
+        mp.setattr(engine.pdfmetrics, "getFont", lambda name: SimpleNamespace(
+            face=SimpleNamespace(charWidths={0x2300: 600} if name == "Covered" else {}),
+        ))
+        assert _normalize_pdf_text_for_font("铜母线 ⌀25mm", "Covered") == "铜母线 ⌀25mm"
+        assert _normalize_pdf_text_for_font("铜母线 ⌀25mm", "Missing") == "铜母线 Φ25mm"
 
     diag = draw_diagram(
         {
@@ -656,6 +667,40 @@ def test_iec60909_split_hv_lv_voltage_factors_and_pdf_diameter_glyph_normalizati
 
     reader = PdfReader(str(pdf_path))
     extracted_pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    assert "Φ25" in extracted_pdf_text or "Φ80" in extracted_pdf_text
-    assert "\u2300" not in extracted_pdf_text
+    used_font = engine.choose_pdf_font(require_diameter=True)
+    expected_symbol = "Φ" if engine._font_lacks_u2300_glyph(used_font) else "⌀"
+    assert expected_symbol + "25" in extracted_pdf_text or expected_symbol + "80" in extracted_pdf_text
+    assert ("⌀" if expected_symbol == "Φ" else "Φ") not in extracted_pdf_text
+
+
+def test_sld_bundle_keeps_exact_diameter_across_dxf_svg_pdf_and_audit(tmp_path):
+    from cad_skill_core.electrical import diagram_engine as engine
+    from cad_skill_core.electrical.sld import generate_electrical_sld_bundle, audit_electrical_sld
+    from pypdf import PdfReader
+    import ezdxf
+
+    spec = {"title": "母线 ⌀25 ±0.1", "voltage_levels": [
+        {"name": "110kV", "bus": "单母线", "conductor": "⌀80管母", "feeders": ["进线1"]},
+    ]}
+    root = tmp_path / "sld"
+    if engine._font_lacks_u2300_glyph(engine.choose_pdf_font(require_diameter=True)):
+        with pytest.raises(ValueError, match="U\\+2300"):
+            generate_electrical_sld_bundle(spec, root, stem="line")
+        return
+    result = generate_electrical_sld_bundle(spec, root, stem="line", expect_text=[("⌀80管母", 1)])
+    doc = ezdxf.readfile(root / "line.dxf")
+    for text in (
+        "\n".join(e.dxf.text for e in doc.modelspace().query("TEXT")),
+        (root / "line.svg").read_text(encoding="utf-8"),
+        "\n".join(page.extract_text() for page in PdfReader(root / "line.pdf").pages),
+    ):
+        assert "⌀80管母" in text and "Φ80管母" not in text
+    assert doc.styles.get("CN").dxf.font == result["symbol_font"]["filename"]
+    assert result["symbol_font"]["substitutions"] == []
+    assert result["sld_audit"]["label_checks"]["⌀80管母"]["ok"]
+    for entity in doc.modelspace().query("TEXT"):
+        entity.dxf.text = entity.dxf.text.replace("⌀", "Φ")
+    doc.saveas(tmp_path / "phi.dxf")
+    altered = audit_electrical_sld(tmp_path / "phi.dxf", [("⌀80管母", 1)], 40)
+    assert not altered["label_checks"]["⌀80管母"]["ok"]
 

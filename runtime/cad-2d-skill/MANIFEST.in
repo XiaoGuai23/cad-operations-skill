@@ -1,0 +1,3 @@
+include src/cad_skill_core/electrical/_sld_ascii.cpp
+include src/cad_skill_core/electrical/_sld_graph.cpp
+global-exclude *.pyd *.so *.pyc *.pyo

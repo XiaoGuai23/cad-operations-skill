@@ -308,50 +308,41 @@ def test_7_and_11_electrical_topology_enum_and_equipment_connectivity_audit(
     assert rep_dbl["connectivity_checks"]["detached_equip_entity_count"] == 0
     assert rep_dbl["connectivity_checks"]["disconnected_wire_segment_count"] == 0
 
-    # Issue #11c (Single-side transformer HV lead `#AD` deletion):
-    # Delete ONLY 1#主变's HV lead (`#AD` or the HV wire touching the first main transformer's upper winding circle)
-    # while keeping its LV side and 2#主变 completely intact -> audit MUST exit 1 (`failed`)!
-    doc_one_hv = ezdxf.readfile(valid_dxf)
-    msp_one_hv = doc_one_hv.modelspace()
-    xf_circles = [
-        e
-        for e in msp_one_hv
-        if str(getattr(e.dxf, "layer", "")).upper() == "EQUIP"
-        and e.dxftype() == "CIRCLE"
-        and float(e.dxf.radius) >= 3.5
-    ]
-    first_xf_x = min(round(float(c.dxf.center.x), 1) for c in xf_circles if float(c.dxf.radius) >= 4.0)
-    top_xf_y = max(
-        float(c.dxf.center.y) + float(c.dxf.radius)
-        for c in xf_circles
-        if abs(float(c.dxf.center.x) - first_xf_x) < 1.0
-    )
-    hv_lead_ent = doc_one_hv.entitydb.get("AD")
-    if hv_lead_ent is None or str(getattr(hv_lead_ent.dxf, "layer", "")).upper() != "WIRE":
-        hv_lead_ent = next(
-            e
-            for e in msp_one_hv
-            if str(getattr(e.dxf, "layer", "")).upper() == "WIRE"
-            and e.dxftype() == "LINE"
-            and abs(float(e.dxf.start.x) - first_xf_x) < 0.5
-            and (abs(float(e.dxf.start.y) - top_xf_y) < 0.5 or abs(float(e.dxf.end.y) - top_xf_y) < 0.5)
-        )
-    msp_one_hv.delete_entity(hv_lead_ent)
-    one_hv_cut_dxf = tmp_path / "xfmr1_hv_lead_deleted.dxf"
-    doc_one_hv.saveas(one_hv_cut_dxf)
-
-    rc_hv_cut = cli_main(
-        ["audit-sld", str(one_hv_cut_dxf), "--expect", f"110kV={c_110}", "--expect", f"35kV={c_35}", "--expect", f"主变={c_xf}", "--json"]
-    )
-    rep_hv_cut = json.loads(capsys.readouterr().out)
-    assert rc_hv_cut == 1
-    assert rep_hv_cut["status"] == "failed"
-    assert rep_hv_cut["connectivity_checks"]["passed"] is False
-    assert rep_hv_cut["connectivity_checks"]["two_port_missing_terminal_count"] >= 1
-    assert any(
-        "hv_terminal_disconnected_from_upper_bus" in f
-        for f in rep_hv_cut["connectivity_checks"]["transformer_terminal_failures"]
-    )
+    # Issue #11c. Handles are allocated in drawing order. Use both terminals of
+    # each vertical winding pair so a newly inserted caption cannot change which
+    # side is cut. A tertiary winding is offset from the common vertical axis.
+    windings: dict[float, list] = {}
+    for circle in ezdxf.readfile(valid_dxf).modelspace().query('CIRCLE[layer=="EQUIP"]'):
+        if circle.dxf.radius >= 3.5:
+            windings.setdefault(round(circle.dxf.center.x, 4), []).append(circle)
+    pairs = sorted((x, circles) for x, circles in windings.items() if len(circles) == 2)
+    assert len(pairs) == 2
+    for ordinal, (x, circles) in enumerate(pairs, start=1):
+        for side, direction, bus in (("hv", 1, "upper"), ("lv", -1, "lower")):
+            tip = max(circles, key=lambda c: direction * c.dxf.center.y + c.dxf.radius)
+            y = tip.dxf.center.y + direction * tip.dxf.radius
+            one_cut = ezdxf.readfile(valid_dxf)
+            model = one_cut.modelspace()
+            lead, = (
+                wire for wire in model.query('LINE[layer=="WIRE"]')
+                if any(abs(p.x - x) < 0.01 and abs(p.y - y) < 0.01 for p in (wire.dxf.start, wire.dxf.end))
+            )
+            model.delete_entity(lead)
+            cut = tmp_path / f"xfmr{ordinal}_{side}_lead_deleted.dxf"
+            one_cut.saveas(cut)
+            rc_cut = cli_main([
+                "audit-sld", str(cut), "--expect", f"110kV={c_110}", "--expect", f"35kV={c_35}",
+                "--expect", f"主变={c_xf}", "--json",
+            ])
+            report = json.loads(capsys.readouterr().out)
+            assert rc_cut == 1
+            assert report["status"] == "failed"
+            checks = report["connectivity_checks"]
+            assert checks["passed"] is False
+            assert checks["two_port_missing_terminal_count"] >= 1
+            assert checks["transformer_terminal_failures"] == [
+                f"xfmr_{ordinal}_{side}_terminal_disconnected_from_{bus}_bus"
+            ]
 
 
 def test_8_and_9_glb_metre_y_up_world_bounds_and_nonmanifold_duplicate_faces(tmp_path: Path) -> None:

@@ -1,6 +1,7 @@
 # Python
 __pycache__/
 *.py[cod]
+/runtime/cad-2d-skill/src/cad_skill_core/electrical/_sld_*.so
 *.pyo
 .venv/
 venv/

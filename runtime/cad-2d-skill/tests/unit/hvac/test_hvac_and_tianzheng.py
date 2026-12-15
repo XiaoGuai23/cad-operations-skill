@@ -184,6 +184,29 @@ def test_docx_embedded_images_and_doc_conversion(tmp_path: Path) -> None:
         assert all(f.file == str(doc_p.resolve()) for f in doc_frags)
 
 
+def test_hvac_generated_body_style_covers_superscript_and_keeps_user_style(tmp_path):
+    from cad_skill_core.fonts.style_map import (
+        _font_covers_text, build_auto_style_font_map_for_doc, resolve_trusted_requested_font,
+    )
+    from cad_skill_core.hvac.drafter import _save_hvac_dxf_atomic
+
+    doc = ezdxf.new("R2010")
+    ensure_hvac_linetypes_layers_and_styles(doc)
+    doc.styles.add("OTHER", font="owner.ttf")
+    model = doc.modelspace()
+    chars = set("采暖面积m²")
+    model.add_text("采暖面积 m²", dxfattribs={"style": "HVAC_TEXT", "layer": "HVAC-TEXT"})
+    model.add_text("图号 ⌀", dxfattribs={"style": "OTHER", "insert": (5, 20)})
+    expected = Path(build_auto_style_font_map_for_doc(doc)["hvac_text"])
+    if not _font_covers_text(expected, chars):
+        pytest.skip("Needs a local font covering ² and Chinese")
+    saved = ezdxf.readfile(_save_hvac_dxf_atomic(doc, tmp_path / "body.dxf"))
+    assert saved.styles.get("OTHER").dxf.font == "owner.ttf"
+    style = saved.styles.get("HVAC_TEXT")
+    font = resolve_trusted_requested_font(style.dxf.font)
+    assert font and _font_covers_text(font, chars) and style.dxf.width == pytest.approx(0.82)
+
+
 def test_system_font_roots_and_horizontal_axis_bubble() -> None:
     roots = build_font_search_roots(include_system_roots=True)
     assert len(roots) >= 4
@@ -246,6 +269,31 @@ def test_generate_and_audit_hvac_axonometric_and_schedule(tmp_path: Path) -> Non
     rep_sched = audit_single_hvac_dxf(sched_dxf, expected_riser_ids=("L1", "L2"))
     assert rep_axon["passed"] is True
     assert rep_sched["passed"] is True
+
+
+def test_generated_title_fields_and_outer_trim_are_distinct_from_sheet_contents(tmp_path: Path) -> None:
+    from cad_skill_core.inspection.visual_gate import run_visual_containment_gate
+
+    output = tmp_path / "说明及材料表.dxf"
+    generate_hvac_notes_and_schedule_sheet(_build_synthetic_model(), output)
+    doc = ezdxf.readfile(output)
+    space = doc.modelspace()
+    tagged = [e for e in space if e.has_xdata("CAD_TITLEBLOCK")]
+    assert len(tagged) == 5
+    assert all(e.dxftype() == "TEXT" and e.get_xdata("CAD_TITLEBLOCK")[0].value == "TITLEBLOCK_FIELD"
+               for e in tagged)
+    assert any(e.dxf.color == 8 and e.dxf.lineweight == 15 for e in space.query('LWPOLYLINE[layer=="FRAME"]'))
+    check = run_visual_containment_gate(output)
+    assert check["counts_by_code"]["TITLEBLOCK_INTRUSION"] == 0
+    x, y, _, _ = check["titleblock_zone_mm"]
+    assert check["inner_border_mm"] == [25.0, 10.0, 831.0, 584.0]
+    # A new field on exactly the same text layer still needs to be inspected.
+    intruder = space.add_text("管道编号", dxfattribs={"layer": tagged[0].dxf.layer, "height": 3.5})
+    intruder.set_placement((x - 2, y + 8))
+    edited = tmp_path / "误入标题栏.dxf"
+    doc.saveas(edited)
+    violations = run_visual_containment_gate(edited)["violations"]
+    assert any(v["code"] == "TITLEBLOCK_INTRUSION" and intruder.dxf.handle in v["handles"] for v in violations)
 
 
 def test_tianzheng_xor_wall_proxy_reconstruction(tmp_path: Path) -> None:

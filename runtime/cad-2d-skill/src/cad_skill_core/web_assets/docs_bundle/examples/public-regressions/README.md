@@ -2,9 +2,9 @@
 
 本目录包含三组**输入公开、运行命令固定、预期结果明确、附带完整核验报告**的最小可复现工程审图反例与修复对照案例，专门验证统一分级验收入口（`cad-unified-acceptance/v1`）对三类高危工程错误的拦截能力：
 
-| 案例目录 | 覆盖高危场景 | 核心输入 (`inputs/`) | 预期命中的失败检查项 | 对照正例 (`inputs/fixed.dxf`) |
+| 案例目录 | 覆盖高危场景 | 核心输入 (`inputs/`) | 预期命中的失败检查项 | 对照正例（以各自 `bundle.json` 为准） |
 | :--- | :--- | :--- | :--- | :--- |
-| [`case-01-fake-dim-wrong-geometry`](./case-01-fake-dim-wrong-geometry/README.md) | **标注数字正确但实际几何错误** | `faulty_plate.dxf`（文字标称 `100` / `⌀20`，真实轮廓 `85`、圆孔 `⌀16`）+ `mating_shaft.dxf` + `drawing-set.json` | `geometry_and_dimension_truth`、`cross_drawing_set_consistency` | 真实几何 `100` / `⌀20` 且采用关联测量 `<>` -> `passed` |
+| [`case-01-fake-dim-wrong-geometry`](./case-01-fake-dim-wrong-geometry/README.md) | **标注数字正确但实际几何错误** | `faulty_plate.dxf`（文字标称 `100` / `⌀20`，真实轮廓 `85`、圆孔 `⌀16`）+ `mating_shaft.dxf` + `drawing-set.json` | `geometry_and_dimension_truth`、`cross_drawing_set_consistency` | `fixed-mm.dxf` 实测和图块显示均为 `100` / `⌀20`，保留原生测量占位符 `<>` |
 | [`case-02-collateral-entity-damage`](./case-02-collateral-entity-damage/README.md) | **局部修改误伤其他图元** | `baseline.dxf` + `faulty_collateral.dxf`（授权扩孔同时误移右侧销孔、误删中心线） | `modification_scope_untouched` | 仅授权圆孔半径变更、范围外图元零改动 -> `passed` |
 | [`case-03-stale-acceptance-after-edit`](./case-03-stale-acceptance-after-edit/README.md) | **图纸改了却沿用旧验收结果** | `faulty_mutated_after_signoff.dxf` + 绑定旧版哈希的 `prior-acceptance-report.json` & `comment-ledger.json` | `artifact_hash_freshness`、`comment_ledger_verification` | 哈希未篡改的原签发版（或重跑核验并更新账本后） -> `passed` |
 

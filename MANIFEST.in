@@ -1,0 +1,4 @@
+include runtime/cad-2d-skill/setup.py
+include runtime/cad-2d-skill/src/cad_skill_core/electrical/_sld_ascii.cpp
+include runtime/cad-2d-skill/src/cad_skill_core/electrical/_sld_graph.cpp
+global-exclude *.pyd *.so *.pyc *.pyo

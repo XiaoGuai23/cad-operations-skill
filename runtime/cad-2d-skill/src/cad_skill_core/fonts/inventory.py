@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import logging
+import os
 from pathlib import Path
+import stat
+import struct
 import threading
 from typing import Sequence
 
@@ -17,8 +21,9 @@ logging.getLogger("fontTools").setLevel(logging.ERROR)
 
 _FONT_SUFFIXES = {".otf", ".shx", ".ttc", ".ttf"}
 _DEFAULT_TTFONT = TTFont
-_FONT_FACE_CACHE: dict[tuple[str, int, int], FontFace | None] = {}
-_FONT_CMAP_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+_FontKey = tuple[str, int, int]
+_FONT_FACE_CACHE: dict[_FontKey, FontFace | None] = {}
+_FONT_CMAP_CACHE: dict[_FontKey, frozenset[str]] = {}
 _FONT_FACE_CACHE_LOCK = threading.Lock()
 
 
@@ -109,8 +114,16 @@ def discover_fonts(search_roots: Sequence[Path]) -> FontInventory:
     faces: list[FontFace] = []
     seen_names: set[str] = set()
     for root in search_roots:
-        for path in _font_paths(root):
-            face = _read_font_cached(path)
+        files = _font_candidates(root)
+        # Opening many newly installed files on Windows can dominate discovery.
+        # map yields in path order even when later names arrive first. Keep
+        # duplicate selection single-threaded and cmap loading demand-driven.
+        if os.name == "nt" and len(files) >= 16 and TTFont is _DEFAULT_TTFONT:
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                candidates = tuple(pool.map(_read_font_cached, files))
+        else:
+            candidates = map(_read_font_cached, files)
+        for face in candidates:
             if face is None or face.name.casefold() in seen_names:
                 continue
             seen_names.add(face.name.casefold())
@@ -118,17 +131,36 @@ def discover_fonts(search_roots: Sequence[Path]) -> FontInventory:
     return FontInventory(tuple(faces))
 
 
-def _font_paths(root: Path) -> tuple[Path, ...]:
-    if not root.is_dir():
-        return ()
-    try:
-        paths = (path for path in root.rglob("*") if path.is_file() and path.suffix.casefold() in _FONT_SUFFIXES)
-        return tuple(sorted(paths, key=lambda path: (str(path.relative_to(root)).casefold(), str(path))))
-    except OSError:
-        return ()
-
-
-import struct
+def _font_candidates(root: Path) -> list[tuple[Path, _FontKey]]:
+    """Reuse directory-entry metadata and resolve each ordinary parent once."""
+    files: list[tuple[Path, _FontKey]] = []
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            canonical = directory.resolve()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(Path(entry.path))
+                            continue
+                        if os.path.splitext(entry.name)[1].casefold() not in _FONT_SUFFIXES or not entry.is_file():
+                            continue
+                        path = Path(entry.path)
+                        metadata = entry.stat()
+                        # A link can point outside the canonical parent.
+                        reparse = getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        resolved = path.resolve() if entry.is_symlink() or reparse else canonical / entry.name
+                        files.append((path, (str(resolved), metadata.st_size, metadata.st_mtime_ns)))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    # Every path has the same root prefix. Keep global relative-path order
+    # even when a directory sorts between two files at the previous level.
+    files.sort(key=lambda item: (str(item[0]).casefold(), str(item[0])))
+    return files
 
 
 def _fast_sfnt_family_name(path: Path, extension: str) -> tuple[bool, str | None]:
@@ -215,7 +247,7 @@ def _fast_sfnt_family_name(path: Path, extension: str) -> tuple[bool, str | None
         return False, None
 
 
-def _load_cmap_for_path(path: Path, key: tuple[str, int, int] | None = None) -> frozenset[str]:
+def _load_cmap_for_path(path: Path, key: _FontKey | None = None) -> frozenset[str]:
     if key is not None and TTFont is _DEFAULT_TTFONT:
         with _FONT_FACE_CACHE_LOCK:
             cached = _FONT_CMAP_CACHE.get(key)
@@ -245,14 +277,10 @@ def _load_cmap_for_path(path: Path, key: tuple[str, int, int] | None = None) -> 
     return resolved
 
 
-def _read_font_cached(path: Path) -> FontFace | None:
+def _read_font_cached(candidate: tuple[Path, _FontKey]) -> FontFace | None:
+    path, key = candidate
     if TTFont is not _DEFAULT_TTFONT:
         return _read_font(path)
-    try:
-        metadata = path.stat()
-        key = (str(path.resolve()), int(metadata.st_size), int(metadata.st_mtime_ns))
-    except OSError:
-        return None
     with _FONT_FACE_CACHE_LOCK:
         if key in _FONT_FACE_CACHE:
             return _FONT_FACE_CACHE[key]
@@ -264,7 +292,7 @@ def _read_font_cached(path: Path) -> FontFace | None:
     return face
 
 
-def _read_font_lazy(path: Path, key: tuple[str, int, int] | None = None) -> FontFace | None:
+def _read_font_lazy(path: Path, key: _FontKey | None = None) -> FontFace | None:
     extension = path.suffix.casefold()
     if extension == ".shx":
         return FontFace(name=path.stem, path=path, format="shx")

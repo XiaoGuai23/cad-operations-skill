@@ -260,7 +260,11 @@ def test_r9_p0_3_4_and_p1_8_dxf_safety_and_live_driver_guards(tmp_path: Path) ->
     # 5. LWPOLYLINE 150k vertices & extreme bulge `1e200`
     p_lwpoly = tmp_path / "bomb_lwpoly_150k.dxf"
     doc5 = ezdxf.new("R2018")
-    doc5.modelspace().add_lwpolyline([(float(j % 100), float(j // 100)) for j in range(150_000)])
+    # ezdxf 1.4 appends individual points by copying the whole array. Populate
+    # the same XY, start width, end width and bulge values in a single batch.
+    polyline = doc5.modelspace().add_lwpolyline([])
+    polyline.lwpoints.extend([(float(j % 100), float(j // 100), 0.0, 0.0, 0.0) for j in range(150_000)])
+    assert len(polyline) == 150_000
     doc5.saveas(p_lwpoly)
     with pytest.raises(DXFBombError, match="LWPOLYLINE vertex count"):
         inspect_dxf_safety_limits(p_lwpoly)

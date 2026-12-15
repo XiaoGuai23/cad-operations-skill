@@ -21,6 +21,7 @@ from cad_skill_core.fonts.style_map import (
     normalize_shx_font_pair,
     resolved_font_style_pair,
 )
+from cad_skill_core.geometry.dxf_writer import mark_titleblock_item
 from cad_skill_core.schema.models import DrawingSpec
 from cad_skill_core.standards.profile import DrawingStandard
 
@@ -149,6 +150,11 @@ def _emit_measure(
     for annotation in plan.annotations:
         start = len(modelspace)
         _emit(modelspace, annotation, plan)
+        if annotation.owner_zone == "title" and (
+            annotation.kind == "table-grid" or annotation.kind in _CENTERED_CELL_KINDS
+        ):
+            for index in range(start, len(modelspace)):
+                mark_titleblock_item(modelspace[index])
         spans.append((start, len(modelspace)))
     span_tuple = tuple(spans)
     measured = _measure_document(

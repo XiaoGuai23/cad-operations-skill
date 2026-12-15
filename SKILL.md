@@ -12,6 +12,20 @@ Start from the user's source and requested deliverable. Read only the [disciplin
 - **Repeat a preference or learn from a sample** — follow [project learning](references/learning-and-preferences.md). Keep one-drawing exceptions local. Reuse confirmed presentation choices independently of dimensions and operating conditions.
 - **Review only** — report drawing integrity, engineering checks and delivery verification separately. A file that opens can still contain a failed design or an unresolved review comment.
 
+## 常见请求怎么做
+
+| 用户请求 | 所需输入 | 入口与交付物 |
+| --- | --- | --- |
+| 把这套图批量出 PDF | 图纸清单、布局顺序、项目打印样式 | 逐图调用 [正式交付验收](references/unified-acceptance-and-delivery.md)，用重复的 `--layout` 指定布局顺序；交付每张图的 PDF 和逐页复核结果。 |
+| 只改这一组孔 | 原图、所选孔或轮廓、目标孔径或孔距 | 走 [机械局部改图](references/mechanical-revision-design.md)，预览所选零件上的同组孔，核对组外句柄；交付修改副本和范围外差异报告。 |
+| 检查这张 DWG 里的尺寸还能不能编辑 | 成品 DWG、项目尺寸层与对象要求 | 用 `cad-skill check-dwg-editability` 直接检查已有 DWG，报告给出图层、布局和对象句柄。整套 [正式交付验收](references/unified-acceptance-and-delivery.md) 也可通过 `--editability-rules` 读取相同规则。 |
+| CAD 升级后，确认还能出图 | 本机 CAD 安装与独立输出目录 | 走 [环境自检与真机回归](references/review-and-environment.md)，在固定小样上核对保存、重开和打印结果。 |
+| 看绘图过程、逐步重画 | DXF 及对应步骤记录、独立输出位置 | 按 [实时绘图说明](references/review-and-environment.md) 区分生成脚本、写入监听文件和已确认的 COM 阶段，列出未重画的对象。 |
+
+正式出图时记录交付文件、校验值、布局页序和未验证项。可从[机械板规则示例](examples/project-editability.json)起步，按项目核对图层属性和原生对象。检查最终 PDF 的中文、工程符号和标注间距。DWG 回读发现图层状态、颜色、线型、尺寸倍率、显示文字或填充边界变化时，先查明原因再重新验收。旧证据缺少图层或可编辑几何比对，或旧开源证据缺少回读哈希、对象编辑记录时，在新目录重新验收。开源回读仅证明报告列出的文件检查，原生 CAD 的夹点操作和关联更新需要另行实测。
+
+复制整套图纸或更换外部参照后，重新打开目标目录的主图，核对实际挂载路径及图纸空间中的标注。按最终纸幅检查长文字和旋转文字是否越界。记录 PDF 中能检索的原文、可见字形及缺字位置，原生 CAD 的字体替换情况另列。
+
 ## 1. What Can Be Drafted From Scratch vs. Revised
 
 - **Mechanical 2D From-Scratch Drafting**:
@@ -47,6 +61,8 @@ Start from the user's source and requested deliverable. Read only the [disciplin
 > **Flat skill installation (`.agents/skills/` / `~/.agents/skills/`)**: Run `python scripts/sync_agent_skills.py --dest .agents/skills` (or `--global`) to stage `cad-operations` + 9 flat sibling skills with rewritten `../<skill>/` and `../cad-operations/references/` links; standalone single-skill copies can also read packaged docs from `cad_skill_core/web_assets/docs_bundle/`.
 
 ## 3. Honest Drafting Boundaries & Delivery Rules
+
+- For repeated large-sheet delivery, report the converter and the two plot engines separately. Check the reuse flags in the delivery evidence before describing a run as a fresh conversion or render. Keep desktop CAD verification separate from open-source round trips.
 
 - **Drafting & simulation boundaries**: 2D/3D mechanical generation covers parametric parts, assemblies, 2.5D `FeatureGraphSpec` profiles/cutouts, `loft_3d`/`sweep_3d`/`shell_3d`/`boolean_csg_3d`, external STEP HLR/sectioning, and orthogonal coaxial/face-contact fixture mates—not arbitrary freeform cast-housing cavities, general 6-DOF linkage solvers, or AutoCAD parametric block constraints. Environmental covers steady-state hydraulic profiles, 3D yard-piping crossing/collinear clearance checks, valve vaults, and coupled basin storm-surge routing (`DYNAMIC_HYDRAULIC_MODEL_REQUIRED` directs full urban sewer network simulation to EPA SWMM, not full 2D urban overland Saint-Venant mesh models). Electrical covers primary SLDs (`single`/`sectionalized`/`double`/`inner_bridge`/`outer_bridge`/`one_and_half`), `IEC 60909` 3-phase short-circuit & breaker checks, and standard DC anti-pumping secondary schematics (not full relay protection coordination curves). Civil covers T-girders, hollow box girders, 1D continuous multi-span beam envelopes, curved/skew stakeout, E1/E2 pier ductility, and pavement sections (not 3D shell/solid nonlinear FEA or cable-supported bridge aeroelastics). HVAC/Tianzheng dynamically decodes recognized T20/TArch wall/opening/column/stair/text proxies via `doc.classes` while preserving unrecognized proxies intact, and drafts multi-story `GB/T 50114-2010` hot-water radiator networks (`HeatingNetworkModel`, not 3D ductwork BIM or CFD). Full out-of-sample metrics & limitations are published in [public-benchmark-evidence.md](references/public-benchmark-evidence.md).
 - **Disclose dimension origins before drafting**: Separate `user_specified`, `derived`, and `system_assumed` dimensions; surface unconfirmed mating dimensions before first drafting so the user only answers once.

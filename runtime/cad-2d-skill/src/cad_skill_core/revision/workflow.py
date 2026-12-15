@@ -9,9 +9,9 @@ import os
 from pathlib import Path
 import tempfile
 
-import ezdxf
+from cad_skill_core.dxf_safety import read_dxf_private
 
-from .common import (RevisionError, compare_untouched, sha256_file,
+from .common import (RevisionError, compare_untouched, save_revision_candidate, sha256_file,
                      snapshot_modelspace, stable_id, validate_tolerance)
 from .edits import EDITS
 
@@ -44,12 +44,14 @@ def load_revision_plan(path: Path) -> dict:
                       parse_constant=invalid_constant)
 
 
-def _source(path: Path):
+def _source(path: Path, *, inventory: bool = False):
     path = Path(path).expanduser().resolve(strict=True)
     if not path.is_file() or path.suffix.lower() != '.dxf':
         raise RevisionError('this incremental backend accepts DXF; edit DWG through native CAD tools or an explicitly verified exchange copy')
     digest = sha256_file(path)
-    doc = ezdxf.readfile(path)
+    # Audit may repair a drawing. Never let it mutate the shared inspection
+    # object, even when an upload request already parsed the same source.
+    doc = read_dxf_private(path, copy_from_scope=inventory)
     audit = doc.audit()
     if audit.has_errors or audit.has_fixes:
         raise RevisionError('baseline DXF audit failed; repair a copy before revision')
@@ -59,7 +61,7 @@ def _source(path: Path):
 def inventory_drawing(path: Path) -> dict:
     from ..inspection.drawing_structure import inspect_drawing_structure
 
-    path, digest, doc = _source(path)
+    path, digest, doc = _source(path, inventory=True)
     entities = []
     for e in doc.modelspace():
         attrs = e.dxfattribs()
@@ -233,8 +235,8 @@ def apply_revision(source: Path, plan: dict | Path, output_dir: Path, *, dry_run
                 active = _active_checks(doc, entries, tolerance)
                 from .segments import split_intersections, verify_split
                 before_path = stage / f'before-{number}.dxf'
-                doc.saveas(before_path)
-                before_doc = ezdxf.readfile(before_path)
+                save_revision_candidate(doc, before_path)
+                before_doc = read_dxf_private(before_path)
                 result = split_intersections(doc, op.get('targets'), tolerance,
                     include_annotation_intersections=op.get('include_annotation_intersections', False))
                 verification = op
@@ -253,8 +255,8 @@ def apply_revision(source: Path, plan: dict | Path, output_dir: Path, *, dry_run
             if result['status'] != 'passed':
                 raise RevisionError(f'operation {requested["id"]} is not fully supported/verified: {_json(result)}')
             candidate = stage / f'step-{number}.dxf'
-            doc.saveas(candidate)
-            doc = ezdxf.readfile(candidate)
+            save_revision_candidate(doc, candidate)
+            doc = read_dxf_private(candidate)
             audit = doc.audit()
             if audit.has_errors or audit.has_fixes:
                 raise RevisionError(f'saved candidate requires DXF audit repair at {requested["id"]}')
@@ -286,7 +288,7 @@ def apply_revision(source: Path, plan: dict | Path, output_dir: Path, *, dry_run
                     for check in plan.get('checks', [])]
         if any(c['status'] != 'passed' for c in explicit):
             raise RevisionError('a final/preserved requirement failed')
-        comment_checks = check_ledger(doc, ledger, before=ezdxf.readfile(source),
+        comment_checks = check_ledger(doc, ledger, before=read_dxf_private(source),
                                      edit_verifications=edit_verifications) if ledger is not None else None
         if comment_checks is not None and comment_checks['status'] == 'failed':
             failed = [c['id'] for c in comment_checks['comments'] if c['status'] == 'failed']
@@ -312,7 +314,7 @@ def apply_revision(source: Path, plan: dict | Path, output_dir: Path, *, dry_run
             if not dry_run:
                 comment_checks.update(before_path=str(source), after_path=str(output / 'drawing.dxf'),
                                       before_sha256=digest, after_sha256=report['output_sha256'], ledger_sha256=ledger_hash)
-                write_evidence(ezdxf.readfile(source), doc, ledger, comment_checks, publish / 'comments', font_map=font_map)
+                write_evidence(read_dxf_private(source), doc, ledger, comment_checks, publish / 'comments', font_map=font_map)
                 (publish / 'comment-ledger.json').write_text(_json(next_ledger(
                     ledger, report['output_sha256'], edit_verifications=edit_verifications)), encoding='utf-8')
                 report['comment_artifacts'] = {p.relative_to(publish).as_posix(): sha256_file(p)

@@ -131,7 +131,10 @@ def create_xref_preview(host: Path, block_name: str, reference: Path, output: Pa
         if sha256_file(host) != host_hash or sha256_file(reference) != reference_hash:
             raise ValueError("input drawing changed during preview generation")
         # Publish only a finished file, including when two previews race for the same name.
-        os.link(candidate, output)
+        if os.name == "nt":
+            os.rename(candidate, output)  # Same volume. Windows refuses an existing name.
+        else:
+            os.link(candidate, output)
 
     return {
         "status": "rendered",

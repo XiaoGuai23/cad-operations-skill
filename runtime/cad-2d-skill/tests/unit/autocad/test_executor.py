@@ -1304,6 +1304,17 @@ def test_publish_reports_owned_output_when_post_link_identity_check_fails(
     assert destination.is_file()
 
 
+def _deny_windows_partial_cleanup(monkeypatch, output):
+    real_delete = executor_module._delete_temporary_by_handle
+
+    def deny(path, identity, digest):
+        if path.parent == output and path.name.endswith(".partial"):
+            return "owned-retained"
+        return real_delete(path, identity, digest)
+
+    monkeypatch.setattr(executor_module, "_delete_temporary_by_handle", deny)
+
+
 def test_successful_publication_survives_deferred_temp_hardlink_cleanup(
     fake_installation, tmp_path, monkeypatch
 ):
@@ -1334,6 +1345,7 @@ def test_successful_publication_survives_deferred_temp_hardlink_cleanup(
 
     monkeypatch.setattr("cad_skill_core.autocad.executor._run_process", fake_run)
     monkeypatch.setattr(Path, "unlink", deny_partial_cleanup)
+    _deny_windows_partial_cleanup(monkeypatch, request.output_dir)
 
     result = execute_autocad(request)
 
@@ -1400,6 +1412,7 @@ def test_later_publication_failure_rolls_back_owned_output_after_cleanup_warning
         retain_owned_outputs,
     )
     monkeypatch.setattr(Path, "unlink", deny_partial_cleanup)
+    _deny_windows_partial_cleanup(monkeypatch, request.output_dir)
 
     result = execute_autocad(request)
 
@@ -1455,6 +1468,11 @@ def test_rollback_does_not_delete_published_file_modified_in_place(
         "cad_skill_core.autocad.executor._file_identity_from_handle",
         lambda _handle: published.identity,
     )
+    # The simulated handle has no OS backing. Read the modified fixture bytes.
+    monkeypatch.setattr(
+        executor_module, "_sha256_windows_handle",
+        lambda _handle: hashlib.sha256(destination.read_bytes()).hexdigest(),
+    )
     monkeypatch.setattr(
         "cad_skill_core.autocad.executor._set_delete_disposition",
         lambda handle: dispositions.append(handle),
@@ -1495,6 +1513,10 @@ def test_rollback_deletes_by_owned_handle_not_replaced_path(tmp_path, monkeypatc
         "cad_skill_core.autocad.executor._file_identity_from_handle",
         replace_after_handle_identity,
         raising=False,
+    )
+    monkeypatch.setattr(
+        executor_module, "_sha256_windows_handle",
+        lambda _handle: hashlib.sha256(destination.read_bytes()).hexdigest(),
     )
     monkeypatch.setattr(
         "cad_skill_core.autocad.executor._set_delete_disposition",

@@ -10,6 +10,7 @@ Generalizes `fixture_change_engine` beyond a single jig into a reusable declarat
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 import heapq
 import json
 from math import cos, hypot, isclose, pi, sin
@@ -4722,6 +4723,63 @@ def _sample_surface_points(tris: np.ndarray, max_pts: int = 320) -> np.ndarray:
     return uniq
 
 
+def _simple_grid_overlap(
+    ta: np.ndarray,
+    nma: np.ndarray,
+    tb: np.ndarray,
+    nmb: np.ndarray,
+    rx: np.ndarray,
+    ry: np.ndarray,
+) -> float | None:
+    """Solve both solids together only for unambiguous, single-interval rays.
+
+    Return None for repeated crossings, degenerate projections or a miss, so
+    the general solver retains its nesting, edge handling and refinement.
+    """
+    nz = np.concatenate((nma[:, 2], nmb[:, 2]))
+    idx = np.flatnonzero(np.abs(nz) > 1e-5)
+    if idx.size < 4:
+        return None
+    triangles = np.concatenate((ta, tb))[idx]
+    x, y, z = triangles.transpose(2, 1, 0)
+    x0, x1, x2 = x
+    y0, y1, y2 = y
+    vx, wx = x1 - x0, x2 - x0
+    vy, wy = y1 - y0, y2 - y0
+    det = vx * wy - vy * wx
+    if not (np.abs(det) > 1e-12).all():
+        return None
+    # Same jitter, inclusive triangle boxes and strict barycentric interior
+    # as _ray_solid_z_intervals_arrays. The grid lies inside the query box.
+    px, py = rx + 1.37192837e-6, ry + 2.61803399e-6
+    dx, dy = px - x0[:, None], py - y0[:, None]
+    inv_det = 1.0 / det[:, None]
+    u = (dx * wy[:, None] - dy * wx[:, None]) * inv_det
+    v = (vx[:, None] * dy - vy[:, None] * dx) * inv_det
+    ti, ri = np.nonzero(
+        (u > 0.0) & (v > 0.0) & (u + v < 1.0)
+        & (px >= x.min(axis=0)[:, None] - 1e-7)
+        & (px <= x.max(axis=0)[:, None] + 1e-7)
+        & (py >= y.min(axis=0)[:, None] - 1e-7)
+        & (py <= y.max(axis=0)[:, None] + 1e-7)
+    )
+    if not ti.size:
+        return None
+    # Four disjoint slots per ray: enter/exit for A followed by enter/exit for B.
+    group = 2 * (idx >= len(ta)) + (nz[idx] > 0)
+    slot = group[ti] * rx.size + ri
+    if np.bincount(slot).max() > 1:
+        return None
+    z0, z1, z2 = z
+    caps = np.empty((4, rx.size))
+    caps[0::2] = np.inf
+    caps[1::2] = -np.inf
+    caps.ravel()[slot] = z0[ti] + u[ti, ri] * (z1 - z0)[ti] + v[ti, ri] * (z2 - z0)[ti]
+    # Missing, reversed or zero-thickness intervals cannot yield a positive overlap.
+    depth = float((np.minimum(caps[1], caps[3]) - np.maximum(caps[0], caps[2])).max())
+    return depth if depth > 1e-5 else None
+
+
 _GRID21_U_UNIT, _GRID21_V_UNIT = (
     arr.ravel()
     for arr in np.meshgrid(
@@ -4758,8 +4816,9 @@ def _compute_3d_signed_solid_clearance_mm(
     pts_b: np.ndarray | None = None,
     bbox_a: tuple[float, float, float, float, float, float] | None = None,
     bbox_b: tuple[float, float, float, float, float, float] | None = None,
+    penetration_cutoff: float = 0.0,
 ) -> float:
-    """Compute signed 3D clearance between two solid meshes (`> 0` = gap mm, `< 0` = `-penetration_mm`)."""
+    """Signed clearance, or infinity if a positive cutoff rules out a deeper penetration."""
     if ta.shape[0] == 0 or tb.shape[0] == 0:
         return float("inf")
     if bbox_a is not None:
@@ -4794,6 +4853,13 @@ def _compute_3d_signed_solid_clearance_mm(
                 v0, v1 = b_bounds[perm[1]]
                 ru = u0 + (u1 - u0) * _GRID21_U_UNIT
                 rv = v0 + (v1 - v0) * _GRID21_V_UNIT
+                if (len(ta) + len(tb)) * ru.size <= 32768:
+                    simple_depth = _simple_grid_overlap(ta_p, nma_p, tb_p, nmb_p, ru, rv)
+                    if simple_depth is not None:
+                        if simple_depth <= penetration_cutoff:
+                            return float("inf")
+                        axis_pens.append(simple_depth)
+                        continue
                 # Keep the coarse fast path for broad contacts. A miss needs the
                 # same feature-directed rays as the exported-assembly check:
                 # crossed fins can fall between grid lines in all three views.
@@ -4810,6 +4876,10 @@ def _compute_3d_signed_solid_clearance_mm(
                         break
                 if max_p_ax <= 1e-5:
                     break
+                # Penetration is the minimum over all three projected maxima.
+                # One upper bound suffices to rule out a strictly deeper hit.
+                if max_p_ax <= penetration_cutoff:
+                    return float("inf")
                 axis_pens.append(max_p_ax)
             if len(axis_pens) == 3:
                 return -float(min(axis_pens))
@@ -5168,16 +5238,20 @@ def certify_assembly_mates_with_tolerances(
     dof_vars: list[dict[str, Any]] = []
     mate_kinematics: list[dict[str, Any]] = []
 
+    @lru_cache(maxsize=256)
+    def _measure_feature(selector: str) -> dict[str, Any]:
+        return _measure_generic_mate_feature(selector, parts_map)
+
     for mate in mate_objs_topo:
-        p_feat = _measure_generic_mate_feature(mate.parent, parts_map)
-        c_feat = _measure_generic_mate_feature(mate.child, parts_map)
+        p_feat = _measure_feature(mate.parent)
+        c_feat = _measure_feature(mate.child)
         p_part = str(p_feat["part_name"])
         c_part = str(c_feat["part_name"])
         if mate.kind in {"face_contact", "face_contact_and_coaxial"}:
             if "." not in mate.child and float(c_feat["z_span_mm"][0]) >= float(p_feat["z_span_mm"][1]) - 0.5:
-                c_feat = _measure_generic_mate_feature(f"{c_part}.bottom", parts_map)
+                c_feat = _measure_feature(f"{c_part}.bottom")
             elif "." not in mate.parent and float(p_feat["z_span_mm"][0]) >= float(c_feat["z_span_mm"][1]) - 0.5:
-                p_feat = _measure_generic_mate_feature(f"{p_part}.bottom", parts_map)
+                p_feat = _measure_feature(f"{p_part}.bottom")
         direct_mated_pairs.add((min(p_part, c_part), max(p_part, c_part)))
         pair_pen = pair_pen_lookup.get((p_part, c_part), 0.0)
 
@@ -5802,7 +5876,9 @@ def certify_assembly_mates_with_tolerances(
             x1_n, y1_n, z1_n = (float(v) for v in tr_0.max(axis=(0, 1)))
             nom_bboxes[pn] = (x0_n, y0_n, z0_n, x1_n, y1_n, z1_n)
             flat_v = tr_0.reshape(-1, 3)
-            _, uv_idx = np.unique(np.round(flat_v * 10000.0).astype(np.int64), axis=0, return_index=True)
+            # A bounding box used to rule out penetration must include even
+            # sub-micron vertex differences after a rigid rotation.
+            _, uv_idx = np.unique(flat_v, axis=0, return_index=True)
             nom_unique_verts[pn] = flat_v[np.sort(uv_idx)]
             nom_bbox_corners[pn] = np.array(
                 [
@@ -5858,28 +5934,28 @@ def certify_assembly_mates_with_tolerances(
     pair_clr_cache: dict[tuple[str, str, tuple[float, ...] | None], float] = {
         (pa, pb, None): clr_v for (pa, pb), clr_v in nom_pair_clr.items()
     }
+    # Bounds are never exact measurements. A tighter query (including a
+    # sensitivity probe) must reevaluate the pair with its own cutoff.
+    pair_pen_bounds: dict[tuple[str, str, tuple[float, ...] | None], float] = {}
 
     def _is_eye4(m4: np.ndarray) -> bool:
         return m4 is _eye4 or float(np.abs(m4 - _eye4).max()) <= 1e-12
 
+    @lru_cache(maxsize=512)
+    def _pose_key(raw: bytes) -> tuple[float, ...] | None:
+        # Repeated rigid transforms share the identity check and canonical key.
+        m4 = np.frombuffer(raw, dtype=np.float64).reshape(4, 4)
+        return None if _is_eye4(m4) else tuple(np.round(m4[:3, :].ravel(), 8).tolist())
+
     def _get_or_make_pose_entry(pn: str, m4: np.ndarray) -> tuple[tuple[float, ...] | None, list[Any]]:
-        if _is_eye4(m4):
-            return None, part_world_cache[(pn, None)]
-        pkey = tuple(np.round(m4[:3, :].ravel(), 8).tolist())
+        pkey = None if m4 is _eye4 else _pose_key(m4.tobytes())
         ck = (pn, pkey)
         entry = part_world_cache.get(ck)
         if entry is None:
             u_v = nom_unique_verts[pn]
             if u_v.shape[0] > 0:
                 w_v = u_v @ m4[:3, :3].T + m4[:3, 3]
-                bb = (
-                    float(w_v[:, 0].min()),
-                    float(w_v[:, 1].min()),
-                    float(w_v[:, 2].min()),
-                    float(w_v[:, 0].max()),
-                    float(w_v[:, 1].max()),
-                    float(w_v[:, 2].max()),
-                )
+                bb = (*w_v.min(axis=0).tolist(), *w_v.max(axis=0).tolist())
             else:
                 bb = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             entry = [m4, bb, None, None, None]
@@ -5905,6 +5981,7 @@ def certify_assembly_mates_with_tolerances(
         pb: str,
         key_b: tuple[float, ...] | None,
         ent_b: list[Any],
+        penetration_cutoff: float = 0.0,
     ) -> float:
         # Euclidean SE(3) invariance: clearance(T_a(A), T_b(B)) == clearance(A, (T_a^-1 @ T_b)(B))!
         if key_a is None:
@@ -5931,6 +6008,17 @@ def certify_assembly_mates_with_tolerances(
         if cached is not None:
             return cached
         ent_a_nom = part_world_cache[(pa, None)]
+        if penetration_cutoff > 0:
+            if pair_pen_bounds.get(ck_pair, float("inf")) <= penetration_cutoff:
+                return float("inf")
+            # The ray solver works in A's frame. This box is often tighter
+            # than the shared world box when both parts rotate together.
+            ba, bb = ent_a_nom[1], rel_ent_b[1]
+            max_pen = min(min(ba[i + 3], bb[i + 3]) - max(ba[i], bb[i]) for i in range(3))
+            margin = 1e-12 * max(1.0, *map(abs, ba), *map(abs, bb))
+            if max_pen + margin <= penetration_cutoff:
+                pair_pen_bounds[ck_pair] = penetration_cutoff
+                return float("inf")
         ta_0, nma_0, pts_a_0 = ent_a_nom[2], ent_a_nom[3], ent_a_nom[4]
         tb_r, nmb_r, pts_b_r = _materialize_world_mesh(pb, rel_ent_b)
         val = _compute_3d_signed_solid_clearance_mm(
@@ -5942,7 +6030,11 @@ def certify_assembly_mates_with_tolerances(
             pts_b=pts_b_r,
             bbox_a=ent_a_nom[1],
             bbox_b=rel_ent_b[1],
+            penetration_cutoff=penetration_cutoff,
         )
+        if penetration_cutoff > 0 and val == float("inf"):
+            pair_pen_bounds[ck_pair] = penetration_cutoff
+            return val
         pair_clr_cache[ck_pair] = val
         return val
 
@@ -5964,6 +6056,10 @@ def certify_assembly_mates_with_tolerances(
             "rz_deg": round(math.degrees(rz_r), 6),
         }
 
+    # Corners often change a single mate. Reuse its exact rigid transform only
+    # within this certificate, including the pivot in the key.
+    relative_transform = lru_cache(maxsize=512)(_se3_matrix_about_pivot)
+
     def _mk_relative_transform(mk: Mapping[str, Any], u_vec: np.ndarray) -> np.ndarray:
         dmap = mk["dof_map"]
         if not dmap:
@@ -5975,7 +6071,7 @@ def certify_assembly_mates_with_tolerances(
         ry_v = float(u_vec[dmap["ry"]]) * dof_vars[dmap["ry"]]["half_range"] if "ry" in dmap else 0.0
         rz_v = float(u_vec[dmap["rz"]]) * dof_vars[dmap["rz"]]["half_range"] if "rz" in dmap else 0.0
         if mk.get("is_datum_seated_tilt") and (abs(rx_v) > 1e-12 or abs(ry_v) > 1e-12):
-            rot_only = _se3_matrix_about_pivot(0.0, 0.0, 0.0, rx_v, ry_v, rz_v, mk["pivot_xyz"])
+            rot_only = relative_transform(0.0, 0.0, 0.0, rx_v, ry_v, rz_v, mk["pivot_xyz"])
             sx0, sx1, sy0, sy1 = mk["seat_box_xy"]
             sz_c = float(mk["seat_z_mm"])
             dz_vals = [
@@ -5987,11 +6083,12 @@ def certify_assembly_mates_with_tolerances(
                 tz_v += max(0.0, -min(dz_vals))
             else:
                 tz_v += min(0.0, -max(dz_vals))
-        return _se3_matrix_about_pivot(tx_v, ty_v, tz_v, rx_v, ry_v, rz_v, mk["pivot_xyz"])
+        return relative_transform(tx_v, ty_v, tz_v, rx_v, ry_v, rz_v, mk["pivot_xyz"])
 
     def _evaluate_pose_vector(
         u_vec: np.ndarray,
-    ) -> tuple[float, str, str, dict[str, np.ndarray], dict[str, dict[str, float]], float]:
+        previous_worst: float = float("inf"),
+    ) -> tuple[float, str, str, dict[str, np.ndarray], float]:
         pose_envelopes: dict[str, list[tuple[tuple[float, ...] | None, list[Any]]]] = {}
         corner_loop_res = 0.0
 
@@ -6154,7 +6251,9 @@ def certify_assembly_mates_with_tolerances(
                                     or (min(ba5, bb5) - max(ba2, bb2)) <= req_pen
                                 ):
                                     continue
-                                clr_3d_dir = _eval_cached_pair_clr(pa, key_a, ent_a, pb, key_b, ent_b)
+                                clr_3d_dir = _eval_cached_pair_clr(
+                                    pa, key_a, ent_a, pb, key_b, ent_b, penetration_cutoff=max(0.0, -previous_worst)
+                                )
                                 eff_clr_dir = clr_3d_dir + nom_bias_pen
                                 if eff_clr_dir < -(gtol_f + 1e-5) and eff_clr_dir < best_clr:
                                     best_clr = eff_clr_dir
@@ -6163,15 +6262,7 @@ def certify_assembly_mates_with_tolerances(
                                     rep_transforms[pa] = ent_a[0]
                                     rep_transforms[pb] = ent_b[0]
 
-        poses_6dof: dict[str, dict[str, float]] = {
-            pn: (
-                dict(_zero_pose_dict)
-                if _is_eye4(rep_transforms[pn])
-                else _extract_pose_6dof_from_mat(rep_transforms[pn])
-            )
-            for pn in part_names_sorted
-        }
-        return best_clr, gov_src, gov_id, rep_transforms, poses_6dof, corner_loop_res
+        return best_clr, gov_src, gov_id, rep_transforms, corner_loop_res
 
     worst_corner_clr = min(min_clearances_all, default=0.0)
     worst_witness: dict[str, Any] = {
@@ -6193,7 +6284,7 @@ def certify_assembly_mates_with_tolerances(
         best_c_val = float("inf")
         for c_idx in range(corners.shape[0]):
             u_c = corners[c_idx]
-            c_val, g_src, g_id, xforms, poses, c_loop_res = _evaluate_pose_vector(u_c)
+            c_val, g_src, g_id, xforms, c_loop_res = _evaluate_pose_vector(u_c, best_c_val)
             if c_loop_res > max_kinematic_loop_residual_mm:
                 max_kinematic_loop_residual_mm = c_loop_res
             if c_val < best_c_val:
@@ -6208,7 +6299,10 @@ def certify_assembly_mates_with_tolerances(
                     "governing_pair_or_mate": g_id,
                     "min_clearance_mm": round(c_val, 5),
                     "kinematic_loop_residual_mm": round(c_loop_res, 5),
-                    "part_poses_6dof": poses,
+                    "part_poses_6dof": {
+                        pn: dict(_zero_pose_dict) if _is_eye4(mat) else _extract_pose_6dof_from_mat(mat)
+                        for pn, mat in xforms.items()
+                    },
                     "part_transforms_4x4": {
                         pn: [[round(float(v), 6) for v in row] for row in mat.tolist()]
                         for pn, mat in xforms.items()

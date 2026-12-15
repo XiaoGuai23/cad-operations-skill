@@ -26,7 +26,9 @@ import ezdxf
 from ezdxf import bbox
 from ezdxf.math import Matrix44
 
-from .common import RevisionError, atomic_write_text, compare_untouched, sha256_file, snapshot_modelspace
+from cad_skill_core.dxf_safety import read_dxf_private
+
+from .common import RevisionError, atomic_write_text, compare_untouched, save_revision_candidate, sha256_file, snapshot_modelspace
 from .edits import _DELETE
 from .intent_compiler import (
     IntentOp,
@@ -1873,7 +1875,7 @@ def execute_nl_region_revision(
         )
 
     inv = inventory_drawing(src_path)
-    doc = ezdxf.readfile(src_path)
+    doc = read_dxf_private(src_path)
     doc_units = int(doc.units)
     unit_suffix = f" {_DOC_UNIT_LABEL[doc_units]}" if _DOC_UNIT_LABEL.get(doc_units) else ""
     msp = doc.modelspace()
@@ -4226,7 +4228,7 @@ def _atomic_doc_mutation(
     if dry_run:
         with tempfile.TemporaryDirectory() as tmp_d:
             sim_path = Path(tmp_d) / "sim.dxf"
-            scratch.saveas(sim_path)
+            save_revision_candidate(scratch, sim_path)
             ver = verify_revision_post_conditions(src_path, sim_path, effective_checks)
         if not ver["passed"]:
             failed_msgs = [it["detail"] for it in ver["items"] if not it["passed"]]
@@ -4259,7 +4261,7 @@ def _atomic_doc_mutation(
     ) as tf:
         tmp_out = Path(tf.name)
     try:
-        scratch.saveas(tmp_out)
+        save_revision_candidate(scratch, tmp_out)
         ver = verify_revision_post_conditions(src_path, tmp_out, effective_checks)
         if not ver["passed"]:
             failed_msgs = [it["detail"] for it in ver["items"] if not it["passed"]]

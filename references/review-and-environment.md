@@ -18,6 +18,32 @@ python -m cad_skill_core doctor --cache output/cad-environment.json --json
 `--autocad-path PATH` 指定安装；`--skip-native` 显式跳过原生发现，不能据此称环境通过。
 该后端当前验证 AutoCAD 2023；其他版本应走已核实可用的对应路径，不能猜兼容。
 
+### 驱动更新后跑固定样图
+
+在能运行 `cad-skill` 的 Python 环境执行。每次运行使用独立目录，保留本次报告和实际生成的产物。
+
+```text
+python -m cad_skill_core.native_regression --output-dir output/native-regression
+```
+
+检查对象是带两个原生尺寸的机械板。根据报告定位 CAD 发现、DWG 保存重开、图层和实体回读、PDF 出图或 PNG 预览的问题。命令退出码 0 表示通过，1 表示运行失败，2 表示缺少可用的原生运行环境。可用 `--autocad-path` 指定安装位置。
+
+实时绘图借用已打开的 CAD 实例，默认新建图纸。CAD 忙碌且明确拒绝单次 COM 调用时，后台工作线程以 200 毫秒间隔重试，每次调用最多等待约 4 秒。已经创建实体后若后续属性设置失败，脚本保留现场并报告失败。快照使用独立的临时选择集，任务结束后只清理该选择集。
+
+固定输入为公开样例 `case-01-fake-dim-wrong-geometry/inputs/fixed-mm.dxf`。单位为毫米，板长 100，孔径 ⌀20。程序核对轮廓是否平直、孔心的世界坐标、图层属性、对象可见性、尺寸界线起点和文字位置，并比较测量值、替换文本和已渲染的尺寸文字。这些坐标仅适用于固定样图。原有 `fixed.dxf` 保留作旧单位与显示比例问题的反例。
+
+检查本次目录中的 `report.json`、输入和产物哈希、控制台日志及各阶段状态。AutoCAD 可执行文件或控制台未通过身份检查时，保留失败原因，后续阶段记为 `not_run`。缺少可用打印机、许可证或渲染依赖时按实际阶段报告。开源 DWG 转换、PowerShell 测试替身和 DXF 预览均无法证明 AutoCAD 原生编辑通过。
+
+### 实时绘图与回放
+
+- `cad_live_draw` 默认使用 `new_document`。仅在明确指定当前图纸时选择 `active_document`，执行前核对文档名和完整路径，阶段间切换文档会中止。发生错误先检查现场，已经完成的写入可能仍保留。
+- `script_only` 仅输出带 UTF-8 BOM 的 PowerShell 脚本。查看 `entities_planned`、`entities_drawn` 和 `skipped_by_type`。COM 仅重画 LINE、CIRCLE、ARC、TEXT、MTEXT 和 LWPOLYLINE，DIMENSION、HATCH、INSERT 等必须按交付 DXF 或 DWG 另行核对。
+- 混合中文和工程符号时检查 `text_fonts` 与 `font_warnings`。回放为可验证的 Windows 字体建立独立样式，已有样式和图层属性原样保留。新建层在完成图元后应用锁定、关闭和冻结要求。字体替代和 SHX 显示仍需在目标 CAD 检查。
+- `watched_dxf` 每轮指定一个未使用过的 DXF 路径。先核对源图及日志，可用句柄与阶段必须一致。上一帧被外部修改、移走或删除时停止重画。最后一帧与源图字节一致只证明文件已写入，另行确认 CAD 已加载。
+- 阶段预览使用独立图档。无持久句柄的 R12 在中间帧写入读取时分配的句柄，最终帧保留源文件的原始字节。遇到同名阶段 DXF、PNG 或预览目录时，改用带唯一后缀的名称。请以返回的 `partial_dxf_path` 和 `png_path` 为准。直接调用 `write_partial_dxf` 更新同一文件时须传入上一帧返回的 `sha256` 作为 `previous_sha256`。
+- 白底阶段预览和修订预览会压暗浅色文字及线条，保留透明度和白色文字遮罩。该设置不改源图图层、正式交付 PDF 或 CTB。检查实际出图颜色时，应另看交付 PDF 和目标 CAD 打印预览。
+- 快照会在本轮专用目录生成。空文件、导出超时、文档变化或缺字都需要处理，不能沿用上一次的预览。
+
 ## 修改后：局部前后核对
 
 ```text

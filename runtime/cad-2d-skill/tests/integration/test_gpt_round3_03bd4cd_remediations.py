@@ -434,6 +434,23 @@ def test_p1_3_hvac_1f_and_axonometric_sheets_dynamically_reflect_z1_and_supply_m
     assert rep["overall_passed"] is True
 
 
+def test_sparse_heating_floors_still_require_the_actual_top_storey(tmp_path: Path) -> None:
+    from cad_skill_core.hvac.auditor import audit_single_hvac_dxf
+
+    model = _build_custom_z1_hvac_model()
+    assert list(model.inferred_floors()) == [1, 2, 5]
+    src = tmp_path / "axonometric.dxf"
+    generate_hvac_axonometric_sheet(model, src)
+    doc = ezdxf.readfile(src)
+    top = next(e for e in doc.modelspace().query("TEXT MTEXT") if e.plain_text().startswith("5F "))
+    doc.modelspace().delete_entity(top)
+    bad = tmp_path / "missing-5f.dxf"
+    doc.saveas(bad)
+    report = audit_single_hvac_dxf(bad, model=model, sheet_role="axonometric")
+    issue = next(i for i in report["issues"] if i["code"] == "HVAC_MISSING_FLOOR_ELEVATION_LINES")
+    assert issue["missing_floors"] == ["5F"]
+
+
 def test_p1_4_hvac_auditor_fails_empty_directory_and_sheets_with_deleted_geometry(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -472,7 +489,9 @@ def test_p1_4_hvac_auditor_fails_empty_directory_and_sheets_with_deleted_geometr
     out_stripped = json.loads(capsys.readouterr().out)
     assert rc_stripped == 1
     assert out_stripped["overall_passed"] is False
-    for skey in ("plan_1f", "plan_2_4f", "plan_5f", "axonometric", "notes_schedule"):
+    # This fixture serves 1F, 2F and 5F. Only consecutive equivalent storeys are grouped.
+    assert set(out_stripped["sheets"]) == {"plan_1f", "plan_2f", "plan_5f", "axonometric", "notes_schedule"}
+    for skey in out_stripped["sheets"]:
         sheet_rep = out_stripped["sheets"][skey]
         assert sheet_rep["passed"] is False
         assert any(i["code"] == "MISSING_HVAC_GEOMETRY_ENTITIES" for i in sheet_rep["issues"])

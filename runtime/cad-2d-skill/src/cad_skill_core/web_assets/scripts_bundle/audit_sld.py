@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 from collections.abc import Sequence
 from pathlib import Path
 import sys
@@ -13,6 +12,7 @@ _REPO_SRC = Path(__file__).resolve().parents[1] / "runtime" / "cad-2d-skill" / "
 if _REPO_SRC.is_dir() and str(_REPO_SRC) not in sys.path:
     sys.path.insert(0, str(_REPO_SRC))
 
+from cad_skill_core.electrical.diagram_engine import _print_cli_json  # noqa: E402
 from cad_skill_core.electrical.sld import (  # noqa: E402
     audit_electrical_sld,
     find_axis_crossings,
@@ -169,7 +169,7 @@ def main() -> int:
         emit_redline_dxf_path=args.emit_redline_dxf,
         emit_redline_png_path=args.emit_redline_png,
     )
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    _print_cli_json(report)
     return 0 if report["status"] in {"passed", "labels_passed_equipment_unverified"} else 1
 
 

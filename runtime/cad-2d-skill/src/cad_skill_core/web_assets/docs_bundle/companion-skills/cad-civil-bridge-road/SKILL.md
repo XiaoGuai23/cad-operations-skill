@@ -20,6 +20,7 @@ drawings, calculation books, and layered road pavement sections from **any worki
      `cad-skill bridge-suite --preset custom --params <bridge_spec.json> --out output/bridge_custom --with-thesis`
    - Run default `4×25m` T-girder full A3 album + calculation book + 300-DPI figures + Word `.docx`:
      `cad-skill bridge-suite --out output/bridge_album --with-thesis`
+   - For revised sheets, check the new origin, scale, title, annotation margins and reserved areas. Repeated previews can reuse viewport positions when paper geometry matches. Review the current `packed_sheet_plan` for collisions and overflow on each sheet.
    - Cross-check external Dr.Bridge / Midas Civil results via `cad-skill bridge-calc --mode fem-compare --fem-results <file>` or single-bar provenance via `cad-skill bridge-calc --mode lookup-bar --bar-id EB1`.
    - **Continuous Box-Girder, Curved/Skewed & E1/E2 Seismic Modes (`cad_civil_bridge_calc`)**: Run `mode="box_girder_section"`, `mode="continuous_superstructure"` (`precast_then_continuous` 先简支后连续 or `full_continuous`), `mode="curved_skew_layout"`, `mode="seismic_e1_e2"` (`JTG/T 2231-01-2020`), and `mode="tendon_3d_clash"` (3D spatial duct clearance & cover check).
 2. **Road Pavement Layered Cross-Sections**:

@@ -32,9 +32,12 @@ from ezdxf import bbox
 from ezdxf.math import Matrix44
 from pydantic import BaseModel, ConfigDict, Field
 
+from cad_skill_core.dxf_safety import read_dxf_private
+
 from .common import (
     RevisionError,
     compare_untouched,
+    save_revision_candidate,
     ocs_to_wcs_2d,
     sha256_file,
     snapshot_modelspace,
@@ -789,7 +792,7 @@ def execute_revision_ir(
     if check_sha and check_sha.lower() != current_sha.lower():
         raise RevisionError("图纸哈希已变化（baseline_sha256 不匹配），请刷新最新图纸后重试。")
 
-    doc = ezdxf.readfile(src_path)
+    doc = read_dxf_private(src_path)
     doc_units = int(getattr(doc, "units", 4) or 0)
     from .post_verify import resolve_document_dimlfac
 
@@ -1526,7 +1529,7 @@ def execute_revision_ir(
             ) as tf:
                 tmp_out = Path(tf.name)
             try:
-                doc.saveas(tmp_out)
+                save_revision_candidate(doc, tmp_out)
                 ver_report = verify_revision_post_conditions(src_path, tmp_out, all_post_checks)
                 if not ver_report["passed"]:
                     checkpoint.restore()
@@ -1539,7 +1542,7 @@ def execute_revision_ir(
         else:
             with tempfile.TemporaryDirectory() as tmp_d:
                 sim_dxf = Path(tmp_d) / "simulated.dxf"
-                doc.saveas(sim_dxf)
+                save_revision_candidate(doc, sim_dxf)
                 ver_report = verify_revision_post_conditions(src_path, sim_dxf, all_post_checks)
             checkpoint.restore()
             if not ver_report["passed"]:

@@ -17,7 +17,7 @@ Works on ANY external/wild DXF without requiring internal DrawingSpec or LayoutP
 from __future__ import annotations
 
 from array import array
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import gc
 import hashlib
 from math import ceil, cos, floor, hypot, isfinite, radians, sin, tan
@@ -25,7 +25,9 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import ezdxf
 from ezdxf import bbox
@@ -33,6 +35,7 @@ from ezdxf.lldxf import validator
 import numpy as np
 
 from cad_skill_core.revision.common import sha256_file
+from cad_skill_core.revision.post_verify import resolve_effective_dimlfac
 
 from .drawing_structure import inspect_drawing_structure
 
@@ -45,7 +48,7 @@ _MTEXT_CTRL_RE = re.compile(r"\\[A-Za-z][^;]*;|[{}]")
 _LEADING_COUNT_RE = re.compile(r"^\s*\d+\s*[xX×\-]\s*")
 _TOL_SUFFIX_RE = re.compile(r"(?:±|\+-|\+|-|\().*$")
 _NOMINAL_NUM_RE = re.compile(r"(?<![A-Za-z0-9.])(\d+(?:\.\d+)?)")
-_HEX_NONZERO_MATCH = re.compile(r"^[0-9A-Fa-f]*[1-9A-Fa-f][0-9A-Fa-f]*$").match
+_HEX_NONZERO_MATCH = re.compile(r"^[0-9A-F]*[1-9A-F][0-9A-F]*\Z").match
 
 # Physical millimetres per 1.0 drawing unit for standard DXF $INSUNITS codes
 _DOC_UNIT_TO_MM: dict[int, float] = {
@@ -473,26 +476,7 @@ def _parse_displayed_nominal(
 def _measure_true_dimension_geometry(ent: Any) -> float | None:
     """Compute true geometric distance/diameter/radius of a DIMENSION entity."""
     dtype = int(ent.dxf.get("dimtype", 0)) & 7
-    dimlfac = 1.0
-    if dtype not in {2, 5}:
-        try:
-            ovr_dstyle = (
-                ent.get_acad_dstyle(ent.doc)
-                if getattr(ent, "doc", None) is not None and hasattr(ent, "get_acad_dstyle")
-                else {}
-            )
-            ovr_lf = ovr_dstyle.get("dimlfac")
-            if ovr_lf is not None and isfinite(float(ovr_lf)) and abs(float(ovr_lf)) > 1e-6:
-                dimlfac = abs(float(ovr_lf))
-            elif hasattr(ent, "get_dim_style"):
-                ds = ent.get_dim_style()
-                ds_name = str(ds.dxf.get("name", "")) if ds is not None else ""
-                if ds is not None and ds.dxf.hasattr("dimlfac") and not ds_name.upper().startswith("EZ"):
-                    lf = float(ds.dxf.dimlfac)
-                    if isfinite(lf) and abs(lf) > 1e-6:
-                        dimlfac = abs(lf)
-        except Exception:
-            pass
+    dimlfac = 1.0 if dtype in {2, 5} else resolve_effective_dimlfac(getattr(ent, "doc", None), ent)
 
     measured: float | None = None
     already_scaled = False
@@ -756,7 +740,9 @@ def _readonly_structural_audit_with_scan(
 
     # 2. Read-only entity handle, owner, layer, linetype/style/dimstyle & INSERT block reference validation
     entitydb = getattr(doc, "entitydb", None)
-    entitydb_entries = getattr(entitydb, "entries", entitydb) if entitydb is not None else None
+    # ezdxf 1.4.x stores the handle map in _database. Retain the generic mapping
+    # fallback for alternate document adapters and validate each entity's identity.
+    entitydb_entries = getattr(entitydb, "entries", getattr(entitydb, "_database", entitydb))
     edb_get = entitydb_entries.get if isinstance(entitydb_entries, dict) else None
     seen_handles: set[str] = set()
     seen_handles_add = seen_handles.add
@@ -970,6 +956,30 @@ def _readonly_structural_error_count(doc: ezdxf.document.Drawing) -> int:
     return len(_readonly_structural_audit_with_scan(doc)[0])
 
 
+_PLANAR_AUDITS: WeakKeyDictionary = WeakKeyDictionary()
+_PLANAR_LOCK = threading.Lock()
+
+
+def _planar_snapshot(entities: list[Any]) -> list[Any] | None:
+    """Capture exact modelspace inputs for repeat audits of simple planar drawings.
+
+    No identity-only or stat-only reuse. In particular, LWPolyline vertices live
+    outside the DXF namespace and may be edited in place between two requests.
+    """
+    state = []
+    for entity in entities:
+        kind = entity.DXFTYPE
+        if kind not in {"LINE", "CIRCLE", "ARC", "LWPOLYLINE", "TEXT"}:
+            return None
+        fields = entity.dxf.__dict__.copy()
+        fields.pop("_entity", None)  # do not retain the document through its entities
+        if "extrusion" in fields and not _has_planar_default_extrusion(fields):
+            return None
+        vertices = entity.lwpoints.values.tobytes() if kind == "LWPOLYLINE" else None
+        state.append((kind, fields, vertices))
+    return state
+
+
 def audit_legacy_dxf(
     dxf_path: Path | str | Any = None,
     *,
@@ -1043,9 +1053,21 @@ def audit_legacy_dxf(
     finally:
         if was_gc_top:
             gc.enable()
-    bbox_cache = bbox.Cache()
-
     insunits = int(getattr(doc, "units", 0) or 0)
+    # Always perform the structural checks above. Reuse only immutable geometry
+    # findings, after checking current attributes, entity order, units and tolerances.
+    state = None
+    if dxf_doc is not None and can_fast_struct and not structural_err_cnt and len(entities) >= 2000:
+        params = (insunits, gap_tolerance_mm, dim_rel_tol, dim_abs_tol)
+        state = _planar_snapshot(entities)
+        if state is not None:
+            with _PLANAR_LOCK:
+                previous = _PLANAR_AUDITS.get(doc)
+            if previous is not None and previous[0] == params and previous[1] == state:
+                cached = previous[2]
+                return replace(cached, dxf_path=resolved_str, sha256=digest,
+                               summary=dict(cached.summary), drawing_structure=drawing_structure)
+    bbox_cache = bbox.Cache()
     gap_tol_doc = _mm_to_doc_units(gap_tolerance_mm, insunits)
     degen_tol_doc = _mm_to_doc_units(1e-4, insunits)
     coord_q = _mm_to_doc_units(1e-3, insunits)
@@ -1055,6 +1077,15 @@ def audit_legacy_dxf(
     dim_abs_doc = _mm_to_doc_units(dim_abs_tol, insunits)
 
     issues: list[LegacyAuditIssue] = []
+
+    def gap_guidance(*handles: str) -> str:
+        # A short gap is evidence to review, never a connectivity decision.
+        # Evaluate both members because only one may belong to a device.
+        for handle in handles:
+            entity = doc.entitydb.get(handle)
+            if entity is not None and str(entity.dxf.get("layer", "0")).upper() in {"EQUIP", "WIRE", "BUS"}:
+                return "若为接线图，请核对设备符号、端子及导线走向。保留有意断开的部位，勿仅凭间距自动连接。"
+        return "请确认此处是否为填充或下料所需的闭合边界。确认漏接后再修补微缝。"
 
     def _emit(
         code: str,
@@ -1515,7 +1546,7 @@ def audit_legacy_dxf(
                                 f"轮廓多段线 #{eh} 首尾未闭合，存在 {gap_mm:.3f} mm 微小断口",
                                 (eh,),
                                 location_box=_pad_box(float(wl.x), float(wl.y), float(w0.x), float(w0.y), pad=pad_doc),
-                                suggestion_zh="下料/CNC 编程要求闭合外轮廓，建议闭合多段线首尾微缝。",
+                                suggestion_zh=gap_guidance(eh),
                                 measured_value=close_gap,
                             )
                         elif close_gap > gap_tol_doc:
@@ -1546,7 +1577,7 @@ def audit_legacy_dxf(
                         f"空白文字图元 #{eh}（坐标 ({tx:.2f}, {ty:.2f})）",
                         (eh,),
                         location_box=_pad_box(tx, ty, tx + pad_doc, ty + pad_doc, pad=pad_doc),
-                        suggestion_zh="建议清理无内容空白文字。",
+                        suggestion_zh="请先核对标题栏、图例或表格中的预留字段。确认不再需要后再清理空白文字。"
                     )
                     continue
                 h_val = float(d_dict.get("height" if dt == "TEXT" else "char_height", 3.5))
@@ -1581,6 +1612,10 @@ def audit_legacy_dxf(
         reported_gap_pairs: set[tuple[str, str]] = set()
         used_vec_gaps = gap_tol_doc <= degen_tol_doc
         n_c_segs = len(contour_handles)
+        # DWG decimal round trips can perturb symmetric endpoint distances by a
+        # few ulps. Rank in 1e-9 mm bins, then by endpoint order. Both paths use
+        # the original distance for eligibility, reporting and geometry.
+        gap_rank_scale = 1.0 / _mm_to_doc_units(1e-9, insunits)
         if n_c_segs >= 64 and not used_vec_gaps:
             pts_all = np.frombuffer(contour_coords_buf, dtype=np.float64).reshape(n_c_segs * 2, 3)
             seg_handles = contour_handles
@@ -1686,28 +1721,22 @@ def audit_legacy_dxf(
                             pi_v = pair_i_chunks[0] if len(pair_i_chunks) == 1 else np.concatenate(pair_i_chunks)
                             pj_v = pair_j_chunks[0] if len(pair_j_chunks) == 1 else np.concatenate(pair_j_chunks)
                             diff_v = d_pts[pj_v] - d_pts[pi_v]
-                            gap_tol_sq = gap_tol_doc * gap_tol_doc * (1.0 + 1e-11)
-                            d2_v = np.einsum("ij,ij->i", diff_v, diff_v)
-                            ok_d2 = (d2_v > degen_tol_sq) & (d2_v <= gap_tol_sq)
-                            if np.any(ok_d2):
-                                pi_v = pi_v[ok_d2]
-                                pj_v = pj_v[ok_d2]
-                                d2_ok = d2_v[ok_d2]
-                                lex_o = np.lexsort((pj_v, d2_ok, pi_v))
+                            distances = np.sqrt(np.einsum("ij,ij->i", diff_v, diff_v))
+                            eligible = (distances > degen_tol_doc) & (distances <= gap_tol_doc)
+                            if np.any(eligible):
+                                pi_v = pi_v[eligible]
+                                pj_v = pj_v[eligible]
+                                distances = distances[eligible]
+                                ranks = np.rint(distances * gap_rank_scale)
+                                lex_o = np.lexsort((pj_v, ranks, pi_v))
                                 pi_s = pi_v[lex_o]
                                 pj_s = pj_v[lex_o]
-                                d2_s = d2_ok[lex_o]
                                 first_i = np.empty(pi_s.shape[0], dtype=bool)
                                 first_i[0] = True
                                 first_i[1:] = pi_s[1:] != pi_s[:-1]
                                 win_i = pi_s[first_i]
                                 win_j = pj_s[first_i]
-                                win_d = np.sqrt(d2_s[first_i])
-                                valid_w = (win_d > degen_tol_doc) & (win_d <= gap_tol_doc)
-                                if not np.all(valid_w):
-                                    win_i = win_i[valid_w]
-                                    win_j = win_j[valid_w]
-                                    win_d = win_d[valid_w]
+                                win_d = distances[lex_o[first_i]]
                                 if win_i.size > 0:
                                     si_arr = d_seg_idx[win_i]
                                     sj_arr = d_seg_idx[win_j]
@@ -1747,7 +1776,7 @@ def audit_legacy_dxf(
                                                 message_zh=f"轮廓断线微缝：图元 #{seg_handles[si_w]} 与 #{seg_handles[seg_j_l[k_w]]} 端点未闭合，间距 {win_mm_l[k_w]:.3f} mm",
                                                 handles=(seg_handles[si_w], seg_handles[seg_j_l[k_w]]),
                                                 location_box=(bx0_l[k_w], by0_l[k_w], bx1_l[k_w], by1_l[k_w]),
-                                                suggestion_zh="肉眼不易察觉的轮廓断口会导致填充溢出或激光切割中断，建议执行微缝自动吸附闭合。",
+                                                suggestion_zh=gap_guidance(seg_handles[si_w], seg_handles[seg_j_l[k_w]]),
                                                 measured_value=win_d_r[k_w],
                                             )
                                             for k_w, si_w in enumerate(seg_i_l)
@@ -1786,7 +1815,7 @@ def audit_legacy_dxf(
                                                     message_zh=f"轮廓断线微缝：图元 #{ha} 与 #{hb} 端点未闭合，间距 {win_mm_l[k_w]:.3f} mm",
                                                     handles=(ha, hb),
                                                     location_box=(bx0_l[k_w], by0_l[k_w], bx1_l[k_w], by1_l[k_w]),
-                                                    suggestion_zh="肉眼不易察觉的轮廓断口会导致填充溢出或激光切割中断，建议执行微缝自动吸附闭合。",
+                                                    suggestion_zh=gap_guidance(ha, hb),
                                                     measured_value=win_d_r[k_w],
                                                 )
                                             )
@@ -1845,6 +1874,7 @@ def audit_legacy_dxf(
                     z_neighbors = (cz_i,) if single_z_p else tuple(zn for zn in (cz_i - 1, cz_i, cz_i + 1) if zn in distinct_cz)
                     best_j = -1
                     best_d = gap_tol_doc + 1.0
+                    best_key = None
                     for dx_c in (-1, 0, 1):
                         nx_c = cx_i + dx_c
                         for dy_c in (-1, 0, 1):
@@ -1863,7 +1893,11 @@ def audit_legacy_dxf(
                                     if d2 > gap_tol_sq:
                                         continue
                                     d = hypot(ddx, ddy, ddz)
-                                    if degen_tol_doc < d <= gap_tol_doc and (d < best_d or (d == best_d and j < best_j)):
+                                    if not degen_tol_doc < d <= gap_tol_doc:
+                                        continue
+                                    rank_key = (round(d * gap_rank_scale), j)
+                                    if best_key is None or rank_key < best_key:
+                                        best_key = rank_key
                                         best_d = d
                                         best_j = j
                     if best_j >= 0:
@@ -1879,7 +1913,7 @@ def audit_legacy_dxf(
                                 f"轮廓断线微缝：图元 #{ha} 与 #{hb} 端点未闭合，间距 {gap_mm:.3f} mm",
                                 (ha, hb),
                                 location_box=_pad_box(px, py, qx, qy, pad=pad_doc),
-                                suggestion_zh="肉眼不易察觉的轮廓断口会导致填充溢出或激光切割中断，建议执行微缝自动吸附闭合。",
+                                suggestion_zh=gap_guidance(ha, hb),
                                 measured_value=best_d,
                             )
 
@@ -2388,7 +2422,7 @@ def audit_legacy_dxf(
         "collision_count": coll_cnt,
     }
 
-    return LegacyAuditReport(
+    result = LegacyAuditReport(
         dxf_path=resolved_str,
         sha256=digest,
         insunits=insunits,
@@ -2400,6 +2434,12 @@ def audit_legacy_dxf(
         issues=tuple(issues),
         drawing_structure=drawing_structure,
     )
+    if state is not None:
+        with _PLANAR_LOCK:
+            if doc not in _PLANAR_AUDITS and len(_PLANAR_AUDITS) >= 2:
+                _PLANAR_AUDITS.popitem()
+            _PLANAR_AUDITS[doc] = params, state, replace(result, summary=dict(summary), drawing_structure={})
+    return result
 
 
 def audit_drawing(

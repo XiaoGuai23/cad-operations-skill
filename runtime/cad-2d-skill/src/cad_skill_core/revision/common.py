@@ -230,14 +230,80 @@ def _snapshot_virtual_insert(entity, depth: int = 0, max_depth: int = 256) -> li
 def snapshot_modelspace(doc) -> dict:
     """Capture full entity tags, including hatch paths, text, XDATA, and recursive INSERT virtual geometry."""
     snap: dict = {}
-    for e in doc.modelspace():
+    model = doc.modelspace()
+    # AC1009 has no stored BLOCK_RECORD owner. The default tag collector
+    # projects to a newer format and injects a new ID after each R12 read.
+    owner = model.block_record_handle if getattr(doc, "dxfversion", None) == "AC1009" else None
+    for e in model:
         if not e.is_alive:
             continue
         tags = [[tag.code, _plain(tag.value)] for tag in TagCollector.dxftags(e)]
+        if owner and e.dxf.owner == owner:
+            # R12 gives the parent and its SEQEND the model owner. ATTRIB
+            # and VERTEX refer to the actual parent and must stay comparable.
+            model_owned = False
+            for i, (code, value) in enumerate(tags):
+                if code == 0:
+                    model_owned = i == 0 or value == "SEQEND"
+                elif model_owned and code == 100 and value == "AcDbEntity":
+                    if tags[i - 1] == [330, owner]:
+                        tags[i - 1] = [330, "*MODEL_SPACE"]
+                    model_owned = False
         if e.dxftype() == 'INSERT':
             tags.append([-1, _snapshot_virtual_insert(e)])
         snap[e.dxf.handle] = tags
     return snap
+
+
+def _r12_label_for_save(text: str, encoding: str) -> str:
+    """Escape only characters unavailable in this drawing's legacy code page."""
+    try:
+        text.encode(encoding, errors="surrogateescape")
+        return text
+    except UnicodeEncodeError:
+        pass
+    parts = []
+    for char in text:
+        try:
+            char.encode(encoding, errors="surrogateescape")
+        except UnicodeEncodeError as exc:
+            # An escaped backslash immediately before a Unicode token makes
+            # that token literal. Do not silently publish a different label.
+            if not char.isprintable() or (parts and parts[-1] == "\\"):
+                raise RevisionError(f"cannot safely encode R12 text U+{ord(char):04X}") from exc
+            units = char.encode("utf-16-be")
+            parts.extend("\\U+" + units[i:i + 2].hex().upper() for i in range(0, len(units), 2))
+        else:
+            parts.append(char)
+    return "".join(parts)
+
+
+def save_revision_candidate(doc, path: Path) -> None:
+    """Write a private candidate, preserving R12 handles and editable label values."""
+    if doc.dxfversion != "AC1009":
+        doc.saveas(path)
+        return
+    # A reader assigns handles to handle-less R12s. Keep them stable even
+    # if subsequent operations add/remove records before a selected entity.
+    doc.header["$HANDLING"] = 1
+    encoding = doc.output_encoding
+    restore = []
+    try:
+        for entity in doc.entitydb.values():
+            if entity.dxftype() not in {"TEXT", "ATTRIB", "ATTDEF"}:
+                continue
+            value = entity.dxf.get("text", "")
+            if not value:
+                continue
+            # ezdxf's default codec writes Python \xNN for e.g. Ø in GBK.
+            encoded = _r12_label_for_save(value, encoding)
+            if encoded != value:
+                restore.append((entity, value))
+                entity.dxf.text = encoded
+        doc.saveas(path)
+    finally:
+        for entity, value in restore:
+            entity.dxf.text = value
 
 
 def values_close(a, b, tolerance: float) -> bool:

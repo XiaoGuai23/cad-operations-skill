@@ -21,12 +21,14 @@ from math import cos, isfinite, pi, radians, sin
 import os
 from pathlib import Path
 import re
+import stat
 from typing import Any, Callable, Sequence
 import zlib
 
 import ezdxf
 
 from cad_skill_core.dxf_safety import dxf_file_stat_key, read_dxf_readonly_cached
+from cad_skill_core.path_guard import MCPSandboxError, validate_safe_single_name
 
 from .common import RevisionError, sha256_file
 
@@ -117,13 +119,6 @@ def resolve_safe_xref_dxf_path(
         return None
     cand_rel = Path(normalized)
     roots: list[Path] = []
-    for raw_root in (host_dxf_path.parent, *allowed_roots):
-        try:
-            roots.append(Path(raw_root).resolve())
-        except (OSError, ValueError):
-            continue
-    if not roots:
-        return None
 
     raw_candidates: list[Path] = []
     if not cand_rel.is_absolute():
@@ -141,13 +136,23 @@ def resolve_safe_xref_dxf_path(
         if cand_rel.suffix.lower() == ".dwg":
             raw_candidates.append(host_dxf_path.parent / f"{cand_rel.stem}.dxf")
 
-    for raw_cand in raw_candidates:
+    for raw_cand in dict.fromkeys(raw_candidates):
         try:
-            cand = raw_cand.resolve()
+            cand = raw_cand.resolve(strict=True)
             if not cand.is_file() or cand.suffix.lower() != ".dxf":
                 continue
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             continue
+        # A canonical sibling already proves containment. A link escaping the
+        # directory has a different resolved parent and still needs a root check.
+        if str(cand.parent) == str(host_dxf_path.parent):
+            return cand
+        if not roots:
+            for raw_root in dict.fromkeys((host_dxf_path.parent, *allowed_roots)):
+                try:
+                    roots.append(Path(raw_root).resolve())
+                except (OSError, ValueError, RuntimeError):
+                    continue
         for root in roots:
             try:
                 cand.relative_to(root)
@@ -155,6 +160,24 @@ def resolve_safe_xref_dxf_path(
             except ValueError:
                 continue
     return None
+
+
+def _lookup_xref_from_resolved_host(raw: str, host: Path, allowed_roots: Sequence[Path]) -> Path | None:
+    """Hot lookup with an already canonical host. Recheck the leaf on every hit."""
+    # On Windows the spelling in an INSERT can differ from the name on disk.
+    # Cold and warm lookups must use the same canonical mount and layer stem.
+    if os.name != "nt" and raw.lower().endswith(".dxf"):
+        try:
+            sibling = host.parent / validate_safe_single_name(raw)
+            info = sibling.lstat()
+        except (OSError, MCPSandboxError):
+            pass
+        else:
+            # Only an ordinary file immediately under the verified parent can
+            # avoid another realpath walk. All aliases use the full resolver.
+            if stat.S_ISREG(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & 0x400):
+                return sibling
+    return resolve_safe_xref_dxf_path(raw, host, allowed_roots)
 
 
 def guard_protected_ecosystem_handles(

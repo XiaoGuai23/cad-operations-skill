@@ -628,6 +628,7 @@ def export_acceptance_issue_to_regression_bundle(
     description_zh: str = "",
     tier: Literal["light", "delivery"] = "light",
     fixed_dxf_path: Path | str | None = None,
+    fixed_filename: Literal["fixed.dxf", "fixed-mm.dxf"] = "fixed.dxf",
     baseline_dxf_path: Path | str | None = None,
     authorized_handles: Sequence[str] | None = None,
     drawing_set_manifest_path: Path | str | None = None,
@@ -646,6 +647,8 @@ def export_acceptance_issue_to_regression_bundle(
     """
     from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
 
+    if fixed_filename not in {"fixed.dxf", "fixed-mm.dxf"}:
+        raise ValueError("Unsupported regression fixture filename")
     root = Path(bundle_root_dir).expanduser().resolve()
     slug = _slugify_case_id(case_id)
     bdir = root / slug
@@ -668,7 +671,7 @@ def export_acceptance_issue_to_regression_bundle(
     fixed_rel: str | None = None
     if fixed_dxf_path is not None:
         fx_src = Path(fixed_dxf_path).expanduser().resolve(strict=True)
-        fixed_rel = "inputs/fixed.dxf"
+        fixed_rel = f"inputs/{fixed_filename}"
         if fx_src != (bdir / fixed_rel):
             shutil.copy2(fx_src, bdir / fixed_rel)
 

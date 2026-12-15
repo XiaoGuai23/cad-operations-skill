@@ -19,17 +19,21 @@ import warnings
 
 import ezdxf
 from ezdxf import disassemble
-from ezdxf.addons.drawing import Frontend, RenderContext
+from ezdxf.addons.drawing import RenderContext
 from ezdxf.addons.drawing.config import BackgroundPolicy, ColorPolicy, Configuration
-from ezdxf.addons.drawing.matplotlib import MatplotlibBackend
-from ezdxf.addons.drawing.recorder import Recorder
 from ezdxf.addons.drawing.unified_text_renderer import UnifiedTextRenderer
+from ezdxf.colors import RGB
 from ezdxf.fonts import fonts
 from ezdxf.fonts.font_manager import get_ttf_font_face
 from ezdxf.tools.text import MTextContext, MTextParser, TokenType
 from matplotlib import pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
+from cad_skill_core.dxf_safety import decode_r12_labels
+from cad_skill_core.rendering.deterministic_hatch import (
+    DeterministicFrontend, HatchCompatibilityError, HatchTimeoutError,
+)
+from cad_skill_core.rendering.glyph_paths import GlyphAwareMatplotlibBackend, GlyphAwareRecorder
 from cad_skill_core.rendering.preview import (
     PreviewError, _FontBinding, _FONT_RENDER_LOCK, _WarningCollector,
     _bind_exact_backend_font, _post_render_role_evidence, _restore_font_caches,
@@ -38,7 +42,12 @@ from cad_skill_core.rendering.preview import (
 from .common import RevisionError, sha256_file
 
 _WIDTH, _HEIGHT, _DPI = 1120, 840, 140
-_RENDER_VERSION = 'cad-region-renderer/v2'
+_RENDER_VERSION = 'cad-region-renderer/v6'
+_MAX_FOREGROUND_GRAY = 102
+_REVIEW_FOREGROUND = frozenset({
+    'TEXT', 'MTEXT', 'ATTRIB', 'ATTDEF', 'DIMENSION', 'LEADER', 'MLEADER', 'MULTILEADER',
+    'LINE', 'ARC', 'CIRCLE', 'ELLIPSE', 'POLYLINE', 'LWPOLYLINE', 'SPLINE', 'XLINE', 'RAY', 'POINT',
+})
 
 
 def _regions(regions):
@@ -205,6 +214,17 @@ def _prepare(doc, font_map):
     return cloned, tuple(bindings), evidence
 
 
+def _review_foreground(entity, properties):
+    """Keep light annotation and line colors legible on white review pages."""
+    if entity.dxftype() not in _REVIEW_FOREGROUND:
+        return
+    color = properties.color
+    if RGB.from_hex(color).luminance * 255 > _MAX_FOREGROUND_GRAY:
+        # Change only the resolved drawing properties. Keep the alpha suffix,
+        # MTEXT canvas masks and fill colors independent of the foreground.
+        properties.color = '#' + f'{_MAX_FOREGROUND_GRAY:02x}' * 3 + color[7:]
+
+
 def _record(prepared):
     doc, bindings, evidence = prepared
     snapshots = _snapshot_font_caches(bindings)
@@ -216,7 +236,7 @@ def _record(prepared):
         fonts.font_manager._match_cache.clear()
         for binding in bindings:
             _bind_exact_backend_font(binding)
-        recorder = Recorder()
+        recorder = GlyphAwareRecorder()
         # MONOCHROME retains white; BLACK would turn MTEXT canvas masks black.
         config = Configuration(color_policy=ColorPolicy.MONOCHROME, background_policy=BackgroundPolicy.WHITE)
         with warnings.catch_warnings(record=True) as captured:
@@ -233,7 +253,9 @@ def _record(prepared):
             for name, paths in aliases.items():
                 if name not in context.fonts and len(paths) == 1:
                     context.fonts[name] = get_ttf_font_face(next(iter(paths)))
-            frontend = Frontend(context, recorder, config=config)
+            # Repeat captures must not introduce random differences in section lines.
+            frontend = DeterministicFrontend(context, recorder, config=config)
+            frontend.push_property_override_function(_review_foreground)
             # The library default is a class-level cache of AbstractFont objects;
             # it survives backend rebinding between sequential render requests.
             frontend.pipeline.text_engine = _VerifiedTextRenderer(bindings)
@@ -248,7 +270,7 @@ def _record(prepared):
             if sha256_file(binding.path) != item['sha256']:
                 raise RevisionError(f'font changed during rendering: {binding.path}')
         return recorder.player()
-    except PreviewError as error:
+    except (PreviewError, HatchCompatibilityError, HatchTimeoutError) as error:
         raise RevisionError(str(error)) from error
     finally:
         root_logger.removeHandler(collector)
@@ -285,7 +307,7 @@ def _export(player, regions, output, label, pdf):
                 # copy leaves the one master recording available for every view.
                 crop = player.copy()
                 crop.crop_rect(box[:2], box[2:], distance=.1 / scale)
-                crop.replay(MatplotlibBackend(ax))
+                crop.replay(GlyphAwareMatplotlibBackend(ax))
                 fig.set_size_inches(8, 6, forward=True)
                 ax.set_position(rect)
                 ax.set_xlim(box[0], box[2])
@@ -388,7 +410,7 @@ def preview_file(source, output_dir, *, regions=None, font_map=None, pdf=False, 
         raise RevisionError('preview accepts DXF source files only')
     source_bytes = source.read_bytes()
     digest = hashlib.sha256(source_bytes).hexdigest()
-    doc = read_dxf_snapshot(source_bytes)
+    doc = decode_r12_labels(read_dxf_snapshot(source_bytes))
     output = Path(output_dir).expanduser().resolve()
     if output.exists():
         raise RevisionError('preview output must be a new directory')
@@ -403,7 +425,8 @@ def preview_file(source, output_dir, *, regions=None, font_map=None, pdf=False, 
         options = {'renderer': _RENDER_VERSION, 'ezdxf': ezdxf.__version__, 'regions': normalized,
                    'pdf': pdf, 'source_sha256': digest, 'fonts': prepared[2],
                    'canvas_pixels': [_WIDTH, _HEIGHT], 'dpi': _DPI,
-                   'color_policy': 'MONOCHROME', 'background': 'WHITE'}
+                   'color_policy': 'MONOCHROME', 'background': 'WHITE',
+                   'max_foreground_gray': _MAX_FOREGROUND_GRAY}
         key = hashlib.sha256(json.dumps(options, sort_keys=True, ensure_ascii=False, allow_nan=False).encode('utf-8')).hexdigest()
         cache_root = Path(cache).expanduser().resolve() if cache is not None else None
         if cache_root is not None and (cache_root == output or cache_root.is_relative_to(output)):

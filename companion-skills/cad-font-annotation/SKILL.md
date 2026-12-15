@@ -17,6 +17,8 @@ Keep requested Unicode text unchanged, prevent garbled CJK or `???` missing-glyp
   Because `.shx` shape files have no Unicode `cmap` table inspectable by `fontTools`, `FontFace.is_shx` is `True` and `requires_render_verification` remains `True` until verified by native CAD plot/readback or paired with a verified TTF preview map (`build_auto_style_font_map`).
 - **Headless SVG/PNG/PDF rendering & GB/T 长仿宋 TTF**: Headless `ezdxf` + `matplotlib` preview rendering requires a local `.ttf`/`.ttc`/`.otf` font with verified `cmap` coverage. The project policy (`knowledge/drawing-rules/font-policy.yaml`) orders `Arial Unicode MS` → `FangSong` (`simfang.ttf`, GB/T 长仿宋) → `STFangsong` → `Microsoft YaHei` (`msyh.ttc`, covers superscripts `⁴³`) → `SimSun` → `gbcbig` / `gbenor`.
 
+For vector PDF and electrical bundles, verify the original characters in the exported document. If the native faces lack engineering symbols, the renderer can use GNU Unifont from trusted font directories. For a supported CFF font it converts the requested glyphs in memory for PDF embedding. Check both search results and printed strokes, especially `⌀`, `Ø`, `∅` and `Φ`. Keep the paper size fixed when checking rotated labels and long lines.
+
 ### B. Engineering symbol & AutoCAD control-code disambiguation (Critical!)
 Never confuse look-alike diameter characters or mix raw control codes blindly across backends:
 

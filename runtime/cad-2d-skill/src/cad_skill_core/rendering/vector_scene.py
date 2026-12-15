@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from functools import lru_cache
+import hashlib
 import json
 from math import atan2, cos, degrees, hypot, pi, radians, sin
 from pathlib import Path
@@ -16,6 +18,7 @@ from ezdxf.lldxf.tagwriter import TagCollector
 from ezdxf.render import hatching
 from ezdxf.tools.text import plain_mtext
 
+from cad_skill_core.dxf_safety import DEFAULT_MAX_DXF_ENTITIES
 from cad_skill_core.rendering.plot_style_table import (
     ACI_DARK_PRIMARY_HEX as _ACI_DARK_HEX,
     ACI_LIGHT_PRIMARY_HEX as _ACI_LIGHT_HEX,
@@ -42,6 +45,7 @@ class SceneCache:
         self._lock = threading.RLock()
         self._store: OrderedDict[tuple[str, tuple[tuple[str, str], ...], str, str], dict[str, str | None]] = OrderedDict()
         self._host_xref_specs: OrderedDict[str, tuple[str, ...]] = OrderedDict()
+        self._checked_xrefs: OrderedDict[tuple[str, int], None] = OrderedDict()
         self.hits = 0
         self.misses = 0
         self.evictions = 0
@@ -92,6 +96,21 @@ class SceneCache:
             (str(layout_key or "Model").strip() or "Model"),
             (str(plot_style or "default").strip().lower() or "default"),
         )
+
+    def _inspect_xref(self, path: Path, data: bytes, digest: str, limit: int) -> None:
+        """Reuse successful scans only under the same limit. Never cache access decisions."""
+        from cad_skill_core.dxf_safety import inspect_xref_bytes
+
+        key = (digest, limit)
+        with self._lock:
+            if key in self._checked_xrefs:
+                self._checked_xrefs.move_to_end(key)
+                return
+        inspect_xref_bytes(path, data, max_entities=limit)
+        with self._lock:
+            self._checked_xrefs[key] = None
+            if len(self._checked_xrefs) > self._maxsize:
+                self._checked_xrefs.popitem(last=False)
 
     def get_host_xref_specs(self, host_sha256: str) -> tuple[str, ...] | None:
         h = str(host_sha256 or "").strip().lower()
@@ -234,6 +253,7 @@ class SceneCache:
         with self._lock:
             self._store.clear()
             self._host_xref_specs.clear()
+            self._checked_xrefs.clear()
             self.hits = 0
             self.misses = 0
             self.evictions = 0
@@ -981,20 +1001,27 @@ def depth_guard_ok(host_path: Path, xref_path: Path) -> bool:
     return host_path.resolve() != xref_path.resolve()
 
 
-def _validate_xref_safety(
+def _checked_xref_snapshot(
     xr_file: Path,
     xref_validator: Callable[[Path], Any] | None = None,
-) -> None:
-    """Enforce optional caller validator plus 32 MiB size and DXF-bomb safety limits on an XREF file."""
-    from cad_skill_core.dxf_safety import DEFAULT_MAX_INPUT_BYTES, inspect_dxf_safety_limits
-    from cad_skill_core.path_guard import MCPSandboxError
+    cache: SceneCache | None = None,
+    *,
+    max_entities: int = DEFAULT_MAX_DXF_ENTITIES,
+) -> tuple[str, bytes]:
+    """Check access on every lookup, then bind the digest to the validated drawing."""
+    from cad_skill_core.dxf_safety import inspect_xref_bytes, read_xref_bytes
 
     if xref_validator is not None:
         xref_validator(xr_file)
-    st = xr_file.stat()
-    if st.st_size > DEFAULT_MAX_INPUT_BYTES:
-        raise MCPSandboxError(f"XREF file exceeds {DEFAULT_MAX_INPUT_BYTES} byte limit: {xr_file.name}")
-    inspect_dxf_safety_limits(xr_file)
+    data = read_xref_bytes(xr_file)
+    digest = hashlib.sha256(data).hexdigest()
+    # A workspace may tighten the global limit. Both apply to these exact bytes.
+    limit = min(max_entities, DEFAULT_MAX_DXF_ENTITIES)
+    if cache is None:
+        inspect_xref_bytes(xr_file, data, max_entities=limit)
+    else:
+        cache._inspect_xref(xr_file, data, digest, limit)
+    return digest, data
 
 
 def _transform_xref_primitive(
@@ -1671,14 +1698,16 @@ _XREF_DOC_BY_SHA_CACHE: OrderedDict[str, Any] = OrderedDict()
 _XREF_DOC_CACHE_LOCK = threading.RLock()
 
 
-def _read_xref_doc_by_sha(xr_file: Path, xr_sha: str, read_dxf_readonly_cached: Any) -> Any:
+def _read_xref_doc_by_sha(xr_sha: str, data: bytes) -> Any:
     """Content-addressed XREF document loader immune to sub-millisecond mtime reuse."""
+    from cad_skill_core.dxf_safety import decode_r12_labels, parse_dxf_bytes
+
     with _XREF_DOC_CACHE_LOCK:
         hit = _XREF_DOC_BY_SHA_CACHE.get(xr_sha)
         if hit is not None:
             _XREF_DOC_BY_SHA_CACHE.move_to_end(xr_sha)
             return hit
-    doc_xr = ezdxf.readfile(xr_file)
+    doc_xr = decode_r12_labels(parse_dxf_bytes(data))
     with _XREF_DOC_CACHE_LOCK:
         _XREF_DOC_BY_SHA_CACHE[xr_sha] = doc_xr
         _XREF_DOC_BY_SHA_CACHE.move_to_end(xr_sha)
@@ -1701,6 +1730,12 @@ def _collect_doc_direct_xref_specs(doc_obj: Any) -> tuple[str, ...]:
     return tuple(sorted(specs))
 
 
+def _xref_chain_key(prefix: str, raw: str, resolved: Path | None) -> str:
+    # Both mount metadata and layer names depend on the resolved target even
+    # if two copied bundles have byte-identical hosts and references.
+    return f"{prefix}\0{len(raw)}:{raw}\0{resolved or ''}"
+
+
 def _resolve_transitive_xref_digests_from_cache(
     root_dxf: Path,
     root_sha: str,
@@ -1709,6 +1744,7 @@ def _resolve_transitive_xref_digests_from_cache(
     xref_validator: Callable[[Path], Any] | None,
     resolve_safe_xref_dxf_path: Any,
     *,
+    max_xref_entities: int = DEFAULT_MAX_DXF_ENTITIES,
     prefix: str = "",
     visited: frozenset[Path] | None = None,
     depth: int = 0,
@@ -1724,15 +1760,14 @@ def _resolve_transitive_xref_digests_from_cache(
     vis = visited if visited is not None else frozenset({root_dxf})
     acc: list[tuple[str, str]] = []
     for xr_raw in known_specs:
-        chain_k = f"{prefix}>{xr_raw}" if prefix else xr_raw
         xr_cand = resolve_safe_xref_dxf_path(xr_raw, root_dxf, allowed_xref_roots)
-        if xr_cand is not None and xr_cand not in vis and depth_guard_ok(root_dxf, xr_cand):
-            _validate_xref_safety(xr_cand, xref_validator=xref_validator)
-            try:
-                xr_sha = sha256_file(xr_cand)
-            except Exception:
-                acc.append((chain_k, "<unreadable>"))
-                continue
+        chain_k = _xref_chain_key(prefix, xr_raw, xr_cand)
+        # Both the root and candidates have already been resolved. The visited
+        # set includes the current host and every ancestor in this branch.
+        if xr_cand is not None and xr_cand not in vis and xr_cand != root_dxf:
+            xr_sha = _checked_xref_snapshot(
+                xr_cand, xref_validator, active_cache, max_entities=max_xref_entities,
+            )[0]
             acc.append((chain_k, xr_sha))
             sub_acc = _resolve_transitive_xref_digests_from_cache(
                 xr_cand,
@@ -1741,6 +1776,7 @@ def _resolve_transitive_xref_digests_from_cache(
                 allowed_xref_roots,
                 xref_validator,
                 resolve_safe_xref_dxf_path,
+                max_xref_entities=max_xref_entities,
                 prefix=chain_k,
                 visited=vis | {xr_cand},
                 depth=depth + 1,
@@ -1758,10 +1794,8 @@ def _populate_transitive_xref_digests_and_specs(
     cur_dxf: Path,
     cur_sha: str,
     active_cache: SceneCache | None,
-    allowed_xref_roots: tuple[Path, ...],
-    xref_validator: Callable[[Path], Any] | None,
-    resolve_safe_xref_dxf_path: Any,
-    read_dxf_readonly_cached: Any,
+    resolve_xref: Callable[[str, Path], Path | None],
+    load_xref: Callable[[Path], tuple[str, Any]],
     digest_out: dict[str, str],
     *,
     extra_raw_specs: set[str] | None = None,
@@ -1782,30 +1816,19 @@ def _populate_transitive_xref_digests_and_specs(
         return
     vis = visited if visited is not None else frozenset({cur_dxf})
     for xr_raw in direct_sorted:
-        chain_k = f"{prefix}>{xr_raw}" if prefix else xr_raw
-        xr_cand = resolve_safe_xref_dxf_path(xr_raw, cur_dxf, allowed_xref_roots)
-        if xr_cand is not None and xr_cand not in vis and depth_guard_ok(cur_dxf, xr_cand):
-            _validate_xref_safety(xr_cand, xref_validator=xref_validator)
-            try:
-                xr_sha = sha256_file(xr_cand)
-            except Exception:
-                digest_out[chain_k] = "<unreadable>"
-                continue
+        xr_cand = resolve_xref(xr_raw, cur_dxf)
+        chain_k = _xref_chain_key(prefix, xr_raw, xr_cand)
+        if xr_cand is not None and xr_cand not in vis and xr_cand != cur_dxf:
+            xr_sha, child_doc = load_xref(xr_cand)
             digest_out[chain_k] = xr_sha
-            try:
-                child_doc = _read_xref_doc_by_sha(xr_cand, xr_sha, read_dxf_readonly_cached)
-            except Exception:
-                child_doc = None
             if child_doc is not None:
                 _populate_transitive_xref_digests_and_specs(
                     child_doc,
                     xr_cand,
                     xr_sha,
                     active_cache,
-                    allowed_xref_roots,
-                    xref_validator,
-                    resolve_safe_xref_dxf_path,
-                    read_dxf_readonly_cached,
+                    resolve_xref,
+                    load_xref,
                     digest_out,
                     prefix=chain_k,
                     visited=vis | {xr_cand},
@@ -1821,10 +1844,12 @@ def extract_dxf_vector_scene(
     dxf_path: Path,
     *,
     sha256: str | None = None,
+    _verified_sha256: str | None = None,
     layout_name: str | None = None,
     allowed_xref_roots: tuple[Path, ...] = (),
     primitive_limit: int = _SCENE_PRIMITIVE_LIMIT,
     xref_validator: Callable[[Path], Any] | None = None,
+    max_xref_entities: int = DEFAULT_MAX_DXF_ENTITIES,
     plot_only: bool = False,
     doc: Any | None = None,
     encoding: Literal["object", "columnar"] = "object",
@@ -1838,6 +1863,7 @@ def extract_dxf_vector_scene(
         raise ValueError(f"Unsupported vector scene encoding: {encoding!r}")
     from cad_skill_core.dxf_safety import read_dxf_readonly_cached
     from cad_skill_core.revision.dwg_ecosystem import (
+        _lookup_xref_from_resolved_host,
         extract_paperspace_viewports,
         is_dynamic_block_insert,
         is_xref_insert,
@@ -1846,7 +1872,14 @@ def extract_dxf_vector_scene(
     )
 
     resolved = Path(dxf_path).resolve(strict=True)
-    file_sha = sha256 or (sha256_file(resolved) if doc is None else "")
+    # A caller's expected digest is not evidence of current file contents.
+    # Only the HTTP reader can reuse the digest it just checked in this request.
+    file_sha = (sha256 or "").strip().lower()
+    if doc is None:
+        current_sha = _verified_sha256 or sha256_file(resolved)
+        if file_sha and current_sha != file_sha:
+            raise ValueError("DXF changed since the supplied SHA-256 was calculated")
+        file_sha = current_sha
     req_layout_norm = (layout_name or "Model").strip() or "Model"
     eff_plot_style_key = f"{plot_style or 'default'}|plot_only" if plot_only else str(plot_style or "default")
     active_cache = scene_cache if scene_cache is not None else DEFAULT_SCENE_CACHE
@@ -1864,7 +1897,8 @@ def extract_dxf_vector_scene(
             active_cache,
             allowed_xref_roots,
             xref_validator,
-            resolve_safe_xref_dxf_path,
+            _lookup_xref_from_resolved_host,
+            max_xref_entities=max_xref_entities,
         )
         if xref_digests_pre is not None:
             cached_hit = active_cache.get(
@@ -1877,7 +1911,7 @@ def extract_dxf_vector_scene(
         else:
             active_cache.record_miss()
 
-    doc = doc if doc is not None else read_dxf_readonly_cached(resolved)
+    doc = doc if doc is not None else read_dxf_readonly_cached(resolved, _expected_sha256=file_sha)
     doc_insunits = int(doc.header.get("$INSUNITS", 4))
     min_text_h = _min_text_height_for_units(doc_insunits)
     msp = doc.modelspace()
@@ -2026,6 +2060,48 @@ def extract_dxf_vector_scene(
             meta_entry["dimtype"] = int(ent.dxf.get("dimtype", 0))
         return meta_entry
 
+    # A render and the scene key must describe the same snapshot. Bind only
+    # within this call. A new request always resolves and checks files anew.
+    mounts: dict[tuple[Path, str], Path | None] = {}
+    observed: dict[Path, str] = {}
+    xref_prefixes: dict[Path, str] = {}
+    prefix_counts: dict[str, int] = {}
+
+    def xref_layer_prefix(path: Path) -> str:
+        # Repeated inserts share their source layers. Distinct files with the
+        # same stem must retain their own colours, lineweights and plot flags.
+        if path not in xref_prefixes:
+            base = f"XREF|{path.stem}"
+            key = base.casefold()
+            prefix = base
+            number = prefix_counts.get(key, 0)
+            while prefix.casefold() in prefix_counts:
+                number += 1
+                prefix = f"{base} ({number})"
+            prefix_counts[key] = max(1, number)
+            prefix_counts[prefix.casefold()] = 1
+            xref_prefixes[path] = prefix
+        return xref_prefixes[path]
+
+    def resolve_xref(raw: str, host: Path) -> Path | None:
+        key = (host, raw)
+        if key not in mounts:
+            mounts[key] = resolve_safe_xref_dxf_path(raw, host, allowed_xref_roots)
+        return mounts[key]
+
+    @lru_cache(maxsize=32)
+    def load_xref(path: Path) -> tuple[str, Any]:
+        digest, data = _checked_xref_snapshot(
+            path, xref_validator, active_cache if cacheable else None, max_entities=max_xref_entities,
+        )
+        # A drawing with more than 32 mounts can evict and reload a snapshot.
+        if observed.setdefault(path, digest) != digest:
+            raise ValueError(f"XREF changed during preview: {path.name}")
+        try:
+            return digest, _read_xref_doc_by_sha(digest, data)
+        except Exception:
+            return digest, None
+
     def _expand_xref_insert_recursive(
         cur_doc_x: Any,
         cur_host_path: Path,
@@ -2049,15 +2125,10 @@ def extract_dxf_vector_scene(
             or (parent_vis_fn is not None and not parent_vis_fn(parent_layer))
         ):
             return False, None
-        xr_file = resolve_safe_xref_dxf_path(xr_raw_path, cur_host_path, allowed_xref_roots)
-        if xr_file is None or xr_file in visited_files or not depth_guard_ok(cur_host_path, xr_file):
+        xr_file = resolve_xref(xr_raw_path, cur_host_path)
+        if xr_file is None or xr_file in visited_files or xr_file == cur_host_path:
             return False, None
-        _validate_xref_safety(xr_file, xref_validator=xref_validator)
-        try:
-            xr_sha = sha256_file(xr_file)
-            xr_doc = _read_xref_doc_by_sha(xr_file, xr_sha, read_dxf_readonly_cached)
-        except Exception:
-            return False, None
+        _, xr_doc = load_xref(xr_file)
         if xr_doc is None:
             return False, None
 
@@ -2086,7 +2157,7 @@ def extract_dxf_vector_scene(
             return xr_plot_ci.get(base_ln.casefold(), True)
 
         xr_min_text_h = _min_text_height_for_units(int(xr_doc.header.get("$INSUNITS", doc_insunits)))
-        xr_prefix = f"XREF|{xr_file.stem}"
+        xr_prefix = xref_layer_prefix(xr_file)
         for xlyr in xr_doc.layers:
             xln = str(xlyr.dxf.name)
             full_xln = f"{xr_prefix}|{xln}"
@@ -2237,7 +2308,7 @@ def extract_dxf_vector_scene(
             if is_xr_e:
                 if xr_path_e:
                     host_xref_raw_paths.add(str(xr_path_e))
-                res_xr_e = resolve_safe_xref_dxf_path(xr_path_e, resolved, allowed_xref_roots)
+                res_xr_e = resolve_xref(xr_path_e, resolved) if xr_path_e else None
                 eco_xref_items.append(
                     {
                         "handle": root_handle,
@@ -2626,10 +2697,8 @@ def extract_dxf_vector_scene(
             resolved,
             resolved_sha,
             active_cache,
-            allowed_xref_roots,
-            xref_validator,
-            resolve_safe_xref_dxf_path,
-            read_dxf_readonly_cached,
+            resolve_xref,
+            load_xref,
             xref_digest_map,
             extra_raw_specs=host_xref_raw_paths,
         )
@@ -2654,9 +2723,11 @@ def try_get_cached_dxf_vector_scene_json(
     dxf_path: Path,
     *,
     sha256: str | None = None,
+    _verified_sha256: str | None = None,
     layout_name: str | None = None,
     allowed_xref_roots: tuple[Path, ...] = (),
     xref_validator: Callable[[Path], Any] | None = None,
+    max_xref_entities: int = DEFAULT_MAX_DXF_ENTITIES,
     encoding: Literal["object", "columnar"] = "object",
     plot_style: str = "default",
     scene_cache: SceneCache | None = None,
@@ -2664,10 +2735,12 @@ def try_get_cached_dxf_vector_scene_json(
     """Fast composite-XREF content-addressed hot-hit lookup returning pre-serialized JSON string (`< 0.3 ms`)."""
     if encoding not in {"object", "columnar"}:
         raise ValueError(f"Unsupported vector scene encoding: {encoding!r}")
-    from cad_skill_core.revision.dwg_ecosystem import resolve_safe_xref_dxf_path
+    from cad_skill_core.revision.dwg_ecosystem import _lookup_xref_from_resolved_host
 
     resolved = Path(dxf_path).resolve(strict=True)
-    file_sha = sha256 or sha256_file(resolved)
+    file_sha = _verified_sha256 or sha256_file(resolved)
+    if sha256 and sha256.strip().lower() != file_sha:
+        return None
     active_cache = scene_cache if scene_cache is not None else DEFAULT_SCENE_CACHE
     xref_digests_pre = _resolve_transitive_xref_digests_from_cache(
         resolved,
@@ -2675,7 +2748,8 @@ def try_get_cached_dxf_vector_scene_json(
         active_cache,
         allowed_xref_roots,
         xref_validator,
-        resolve_safe_xref_dxf_path,
+        _lookup_xref_from_resolved_host,
+        max_xref_entities=max_xref_entities,
     )
     if xref_digests_pre is None:
         return None

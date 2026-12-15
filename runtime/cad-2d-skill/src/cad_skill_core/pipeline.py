@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
-import ctypes
 from contextlib import ExitStack
 import hashlib
 from io import BytesIO, StringIO
@@ -26,10 +25,13 @@ from cad_skill_core.autocad.executor import (
     _PublishedFile,
     _FileIdentity,
     _capture_file_identity,
+    _delete_owned_file_by_handle,
+    _delete_temporary_by_handle,
     _file_identity_from_handle,
     _hold_output_directory,
     _open_windows_handle,
-    _set_delete_disposition,
+    _publish_staged_file,
+    _sha256_windows_handle,
 )
 from cad_skill_core.documents.extract import extract_sources
 from cad_skill_core.fonts import (
@@ -1337,7 +1339,7 @@ def _publish_validated_artifact(
             artifact.sha256,
         )
         try:
-            os.link(temporary, destination)
+            temporary = _publish_staged_file(temporary, publication)
         except FileExistsError as error:
             raise _PublicationStepError(
                 f"output competitor appeared during atomic publication: {destination.name}"
@@ -1367,7 +1369,10 @@ def _publish_validated_artifact(
     finally:
         if temporary is not None:
             try:
-                temporary.unlink()
+                if os.name == "nt" and publication is not None:
+                    _delete_temporary_by_handle(temporary, publication.identity, publication.sha256)
+                else:
+                    temporary.unlink()
             except OSError:
                 pass
 
@@ -1403,55 +1408,7 @@ def _delete_owned_publication(publication: _PublishedFile) -> str:
             return "owned-retained"
         return "deleted"
 
-    try:
-        with _open_windows_handle(
-            publication.path,
-            0x80000000 | 0x00010000 | 0x00000080,
-            share_mode=0x00000001,
-        ) as handle:
-            if _file_identity_from_handle(handle) != publication.identity:
-                return "not-owned"
-            if _sha256_windows_handle(handle) != publication.sha256:
-                return "not-owned"
-            try:
-                _set_delete_disposition(handle)
-            except OSError:
-                return "owned-retained"
-            return "deleted"
-    except OSError:
-        return "unverified"
-
-
-def _sha256_windows_handle(handle: int) -> str:
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    set_pointer = kernel32.SetFilePointerEx
-    set_pointer.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_longlong,
-        ctypes.POINTER(ctypes.c_longlong),
-        ctypes.c_uint32,
-    ]
-    set_pointer.restype = ctypes.c_int
-    if not set_pointer(handle, 0, None, 0):
-        raise OSError(ctypes.get_last_error(), "SetFilePointerEx failed")
-    read_file = kernel32.ReadFile
-    read_file.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.c_uint32,
-        ctypes.POINTER(ctypes.c_uint32),
-        ctypes.c_void_p,
-    ]
-    read_file.restype = ctypes.c_int
-    digest = hashlib.sha256()
-    buffer = ctypes.create_string_buffer(1024 * 1024)
-    while True:
-        count = ctypes.c_uint32()
-        if not read_file(handle, buffer, len(buffer), ctypes.byref(count), None):
-            raise OSError(ctypes.get_last_error(), "ReadFile failed")
-        if count.value == 0:
-            return digest.hexdigest()
-        digest.update(buffer.raw[: count.value])
+    return _delete_owned_file_by_handle(publication)
 
 
 def _source_identity(stream) -> _SourceIdentity:

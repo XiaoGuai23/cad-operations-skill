@@ -56,7 +56,10 @@ exclude = ["*.__pycache__"]
 where = ["src"]
 
 [tool.setuptools.exclude-package-data]
-"*" = ["*.pyc", "*.pyo", "__pycache__/*", "**/__pycache__/*"]
+"*" = [
+  "*.pyc", "*.pyo", "__pycache__/*", "**/__pycache__/*",
+  "*.cpp", "*.pyd", "*.so", "**/*.cpp", "**/*.pyd", "**/*.so",
+]
 
 [tool.setuptools.package-data]
 cad_skill_core = [
