@@ -435,6 +435,10 @@ cad-skill generate-wwtp --spec examples/wwtp_hydraulic_spec.json --out output/ww
 python examples/public-regressions/build_and_verify_cases.py --verify-only
 ```
 
+**可选的电气单线图 C++17 加速**
+
+默认安装纯 Python 版本，无需编译器。若要从源码或源码发行包编译两个加速模块，请先安装 Python 开发头文件和 C++17 编译器（Windows 可用 MSVC Build Tools）。macOS 或 Linux 下运行 `CAD_SKILL_BUILD_SLD=1 python -m pip install --no-cache-dir .`。在 PowerShell 中先设置 `$env:CAD_SKILL_BUILD_SLD = "1"`，运行 `python -m pip install --no-cache-dir .`，再执行 `Remove-Item Env:CAD_SKILL_BUILD_SLD`。仓库根目录与 `runtime/cad-2d-skill` 均支持此选项。明确开启后，任一模块编译失败都会让本次安装报错。
+
 ### 启动本地 Studio
 
 ```bash

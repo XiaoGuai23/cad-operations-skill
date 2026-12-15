@@ -435,6 +435,10 @@ cad-skill generate-wwtp --spec examples/wwtp_hydraulic_spec.json --out output/ww
 python examples/public-regressions/build_and_verify_cases.py --verify-only
 ```
 
+**Optional C++17 acceleration for electrical single-line diagrams**
+
+The default wheel uses Python and requires no compiler. To build both native kernels from the source tree or source distribution, install the Python development headers and a C++17 compiler (MSVC Build Tools on Windows). Run `CAD_SKILL_BUILD_SLD=1 python -m pip install --no-cache-dir .` on macOS or Linux. In PowerShell, set `$env:CAD_SKILL_BUILD_SLD = "1"`, run `python -m pip install --no-cache-dir .`, then run `Remove-Item Env:CAD_SKILL_BUILD_SLD`. Both the repository root and `runtime/cad-2d-skill` support this option. An explicitly requested native build fails if either kernel cannot compile.
+
 ### Launch Local Studio
 
 ```bash

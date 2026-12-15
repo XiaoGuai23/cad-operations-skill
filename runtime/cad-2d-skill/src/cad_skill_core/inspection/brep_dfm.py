@@ -16,7 +16,7 @@ Provides:
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import math
 import os
 from pathlib import Path
@@ -1656,48 +1656,83 @@ def _load_fallback_mesh(step_or_shape: Any) -> Any:
     )
 
 
-def _ray_triangles_hits(
-    origin: np.ndarray,
-    direction: np.ndarray,
+def _mesh_aabb_pairs(
+    lo: np.ndarray,
+    hi: np.ndarray,
+    tri_min: np.ndarray,
+    tri_max: np.ndarray,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Yield exact inclusive ray-box overlaps in bounded 2D or 3D blocks."""
+    if not len(lo) or not len(tri_min):
+        return
+    # Sort nearby rays together so entire strips of triangles can be excluded
+    # before broadcasting. A ray belongs to exactly one block, even at a seam.
+    axis = int(np.ptp(lo, axis=0).argmax())
+    order = np.argsort(lo[:, axis])
+    for start in range(0, len(order), 128):
+        block = order[start:start + 128]
+        left = lo[block[0], axis]
+        right = hi[block, axis].max()
+        ids = np.flatnonzero((tri_max[:, axis] >= left) & (tri_min[:, axis] <= right))
+        if not ids.size:
+            continue
+        t_lo = np.ascontiguousarray(tri_min[ids].T)
+        t_hi = np.ascontiguousarray(tri_max[ids].T)
+        chunk = max(1, 65536 // ids.size)
+        for offset in range(0, len(block), chunk):
+            rays = block[offset:offset + chunk]
+            lower, upper = lo[rays], hi[rays]
+            overlaps = (t_hi[0] >= lower[:, 0, None]) & (t_lo[0] <= upper[:, 0, None])
+            for k in range(1, lo.shape[1]):
+                overlaps &= (t_hi[k] >= lower[:, k, None]) & (t_lo[k] <= upper[:, k, None])
+            ri, ti = np.nonzero(overlaps)
+            if ri.size:
+                yield rays[ri], ids[ti]
+
+
+def _first_mesh_ray_hits(
+    origins: np.ndarray,
+    directions: np.ndarray,
     v0: np.ndarray,
     e1: np.ndarray,
     e2: np.ndarray,
+    tri_min: np.ndarray,
+    tri_max: np.ndarray,
     *,
+    ray_cap: float,
     t_min: float = 1e-3,
 ) -> np.ndarray:
-    """Vectorized Möller–Trumbore ray-triangle intersection returning sorted positive hit distances `t > t_min`."""
-    h = np.cross(direction[None, :], e2)
-    a = np.einsum("ij,ij->i", e1, h)
-    valid = np.abs(a) > 1e-10
-    if not np.any(valid):
-        return np.empty(0, dtype=np.float64)
-    idx = np.flatnonzero(valid)
-    f = 1.0 / a[idx]
-    s = origin[None, :] - v0[idx]
-    u = f * np.einsum("ij,ij->i", s, h[idx])
-    u_ok = (u >= -1e-5) & (u <= 1.0 + 1e-5)
-    if not np.any(u_ok):
-        return np.empty(0, dtype=np.float64)
-    idx = idx[u_ok]
-    f = f[u_ok]
-    s = s[u_ok]
-    u = u[u_ok]
-    q = np.cross(s, e1[idx])
-    v = f * np.einsum("j,ij->i", direction, q)
-    v_ok = (v >= -1e-5) & (u + v <= 1.0 + 1e-5)
-    if not np.any(v_ok):
-        return np.empty(0, dtype=np.float64)
-    idx = idx[v_ok]
-    f = f[v_ok]
-    q = q[v_ok]
-    t = f * np.einsum("ij,ij->i", e2[idx], q)
-    t = t[t > t_min]
-    if t.size <= 1:
-        return t
-    t_sorted = np.sort(t)
-    # Deduplicate shared-edge double hits within 1e-4 mm
-    keep = np.concatenate(([True], np.diff(t_sorted) > 1e-4))
-    return t_sorted[keep]
+    """Nearest positive Möller–Trumbore hit per sample, or infinity for a miss."""
+    first = np.full(len(origins), np.inf)
+    ends = origins + ray_cap * directions
+    lo = np.minimum(origins, ends) - 1e-3
+    hi = np.maximum(origins, ends) + 1e-3
+    # Bound the broadcast mask and gather only overlapping ray/triangle pairs.
+    # The cap limits candidate boxes, not distances on a slanted triangle.
+    for ri, ti in _mesh_aabb_pairs(lo, hi, tri_min, tri_max):
+        h = np.cross(directions[ri], e2[ti])
+        a = np.einsum("ij,ij->i", e1[ti], h)
+        valid = np.abs(a) > 1e-10
+        if not valid.any():
+            continue
+        ri, ti = ri[valid], ti[valid]
+        f = 1.0 / a[valid]
+        s = origins[ri] - v0[ti]
+        u = f * np.einsum("ij,ij->i", s, h[valid])
+        u_ok = (u >= -1e-5) & (u <= 1.0 + 1e-5)
+        if not u_ok.any():
+            continue
+        ri, ti, f = ri[u_ok], ti[u_ok], f[u_ok]
+        q = np.cross(s[u_ok], e1[ti])
+        v = f * np.einsum("ij,ij->i", directions[ri], q)
+        v_ok = (v >= -1e-5) & (u[u_ok] + v <= 1.0 + 1e-5)
+        if not v_ok.any():
+            continue
+        t = f[v_ok] * np.einsum("ij,ij->i", e2[ti[v_ok]], q[v_ok])
+        # Shared-edge double hits cannot change the first sorted distance.
+        forward = t > t_min
+        np.minimum.at(first, ri[v_ok][forward], t[forward])
+    return first
 
 
 def _fit_circle_2d_kasa(pts_2d: np.ndarray) -> tuple[float, float, float, float] | None:
@@ -1752,12 +1787,14 @@ def _analyze_with_mesh_fallback(
 
     # Group coplanar patches & detect cylindrical strips perpendicular to principal axes (tool_axis, X, Y, Z)
     plane_patches: dict[tuple[int, int, int, int], list[int]] = defaultdict(list)
+    normal_keys = np.rint(fnorms * 50.0).astype(np.int32).tolist()
     for ti in range(faces.shape[0]):
         if areas[ti] <= 1e-8:
             continue
         n = fnorms[ti]
         d = float(np.dot(n, t_centers[ti]))
-        key = (int(round(n[0] * 50)), int(round(n[1] * 50)), int(round(n[2] * 50)), int(round(d * 20)))
+        nx, ny, nz = normal_keys[ti]
+        key = (nx, ny, nz, round(d * 20))
         plane_patches[key].append(ti)
 
     # Detect concave cylindrical features along candidate axes (tool_axis and cardinal X, Y, Z)
@@ -1773,8 +1810,9 @@ def _analyze_with_mesh_fallback(
 
     # Build undirected edge -> triangle adjacency to identify connected lateral strips
     edge_tris: dict[tuple[int, int], list[int]] = defaultdict(list)
-    for ti, (ia, ib, ic) in enumerate(faces):
-        for u_v, v_v in ((int(ia), int(ib)), (int(ib), int(ic)), (int(ic), int(ia))):
+    face_ids = faces.tolist()
+    for ti, (ia, ib, ic) in enumerate(face_ids):
+        for u_v, v_v in ((ia, ib), (ib, ic), (ic, ia)):
             ek = (u_v, v_v) if u_v < v_v else (v_v, u_v)
             edge_tris[ek].append(ti)
 
@@ -1798,7 +1836,7 @@ def _analyze_with_mesh_fallback(
             while stack:
                 cur = stack.pop()
                 comp.append(cur)
-                ia, ib, ic = (int(x) for x in faces[cur])
+                ia, ib, ic = face_ids[cur]
                 for u_v, v_v in ((ia, ib), (ib, ic), (ic, ia)):
                     ek = (u_v, v_v) if u_v < v_v else (v_v, u_v)
                     for nb in edge_tris[ek]:
@@ -1917,77 +1955,50 @@ def _analyze_with_mesh_fallback(
 
     # Evaluate wall thickness & blind-hole floor thickness via inward solid ray casting (`-fnorm`)
     # Representative samples per planar patch + per cylindrical hole
-    sample_items: list[tuple[np.ndarray, np.ndarray, bool, dict[str, Any] | None, tuple[float, ...]]] = []
+    sample_items: list[tuple[np.ndarray, np.ndarray, dict[str, Any] | None, list[int]]] = []
     for _, p_tris in plane_patches.items():
-        is_fl = any(ti in blind_floor_tris for ti in p_tris)
         hc_fl = next((blind_floor_tris[ti] for ti in p_tris if ti in blind_floor_tris), None)
-        p_pts = verts[np.unique(faces[p_tris].ravel())]
-        pb = (
-            float(p_pts[:, 0].min()),
-            float(p_pts[:, 1].min()),
-            float(p_pts[:, 2].min()),
-            float(p_pts[:, 0].max()),
-            float(p_pts[:, 1].max()),
-            float(p_pts[:, 2].max()),
-        )
         # Pick up to 4 well-spaced triangles in patch
         step_k = max(1, len(p_tris) // 4)
         for ti in p_tris[::step_k][:4]:
-            sample_items.append((t_centers[ti], fnorms[ti], is_fl, hc_fl, pb))
+            sample_items.append((t_centers[ti], fnorms[ti], hc_fl, p_tris))
     for hc in true_holes:
         t_list = hc["tri_indices"]
-        p_pts = verts[np.unique(faces[t_list].ravel())]
-        pb = (
-            float(p_pts[:, 0].min()),
-            float(p_pts[:, 1].min()),
-            float(p_pts[:, 2].min()),
-            float(p_pts[:, 0].max()),
-            float(p_pts[:, 1].max()),
-            float(p_pts[:, 2].max()),
-        )
         step_k = max(1, len(t_list) // 8)
         for ti in t_list[::step_k][:8]:
-            sample_items.append((t_centers[ti], fnorms[ti], False, None, pb))
+            sample_items.append((t_centers[ti], fnorms[ti], None, t_list))
 
     best_floor_hit: tuple[float, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]] | None = None
-    best_wall_hit: tuple[float, np.ndarray, np.ndarray, np.ndarray, tuple[float, ...]] | None = None
+    best_wall_hit: tuple[float, np.ndarray, np.ndarray, np.ndarray, list[int]] | None = None
 
     tri_min_3d = tris.min(axis=1)
     tri_max_3d = tris.max(axis=1)
     mesh_ray_cap = max(float(min_wall_mm), float(min_floor_mm)) * 4.0 + 2.0
 
-    for sp, sn, is_fl, hc_fl, pb in sample_items:
-        inward_dir = -sn
-        p_start = sp + 1e-4 * inward_dir
-        p_end = p_start + mesh_ray_cap * inward_dir
-        seg_lo = np.minimum(p_start, p_end) - 1e-3
-        seg_hi = np.maximum(p_start, p_end) + 1e-3
-        cand_t = (
-            (tri_max_3d[:, 0] >= seg_lo[0])
-            & (tri_min_3d[:, 0] <= seg_hi[0])
-            & (tri_max_3d[:, 1] >= seg_lo[1])
-            & (tri_min_3d[:, 1] <= seg_hi[1])
-            & (tri_max_3d[:, 2] >= seg_lo[2])
-            & (tri_min_3d[:, 2] <= seg_hi[2])
-        )
-        if not cand_t.any():
-            continue
-        hits = _ray_triangles_hits(p_start, inward_dir, v0[cand_t], e1[cand_t], e2[cand_t], t_min=1e-3)
-        if hits.size == 0:
-            continue
-        dist = float(hits[0]) + 1e-4
-        p_opp = sp + dist * inward_dir
-        if is_fl and hc_fl is not None:
+    sample_pts = np.asarray([item[0] for item in sample_items]).reshape(-1, 3)
+    inward = -np.asarray([item[1] for item in sample_items]).reshape(-1, 3)
+    first_hits = _first_mesh_ray_hits(
+        sample_pts + 1e-4 * inward, inward, v0, e1, e2, tri_min_3d, tri_max_3d, ray_cap=mesh_ray_cap
+    )
+    # Preserve sample order when multiple witnesses have identical thickness.
+    for idx in np.flatnonzero(np.isfinite(first_hits)):
+        sp, sn, hc_fl, patch_indices = sample_items[idx]
+        dist = float(first_hits[idx]) + 1e-4
+        p_opp = sp + dist * inward[idx]
+        if hc_fl is not None:
             measured_floors.append(dist)
             if dist < min_floor_mm - 1e-4 and (best_floor_hit is None or dist < best_floor_hit[0]):
                 best_floor_hit = (dist, sp, p_opp, sn, hc_fl)
         else:
             measured_walls.append(dist)
             if dist < min_wall_mm - 1e-4 and (best_wall_hit is None or dist < best_wall_hit[0]):
-                best_wall_hit = (dist, sp, p_opp, sn, pb)
+                best_wall_hit = (dist, sp, p_opp, sn, patch_indices)
 
     if best_wall_hit is not None:
-        w_dist, p1, p2, n1, pb = best_wall_hit
+        w_dist, p1, p2, n1, patch_indices = best_wall_hit
+        # Only the governing wall needs a patch bounding box for remediation.
+        p_pts = verts[np.unique(faces[patch_indices].ravel())]
+        pb = [*p_pts.min(axis=0), *p_pts.max(axis=0)]
         delta = round(min_wall_mm - w_dist + 0.25, 4)
         violations.append(
             {
@@ -2187,20 +2198,12 @@ def _analyze_with_mesh_fallback(
                 inv_det_2d = 1.0 / det_2d[det_ok]
                 tu_min, tu_max = tu_min[det_ok], tu_max[det_ok]
                 tv_min, tv_max = tv_min[det_ok], tv_max[det_ok]
-                chunk_r = max(1, 65536 // max(int(au.size), 1))
-                for r0 in range(0, valid_t_idx.size, chunk_r):
-                    r1 = min(int(valid_t_idx.size), r0 + chunk_r)
-                    cand_uv = (
-                        (pu[r0:r1, None] >= tu_min[None, :] - 1e-5)
-                        & (pu[r0:r1, None] <= tu_max[None, :] + 1e-5)
-                        & (pv[r0:r1, None] >= tv_min[None, :] - 1e-5)
-                        & (pv[r0:r1, None] <= tv_max[None, :] + 1e-5)
-                    )
-                    ri, tj = np.nonzero(cand_uv)
-                    if ri.size == 0:
-                        continue
-                    du = pu[r0 + ri] - au[tj]
-                    dv = pv[r0 + ri] - av[tj]
+                uv = np.column_stack((pu, pv))
+                lower = np.column_stack((tu_min, tv_min)) - 1e-5
+                upper = np.column_stack((tu_max, tv_max)) + 1e-5
+                for ri, tj in _mesh_aabb_pairs(uv, uv, lower, upper):
+                    du = pu[ri] - au[tj]
+                    dv = pv[ri] - av[tj]
                     id_j = inv_det_2d[tj]
                     bu = (du * e2v[tj] - dv * e2u[tj]) * id_j
                     bv = (e1u[tj] * dv - e1v[tj] * du) * id_j
@@ -2210,11 +2213,11 @@ def _analyze_with_mesh_fallback(
                     ri_h = ri[in_tri]
                     tj_h = tj[in_tri]
                     w_hit = aw[tj_h] + bu[in_tri] * e1w[tj_h] + bv[in_tri] * e2w[tj_h]
-                    dw = w_hit - pw[r0 + ri_h]
+                    dw = w_hit - pw[ri_h]
                     if np.any(dw > 1e-3):
-                        occl_pos[r0 + ri_h[dw > 1e-3]] = True
+                        occl_pos[ri_h[dw > 1e-3]] = True
                     if np.any(dw < -1e-3):
-                        occl_neg[r0 + ri_h[dw < -1e-3]] = True
+                        occl_neg[ri_h[dw < -1e-3]] = True
 
         acc_pos_all = (dot_tool >= -1e-3) & (~occl_pos)
         acc_neg_all = (-dot_tool >= -1e-3) & (~occl_neg)

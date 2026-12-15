@@ -67,6 +67,9 @@ cad_skill_core = [
   "web_assets/templates/**/*",
 ]
 
+[tool.setuptools.exclude-package-data]
+"*" = ["*.cpp", "*.pyd", "*.so", "**/*.cpp", "**/*.pyd", "**/*.so"]
+
 [tool.pytest.ini_options]
 pythonpath = ["runtime/cad-2d-skill/src", "runtime/cad-2d-skill"]
 testpaths = ["runtime/cad-2d-skill/tests"]

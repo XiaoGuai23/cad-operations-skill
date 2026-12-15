@@ -17,6 +17,7 @@ import time
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache
@@ -3615,6 +3616,117 @@ def _stamp_fault_badges_on_diagram(
         )
 
 
+@dataclass
+class _SheetBody:
+    """One private, verified layout. Never hand its mutable objects to callers."""
+
+    spec: str
+    drawing: Diagram
+    layers: tuple[str, ...] = field(init=False)
+    flat_basis: bool = field(init=False)
+    encoded: Optional[Tuple[str, int, bool, Tuple[str, ...], bytes]] = None
+
+    def __post_init__(self) -> None:
+        self.layers = tuple(dict.fromkeys(e.data["layer"] for e in self.drawing.entities))
+        self.flat_basis = all(
+            type(value) in (str, int, bool, float) or value is None
+            for stage in self.drawing.stages for value in stage["basis"].values()
+        )
+
+    def instantiate(self, spec: Dict[str, Any]) -> Diagram:
+        src = self.drawing
+        result = Diagram(src.width, src.height)
+        result.layers = deepcopy(src.layers)
+        result.layout_plan = deepcopy(src.layout_plan)
+        # Entity data in the generator consists only of immutable scalar values.
+        # Preserve gaps between recorded stages and time the work performed now.
+        offset = 0
+        for stage in src.stages:
+            started = time.perf_counter()
+            end = stage["end"]
+            result.entities.extend([Entity(e.kind, e.data.copy()) for e in src.entities[offset:end]])
+            rec = stage.copy()
+            rec["basis"] = stage["basis"].copy() if self.flat_basis else deepcopy(stage["basis"])
+            rec["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 3)
+            result.stages.append(rec)
+            offset = end
+        result.entities.extend([Entity(e.kind, e.data.copy()) for e in src.entities[offset:]])
+        _draw_title_stage(result, spec)
+        return result
+
+    def matches(self, entities: List[Entity], title_indices: set[int]) -> bool:
+        # Compare the actual editable data on every export. Identity is stricter
+        # than float equality (notably for signed zero) and avoids lossy hashes.
+        original = self.drawing.entities
+        if len(entities) < len(original) or (title_indices and min(title_indices) < len(original)):
+            return False
+        for e, ref in zip(entities, original):
+            a, b = e.data, ref.data
+            if e.kind is not ref.kind or type(a) is not dict or len(a) != len(b):
+                return False
+            if e.kind == "line":
+                if (
+                    a.get("x1") is not b["x1"] or a.get("y1") is not b["y1"]
+                    or a.get("x2") is not b["x2"] or a.get("y2") is not b["y2"]
+                    or a.get("layer") is not b["layer"]
+                ):
+                    return False
+            else:
+                for k, v in b.items():
+                    if a.get(k) is not v:
+                        return False
+        return True
+
+
+_last_sheet: Optional[_SheetBody] = None
+
+
+def _plain_json(value: Any) -> bool:
+    if type(value) is dict:
+        return all(type(k) is str and _plain_json(v) for k, v in value.items())
+    if type(value) is list:
+        return all(_plain_json(v) for v in value)
+    return value is None or type(value) in (bool, str, float, int)
+
+
+def _large_sheet(spec: Dict[str, Any]) -> Optional[Diagram]:
+    # Title-block geometry is determined by sheet dimensions. Its content
+    # does not participate in layout constraints and is always drawn afresh.
+    global _last_sheet
+    body = {k: v for k, v in spec.items() if k not in ("title", "title_block")}
+    try:
+        if not _plain_json(body):
+            return None
+        key = json.dumps(body, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    except (ValueError, RecursionError):
+        return None
+    if len(key) > 512_000:
+        return None
+    sheet = _last_sheet
+    if sheet is None or sheet.spec != key:
+        # Solve from an isolated snapshot. Publish only after successful layout.
+        _, drawing = _solve_sld_layout_plan_with_diagram(json.loads(key))
+        if not drawing.stages or drawing.stages[-1]["key"] != "title-block":
+            return None
+        title = drawing.stages.pop()
+        del drawing.entities[title["start"]:]
+        sheet = _SheetBody(key, drawing)
+        if len(drawing.entities) <= 100_000:
+            _last_sheet = sheet
+    return sheet.instantiate(spec)
+
+
+def _draw_title_stage(d: Diagram, spec_dict: Dict[str, Any]) -> None:
+    tb = spec_dict.get("title_block") or {}
+    with d.stage(
+        "title-block",
+        "标题栏",
+        group="图纸",
+        basis={"图名": spec_dict.get("title") or tb.get("title") or "电气主接线图", "图号": tb.get("图号", "")},
+    ):
+        draw_title_block(d, spec_dict)
+
+
 def draw_diagram(
     spec: Mapping[str, Any],
     *,
@@ -3631,6 +3743,11 @@ def draw_diagram(
     if gc_was_on:
         gc.disable()
     try:
+        if (stage_listener is None and layout_plan is None and not eff_auto_size
+                and 128 <= sum(len(level["feeders"]) for level in levels) <= 3000):
+            drawing = _large_sheet(spec_dict)
+            if drawing is not None:
+                return drawing
         return _draw_diagram_impl(
             spec_dict,
             levels,
@@ -3747,14 +3864,7 @@ def _draw_diagram_impl(
                 ):
                     draw_horizontal_feeder(d, x, top - i * step, lab, direction="left", s=s_lvb_use)
     _draw_bus_captions(d, bus_labels)
-    tb = spec_dict.get("title_block") or {}
-    with d.stage(
-        "title-block",
-        "标题栏",
-        group="图纸",
-        basis={"图名": spec_dict.get("title") or tb.get("title") or "电气主接线图", "图号": tb.get("图号", "")},
-    ):
-        draw_title_block(d, spec_dict)
+    _draw_title_stage(d, spec_dict)
 
     if fault_sizing_res is not None:
         _stamp_fault_badges_on_diagram(d, plan, fault_sizing_res)
@@ -3852,8 +3962,13 @@ def _export_dxf_impl(d: Diagram, path: Path, *, unicode_font: str | None = None)
     first_h_int = int(doc.entitydb.handles.next(), 16)
     # Reserve handles before adding any extra layers.
     doc.entitydb.handles.reset(f"{first_h_int + len(d.entities) + 4:X}")
-    for e_chk in d.entities:
-        lname = str(e_chk.data.get("layer", "0") or "0")
+    sheet = _last_sheet
+    if sheet is not None and not sheet.matches(d.entities, tb_entity_indices):
+        sheet = None
+    remaining = d.entities[len(sheet.drawing.entities):] if sheet is not None else d.entities
+    layer_names = dict.fromkeys(sheet.layers) if sheet is not None else {}
+    layer_names.update(dict.fromkeys(str(e.data.get("layer", "0") or "0") for e in remaining))
+    for lname in layer_names:
         if lname not in known_layers:
             if lname not in doc.layers:
                 doc.layers.add(lname, color=7)
@@ -3880,11 +3995,22 @@ def _export_dxf_impl(d: Diagram, path: Path, *, unicode_font: str | None = None)
     isfinite_fn = math.isfinite
     try:
         if ent_sec_marker in skel_str:
+            key = (msp_owner, first_h_int, bool(unicode_font))
+            encoded = sheet.encoded if sheet is not None else None
             handles: List[str] = []
+            prefix = b""
+            if encoded is not None and encoded[:3] == key:
+                handles = list(encoded[3])
+                prefix = encoded[4]
+            start = len(handles)
             ent_chunks: List[str] = []
             coord = _CoordinateStrings()
-            cur_h = first_h_int
-            for ent_idx, e in enumerate(d.entities):
+            cur_h = first_h_int + start
+            for ent_idx in range(start, len(d.entities)):
+                # Encode from the private body on the first pass. Concurrent
+                # edits to the public Diagram cannot poison future exports.
+                e = (sheet.drawing.entities[ent_idx] if sheet is not None
+                     and ent_idx < len(sheet.drawing.entities) else d.entities[ent_idx])
                 a = e.data
                 kind = e.kind
                 layer = str(a.get("layer", "0") or "0")
@@ -3950,12 +4076,22 @@ def _export_dxf_impl(d: Diagram, path: Path, *, unicode_font: str | None = None)
                 else:
                     handles.append("")
 
-            if ent_chunks:
+            if sheet is not None and not prefix:
+                # Only retain the invariant entity stream. Headers, layers, appids,
+                # handles for additions, title XDATA and file publication stay live.
+                n = len(sheet.drawing.entities)
+                prefix = ("\n".join(ent_chunks[:n]) + "\n").encode("utf-8")
+                del ent_chunks[:n]
+                if len(prefix) <= 16 * 1024 * 1024:
+                    sheet.encoded = (*key, tuple(handles[:n]), prefix)
+            if ent_chunks or prefix:
                 head_s, tail_s = skel_str.split(ent_sec_marker, 1)
-                full_dxf_text = "\n".join([head_s, "SECTION\n  2\nENTITIES", *ent_chunks, "  0\nENDSEC", tail_s])
+                with tmp_path.open("wb") as stream:
+                    stream.write((head_s + "\nSECTION\n  2\nENTITIES\n").encode("utf-8"))
+                    stream.write(prefix)
+                    stream.write("\n".join([*ent_chunks, "  0\nENDSEC", tail_s]).encode("utf-8"))
             else:
-                full_dxf_text = skel_str
-            tmp_path.write_bytes(full_dxf_text.encode("utf-8"))
+                tmp_path.write_bytes(skel_str.encode("utf-8"))
             os.replace(tmp_path, dest)
             return handles
 

@@ -63,6 +63,9 @@ cad_skill_core = [
   "web_assets/templates/**/*",
 ]
 
+[tool.setuptools.exclude-package-data]
+"*" = ["*.cpp", "*.pyd", "*.so", "**/*.cpp", "**/*.pyd", "**/*.so"]
+
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]
 testpaths = ["tests"]

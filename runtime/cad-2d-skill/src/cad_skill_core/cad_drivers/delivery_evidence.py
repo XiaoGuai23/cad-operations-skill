@@ -21,12 +21,13 @@ When no native CAD console is installed, returns `status="pending_confirmation"`
 
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections import Counter, OrderedDict
+from collections.abc import Iterator, Mapping, Sequence
 import copy
 from datetime import datetime, timezone
 import hashlib
 import hmac
+from io import BytesIO
 import json
 from math import hypot, isfinite
 import os
@@ -34,8 +35,9 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import re
 import shutil
 import tempfile
+from threading import Lock
 import time
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 import unicodedata
 
 import ezdxf
@@ -336,6 +338,8 @@ def _resolve_effective_page_resources(page_obj: Any, *, max_depth: int = 16) -> 
 _FAST_STATE_OP_FIND_RE = re.compile(
     rb"(?<![A-Za-z0-9_.*+-])(?:cm|CS|cs|gs|ri|RG|rg|Tf|TL|Tc|Tw|Tz|Ts|Tr|[dKkwJjMGgi])(?![A-Za-z0-9_*])"
 )
+_STATE_INITIALS = bytes(int(ch in b"cCgrRTdKkwJjMGi") for ch in range(256))
+_INLINE_INITIALS = bytes(int(ch in b"qQcT") for ch in range(256))
 _FAST_WHITE_BG_RECT_RE = re.compile(
     rb"(?<![A-Za-z0-9_.*+-])(?:1(?:\.0+)?\s+1(?:\.0+)?\s+1(?:\.0+)?\s+(rg)|1(?:\.0+)?\s+(g))\s+"
     rb"[+-]?(?:\d+\.?\d*|\.\d+)\s+[+-]?(?:\d+\.?\d*|\.\d+)\s+[+-]?(?:\d+\.?\d*|\.\d+)\s+[+-]?(?:\d+\.?\d*|\.\d+)\s+"
@@ -406,6 +410,23 @@ def _strip_rects_around_re_occurrences(cleaned: bytes, extra_ops: Counter[bytes]
     return b"".join(out_parts)
 
 
+def _state_matches(data: bytes, pattern: re.Pattern[bytes], initials: bytes) -> Iterator[re.Match[bytes]]:
+    """Skip long coordinate runs before applying the full PDF token-boundary checks."""
+    if len(data) < 16384:
+        yield from pattern.finditer(data)
+        return
+    candidates = data.translate(initials)
+    pos = candidates.find(b"\x01")
+    while pos >= 0:
+        match = pattern.match(data, pos)
+        if match is not None:
+            yield match
+            pos = match.end()
+        else:
+            pos += 1
+        pos = candidates.find(b"\x01", pos)
+
+
 def _strip_stroke_state_ops_for_numpy(cleaned: bytes, extra_ops: Counter[bytes] | None = None) -> bytes | None:
     """Strip graphics-state operators and operands in O(state_ops) without digit regex backtracking."""
     if b"re" in cleaned:
@@ -417,7 +438,7 @@ def _strip_stroke_state_ops_for_numpy(cleaned: bytes, extra_ops: Counter[bytes] 
     out_chunks: list[bytes] = []
     prev_cut = 0
     ws = b" \t\r\n\x0c\x00"
-    for m in _FAST_STATE_OP_FIND_RE.finditer(cleaned):
+    for m in _state_matches(cleaned, _FAST_STATE_OP_FIND_RE, _STATE_INITIALS):
         op = m.group(0)
         pos = m.start()
         if pos < prev_cut:
@@ -535,47 +556,35 @@ def _fast_scan_pure_vector_stream(
             extra_state_ops: Counter[bytes] = Counter()
             stripped_st = _strip_stroke_state_ops_for_numpy(cleaned, extra_state_ops)
             if stripped_st is not None and b"/" not in stripped_st:
-                if b"n" in stripped_st:
-                    _n_stripped = 0
-
-                    def _strip_beginpath_n(m_n: re.Match[bytes]) -> bytes:
-                        nonlocal _n_stripped
-                        _n_stripped += 1
-                        return m_n.group("mid") + b" "
-
-                    stripped_st = _HARMLESS_BEGINPATH_N_RE.sub(_strip_beginpath_n, stripped_st)
-                    if _n_stripped:
-                        extra_state_ops[b"n"] += _n_stripped
+                first_n = stripped_st.find(b"n")
+                if first_n >= 0:
+                    # No possible matches before the first begin-path prefix.
+                    pos = first_n
+                    while pos and stripped_st[pos - 1] in b" \t\n\r\v\fqQ":
+                        pos -= 1
+                    chunks = []
+                    cut = 0
+                    for match in _HARMLESS_BEGINPATH_N_RE.finditer(stripped_st, pos):
+                        chunks.append(stripped_st[cut : match.end() - 1])
+                        chunks.append(b" ")
+                        cut = match.end()
+                        extra_state_ops[b"n"] += 1
+                    if cut:
+                        chunks.append(stripped_st[cut:])
+                        stripped_st = b"".join(chunks)
                 op_tokens_list = stripped_st.translate(_DIGIT_TO_SPACE_TRANS).split()
-                if op_tokens_list and set(op_tokens_list).issubset(_PURE_XY_PAIR_OPS):
+                operators = Counter(op_tokens_list)
+                if operators and operators.keys() <= _PURE_XY_PAIR_OPS:
                     last_path_op = next((op for op in reversed(op_tokens_list) if op not in (b"q", b"Q")), None)
                     if last_path_op in _STROKE_COMMIT_OPS:
-                        op_cnt_np: Counter[bytes] = Counter(extra_state_ops)
-                        for _op1 in (b"m", b"l", b"c", b"v", b"y", b"h", b"S", b"s", b"F", b"q", b"Q"):
-                            _c1 = stripped_st.count(_op1)
-                            if _c1:
-                                op_cnt_np[_op1] += _c1
-                        _c_Bs = stripped_st.count(b"B*")
-                        _c_B = stripped_st.count(b"B") - _c_Bs
-                        _c_bs = stripped_st.count(b"b*")
-                        _c_b = stripped_st.count(b"b") - _c_bs
-                        _c_fs = stripped_st.count(b"f*")
-                        _c_f = stripped_st.count(b"f") - _c_fs
-                        if _c_Bs:
-                            op_cnt_np[b"B*"] += _c_Bs
-                        if _c_B:
-                            op_cnt_np[b"B"] += _c_B
-                        if _c_bs:
-                            op_cnt_np[b"b*"] += _c_bs
-                        if _c_b:
-                            op_cnt_np[b"b"] += _c_b
-                        if _c_fs:
-                            op_cnt_np[b"f*"] += _c_fs
-                        if _c_f:
-                            op_cnt_np[b"f"] += _c_f
+                        op_cnt_np = operators + extra_state_ops
                         vec_ops_np = sum(v for k, v in op_cnt_np.items() if k in _VECTOR_PATH_OPS)
                         num_only = stripped_st.translate(_ALPHA_TO_SPACE_TRANS)
-                        arr_xy = _np_vec.fromstring(num_only.decode("ascii"), dtype=_np_vec.float64, sep=" ")
+                        if len(num_only) <= 8 * 1024 * 1024:
+                            arr_xy = _np_vec.asarray(num_only.split(), dtype=_np_vec.float64)
+                        else:
+                            # Avoid a large transient list of coordinate tokens.
+                            arr_xy = _np_vec.fromstring(num_only.decode("ascii"), dtype=_np_vec.float64, sep=" ")
                         if arr_xy.size >= 2 and arr_xy.size % 2 == 0 and bool(_np_vec.isfinite(arr_xy).all()):
                             xs_np = arr_xy[0::2]
                             ys_np = arr_xy[1::2]
@@ -759,7 +768,7 @@ def _extract_inline_gstate_tokens(clean_chunk: bytes) -> list[bytes]:
     """Extract `q`, `Q`, `<6 nums> cm`, `/Name <sz> Tf`, and `<num> TL|Tc|Tw|Tz|Ts|Tr` in O(state_ops)."""
     ws = b" \t\r\n\x0c\x00"
     out: list[bytes] = []
-    for m_gs in _VEC_INLINE_GSTATE_OP_RE.finditer(clean_chunk):
+    for m_gs in _state_matches(clean_chunk, _VEC_INLINE_GSTATE_OP_RE, _INLINE_INITIALS):
         op = m_gs.group(0)
         if op == b"q" or op == b"Q":
             out.append(op)
@@ -1991,7 +2000,68 @@ def _extract_page_signature(
     }
 
 
-def _optional_raster_page_diff(pdf_a: Path, pdf_b: Path, page_count: int) -> list[dict[str, Any]] | None:
+class _PdfSnapshot(NamedTuple):
+    data: bytes
+    sha256: str
+
+    @classmethod
+    def read(cls, path: Path) -> _PdfSnapshot:
+        data = path.read_bytes()
+        return cls(data, hashlib.sha256(data).hexdigest())
+
+
+class _PagePixels(NamedTuple):
+    width: float
+    height: float
+    scale: float
+    shape: tuple[int, ...]
+    pixels: bytes
+
+
+# Cache individual immutable page features only. A report, a pass/fail decision,
+# and even a pixel difference all depend on the other input and the caller's
+# current verification settings and must be recomputed on every call.
+_PAGE_FEATURE_LIMIT = 16
+_PAGE_FEATURE_BYTES = 2 * 1024 * 1024
+_PAGE_FEATURES: OrderedDict[tuple[Any, ...], bytes | _PagePixels] = OrderedDict()
+_PAGE_FEATURE_LOCK = Lock()
+
+
+def _page_feature(key: tuple[Any, ...]) -> bytes | _PagePixels | None:
+    with _PAGE_FEATURE_LOCK:
+        entry = _PAGE_FEATURES.get(key)
+        if entry is not None:
+            _PAGE_FEATURES.move_to_end(key)
+        return entry
+
+
+def _remember_page_feature(key: tuple[Any, ...], entry: bytes | _PagePixels) -> None:
+    if len(entry if isinstance(entry, bytes) else entry.pixels) > _PAGE_FEATURE_BYTES:
+        return
+    with _PAGE_FEATURE_LOCK:
+        _PAGE_FEATURES[key] = entry
+        _PAGE_FEATURES.move_to_end(key)
+        while len(_PAGE_FEATURES) > _PAGE_FEATURE_LIMIT:
+            _PAGE_FEATURES.popitem(last=False)
+
+
+def _comparison_page_features(reader: PdfReader, digest: str, idx: int, cross_engine: bool) -> dict[str, Any]:
+    key = ("page", digest, idx, cross_engine)
+    entry = _page_feature(key)
+    if isinstance(entry, bytes):
+        # Never share the report's nested lists (including bboxes) with callers.
+        return json.loads(entry)
+    features = _extract_page_signature(
+        reader, idx, fast_cross_engine=cross_engine, _skip_exact_signature=cross_engine
+    )
+    if len(features["sample_path_pts"]) <= 16384 and len(features["text_runs"]) <= 8192:
+        _remember_page_feature(key, json.dumps(features, separators=(",", ":")).encode("ascii"))
+    return features
+
+
+def _optional_raster_page_diff(
+    pdf_a: Path | _PdfSnapshot, pdf_b: Path | _PdfSnapshot, page_count: int
+) -> list[dict[str, Any]] | None:
     """Compute optional per-page raster pixel difference if `pypdfium2` is installed."""
     try:
         import numpy as np
@@ -2000,23 +2070,49 @@ def _optional_raster_page_diff(pdf_a: Path, pdf_b: Path, page_count: int) -> lis
         return None
 
     diffs: list[dict[str, Any]] = []
-    is_heavy_pdf = max(pdf_a.stat().st_size, pdf_b.stat().st_size) > 400_000
-    doc_a = pdfium.PdfDocument(str(pdf_a))
-    doc_b = pdfium.PdfDocument(str(pdf_b))
+    left = pdf_a if isinstance(pdf_a, _PdfSnapshot) else _PdfSnapshot.read(pdf_a)
+    right = pdf_b if isinstance(pdf_b, _PdfSnapshot) else _PdfSnapshot.read(pdf_b)
+    is_heavy_pdf = max(len(left.data), len(right.data)) > 400_000
+    docs: dict[str, Any] = {}
+
+    def _pixels(source: _PdfSnapshot, idx: int, scale: float | None) -> _PagePixels:
+        # The delivered page determines the scale; a replot used with a
+        # differently sized delivery must be rasterized at the new scale.
+        key = ("pixels", source.sha256, idx, is_heavy_pdf, scale)
+        entry = _page_feature(key)
+        if isinstance(entry, _PagePixels):
+            return entry
+        if source.sha256 not in docs:
+            docs[source.sha256] = pdfium.PdfDocument(source.data)
+        page = docs[source.sha256][idx]
+        try:
+            width, height = float(page.get_width()), float(page.get_height())
+            if scale is None:
+                max_dim_pt = max(width, height, 1.0)
+                scale = (
+                    min(1.0, max(0.15, 220.0 / max_dim_pt))
+                    if is_heavy_pdf
+                    else min(1.5, max(0.5, 649.5 / max_dim_pt))
+                )
+            bitmap = page.render(scale=scale)
+            try:
+                array = bitmap.to_numpy()
+                entry = _PagePixels(width, height, scale, array.shape, array.tobytes())
+            finally:
+                bitmap.close()
+        finally:
+            page.close()
+        _remember_page_feature(key, entry)
+        return entry
+
     try:
         for idx in range(page_count):
-            pg_a = doc_a[idx]
-            pg_b = doc_b[idx]
-            w_a_pt, h_a_pt = float(pg_a.get_width()), float(pg_a.get_height())
-            w_b_pt, h_b_pt = float(pg_b.get_width()), float(pg_b.get_height())
-            max_dim_pt = max(w_a_pt, h_a_pt, 1.0)
-            eff_scale = (
-                min(1.0, max(0.15, 220.0 / max_dim_pt))
-                if is_heavy_pdf
-                else min(1.5, max(0.5, 649.5 / max_dim_pt))
-            )
-            bmp_a = pg_a.render(scale=eff_scale).to_numpy()
-            bmp_b = pg_b.render(scale=eff_scale).to_numpy()
+            a = _pixels(left, idx, None)
+            b = _pixels(right, idx, a.scale)
+            w_a_pt, h_a_pt = a.width, a.height
+            w_b_pt, h_b_pt = b.width, b.height
+            bmp_a = np.frombuffer(a.pixels, dtype=np.uint8).reshape(a.shape)
+            bmp_b = np.frombuffer(b.pixels, dtype=np.uint8).reshape(b.shape)
             if bmp_a.shape != bmp_b.shape:
                 if (
                     abs(w_a_pt - w_b_pt) <= 0.5
@@ -2051,8 +2147,8 @@ def _optional_raster_page_diff(pdf_a: Path, pdf_b: Path, page_count: int) -> lis
                 }
             )
     finally:
-        doc_a.close()
-        doc_b.close()
+        for document in docs.values():
+            document.close()
     return diffs
 
 
@@ -2074,13 +2170,17 @@ def compare_pdf_pages_independent(
     path_a = Path(delivered_pdf).expanduser().resolve(strict=True)
     path_b = Path(replot_pdf).expanduser().resolve(strict=True)
 
+    snapshots: list[_PdfSnapshot] = []
     for label, path in (("delivered_pdf", path_a), ("replot_pdf", path_b)):
         try:
             with path.open("rb") as _hdr_fh:
                 _head5 = _hdr_fh.read(5)
+            # Cheap rejection for large non-PDF files, followed by validation
+            # against the very bytes used by the parser and rasterizer.
+            snapshot = _PdfSnapshot.read(path) if _head5 == b"%PDF-" else None
         except OSError:
-            _head5 = b""
-        if _head5 != b"%PDF-":
+            snapshot = None
+        if snapshot is None or not snapshot.data.startswith(b"%PDF-"):
             return {
                 "status": "failed",
                 "code": "INVALID_PDF_HEADER",
@@ -2089,9 +2189,14 @@ def compare_pdf_pages_independent(
                 "replot_pdf_sha256": sha256_file(path_b) if path_b.is_file() else None,
                 "pages": [],
             }
+        snapshots.append(snapshot)
 
-    reader_a = PdfReader(path_a)
-    reader_b = PdfReader(path_b)
+    # Parse and render exactly the bytes hashed for the feature key. Recheck
+    # live paths after comparison so a concurrent replacement cannot be bound
+    # to evidence obtained for an earlier version.
+    snapshot_a, snapshot_b = snapshots
+    reader_a = PdfReader(BytesIO(snapshot_a.data))
+    reader_b = PdfReader(BytesIO(snapshot_b.data))
     count_a = len(reader_a.pages)
     count_b = len(reader_b.pages)
 
@@ -2116,16 +2221,12 @@ def compare_pdf_pages_independent(
         )
 
     common_pages = min(count_a, count_b)
-    raster_diffs = _optional_raster_page_diff(path_a, path_b, common_pages) if common_pages > 0 else None
+    raster_diffs = _optional_raster_page_diff(snapshot_a, snapshot_b, common_pages) if common_pages > 0 else None
     page_reports: list[dict[str, Any]] = []
 
     for idx in range(common_pages):
-        sig_a = _extract_page_signature(
-            reader_a, idx, fast_cross_engine=cross_engine, _skip_exact_signature=cross_engine
-        )
-        sig_b = _extract_page_signature(
-            reader_b, idx, fast_cross_engine=cross_engine, _skip_exact_signature=cross_engine
-        )
+        sig_a = _comparison_page_features(reader_a, snapshot_a.sha256, idx, cross_engine)
+        sig_b = _comparison_page_features(reader_b, snapshot_b.sha256, idx, cross_engine)
         page_issues: list[str] = []
 
         if sig_a["stream_bytes"] == 0 or sig_a["total_draw_ops"] == 0:
@@ -2345,6 +2446,8 @@ def compare_pdf_pages_independent(
 
     sha_a = sha256_file(path_a)
     sha_b = sha256_file(path_b)
+    if sha_a != snapshot_a.sha256 or sha_b != snapshot_b.sha256:
+        raise ValueError("PDF changed during independent page comparison")
     passed = len(issues) == 0 and count_a >= 1 and count_a == count_b
     return {
         "status": "passed" if passed else "failed",

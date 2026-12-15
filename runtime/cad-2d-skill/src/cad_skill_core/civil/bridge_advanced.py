@@ -391,6 +391,45 @@ def compute_box_girder_section(
     }
 
 
+def _solve_beam_load_cases(stiffness: np.ndarray, loads: np.ndarray) -> np.ndarray:
+    """Solve the supported Euler-Bernoulli system for all load cases by banded LDLᵀ.
+
+    Each element couples four consecutive DOFs. The supported stiffness
+    is positive definite since the supports fix both rigid modes. Only the
+    next three rows participate in each elimination step. Overwrites loads.
+    """
+    n = len(stiffness)
+    # Pad the band with zeros to handle the last three pivots uniformly.
+    diag, one, two, three = (stiffness.diagonal(i).tolist() + [0.0] * 3 for i in range(4))
+    for i in range(n):
+        pivot = diag[i]
+        if not pivot > 0.0:
+            # Let pivoted LAPACK handle ill-conditioned systems or report singularity.
+            return np.linalg.solve(stiffness, loads)
+        a, b, c = one[i], two[i], three[i]
+        one[i], two[i], three[i] = a / pivot, b / pivot, c / pivot
+        # Rank-one Schur update of the upper triangle of the next 3x3 block.
+        diag[i + 1] -= one[i] * a
+        diag[i + 2] -= two[i] * b
+        diag[i + 3] -= three[i] * c
+        one[i + 1] -= one[i] * b
+        one[i + 2] -= two[i] * c
+        two[i + 1] -= one[i] * c
+
+    # Solve L, D and Lᵀ across all right-hand sides in place.
+    upper = np.column_stack((one[:n], two[:n], three[:n]))
+    lower = np.zeros_like(upper)
+    for d in range(1, 4):
+        lower[d:, 3 - d] = upper[:-d, d - 1]
+    for i in range(1, n):
+        width = min(3, i)
+        loads[i] -= lower[i, -width:] @ loads[i - width : i]
+    loads /= np.asarray(diag[:n])[:, None]
+    for i in range(n - 2, -1, -1):
+        loads[i] -= upper[i, : min(3, n - i - 1)] @ loads[i + 1 : i + 4]
+    return loads
+
+
 def solve_continuous_bridge_superstructure(
     *,
     spans_m: Sequence[float] = (30.0, 30.0, 30.0),
@@ -444,33 +483,22 @@ def solve_continuous_bridge_superstructure(
 
     ndof = 2 * n_nodes  # (w_i (+up), theta_i (+CCW)) per node
     k_global = np.zeros((ndof, ndof), dtype=float)
-    el_lengths = np.zeros(total_el, dtype=float)
-    ke_list: list[np.ndarray] = []
-    for e in range(total_el):
-        L = xs[e + 1] - xs[e]
-        el_lengths[e] = L
-        c = ei / (L**3)
-        ke = c * np.array(
-            [
-                [12.0, 6.0 * L, -12.0, 6.0 * L],
-                [6.0 * L, 4.0 * L * L, -6.0 * L, 2.0 * L * L],
-                [-12.0, -6.0 * L, 12.0, -6.0 * L],
-                [6.0 * L, 2.0 * L * L, -6.0 * L, 4.0 * L * L],
-            ],
-            dtype=float,
-        )
-        ke_list.append(ke)
-        dofs = [2 * e, 2 * e + 1, 2 * (e + 1), 2 * (e + 1) + 1]
-        k_global[np.ix_(dofs, dofs)] += ke
+    el_lengths = np.diff(xs)
+    scale = np.array([ei / (float(length) ** 3) for length in el_lengths])
+    a = scale * 12.0
+    b = scale * (6.0 * el_lengths)
+    c = scale * (4.0 * el_lengths * el_lengths)
+    d = scale * (2.0 * el_lengths * el_lengths)
+    ke_stack = np.array([[a, b, -a, b], [b, c, -b, d], [-a, -b, a, -b], [b, d, -b, c]]).transpose(2, 0, 1)
+    el_dofs = (2 * np.arange(total_el, dtype=int))[:, None] + np.arange(4, dtype=int)[None, :]
+    np.add.at(k_global, (el_dofs[:, :, None], el_dofs[:, None, :]), ke_stack)
 
     # Vertical displacement w = 0 at every support; rotations free at all supports (pinned/roller end supports)
-    fixed_dofs = {2 * sn for sn in support_nodes}
-    free_dofs = np.array([d for d in range(ndof) if d not in fixed_dofs], dtype=int)
-    k_ff = k_global[np.ix_(free_dofs, free_dofs)]
-    ke_stack = np.stack(ke_list, axis=0)  # (total_el, 4, 4)
-    el_dofs = (2 * np.arange(total_el, dtype=int))[:, None] + np.arange(4, dtype=int)[None, :]  # (total_el, 4)
     sup_dofs = np.array([2 * sn for sn in support_nodes], dtype=int)
-    k_sup_rows = k_global[sup_dofs, :]  # (n_sup, ndof)
+    k_support = k_global[sup_dofs]
+    k_global[sup_dofs, :] = 0.0
+    k_global[:, sup_dofs] = 0.0
+    k_global[sup_dofs, sup_dofs] = 1.0
 
     def _nodal_max_abs_shear(vl: np.ndarray, vr: np.ndarray) -> np.ndarray:
         out = np.zeros(n_nodes, dtype=float)
@@ -500,7 +528,7 @@ def solve_continuous_bridge_superstructure(
     sub_fracs = np.linspace(0.0, 1.0, n_sub_pts + 1)
     el_xi_grid = el_lengths[:, None] * sub_fracs[None, :]  # (total_el, n_sub_pts + 1)
 
-    # Assemble ALL load cases into a single batched RHS matrix `f_batch` (ndof, n_cases) for 100x+ faster LAPACK solve!
+    # Assemble dead, distributed and concentrated loads in a single (ndof, n_cases) matrix.
     support_set = set(support_nodes)
     free_load_nodes = np.array([nd for nd in range(n_nodes) if nd not in support_set], dtype=int)
     n_free_nodes = len(free_load_nodes)
@@ -514,7 +542,6 @@ def solve_continuous_bridge_superstructure(
     n_cases = off_pint + n_int_cases
 
     f_batch = np.zeros((ndof, n_cases), dtype=float)
-    fe_equiv_batch = np.zeros((n_cases, total_el, 4), dtype=float)
 
     # Unit UDL equivalent nodal load vector per element: [-L/2, -L^2/12, -L/2, +L^2/12]
     unit_fe_udl = np.stack(
@@ -529,17 +556,14 @@ def solve_continuous_bridge_superstructure(
 
     # Dead load cases (g2 and optionally full_continuous g1)
     fe_g2 = g2 * unit_fe_udl
-    fe_equiv_batch[0] = fe_g2
     np.add.at(f_batch[:, 0], el_dofs, fe_g2)
     if need_g1_fem:
         fe_g1 = g1 * unit_fe_udl
-        fe_equiv_batch[1] = fe_g1
         np.add.at(f_batch[:, 1], el_dofs, fe_g1)
 
     # Element-by-element unit UDL cases [off_udl : off_pnode]
     el_idx_arr = np.arange(total_el, dtype=int)
     udl_case_ids = off_udl + el_idx_arr
-    fe_equiv_batch[udl_case_ids, el_idx_arr, :] = unit_fe_udl
     f_batch[el_dofs, udl_case_ids[:, None]] = unit_fe_udl
 
     # Nodal unit downward concentrated load cases [off_pnode : off_pint]
@@ -564,24 +588,37 @@ def solve_continuous_bridge_superstructure(
     fe_pt_flat = fe_pt_mat.reshape(n_int_cases, 4)
     int_el_ids = np.repeat(el_idx_arr, n_int_sub)
     pint_case_ids = off_pint + np.arange(n_int_cases, dtype=int)
-    fe_equiv_batch[pint_case_ids, int_el_ids, :] = fe_pt_flat
     f_batch[el_dofs[int_el_ids], pint_case_ids[:, None]] = fe_pt_flat
 
-    # Single batched linear solve across all ~900 load cases!
-    u_batch = np.zeros((ndof, n_cases), dtype=float)
-    u_batch[free_dofs, :] = np.linalg.solve(k_ff, f_batch[free_dofs, :])
+    # Save the applied support loads before reusing the RHS for displacements.
+    reactions_batch = -f_batch[sup_dofs, :].T
+    f_batch[sup_dofs] = 0.0
+    u_batch = _solve_beam_load_cases(k_global, f_batch)
 
-    reactions_batch = (k_sup_rows @ u_batch - f_batch[sup_dofs, :]).T  # (n_cases, n_sup)
-    ue_batch = u_batch[el_dofs, :]  # (total_el, 4, n_cases)
-    fe_true_batch = np.einsum("eab,ebc->cea", ke_stack, ue_batch) - fe_equiv_batch  # (n_cases, total_el, 4)
-    v_left_batch = fe_true_batch[:, :, 0]
-    m_left_batch = -fe_true_batch[:, :, 1]
-    v_right_batch = -fe_true_batch[:, :, 2]
-    m_right_batch = fe_true_batch[:, :, 3]
-    m_nodes_batch = np.empty((n_cases, n_nodes), dtype=float)
+    # Each restrained node only receives forces from its two neighboring elements.
+    for idx, dof in enumerate(sup_dofs):
+        local = slice(max(0, dof - 3), dof + 4)
+        reactions_batch[:, idx] += np.einsum("i,ij->j", k_support[idx, local], u_batch[local])
+
+    # Each moving load has fixed-end forces only in its own element. Subtract
+    # those sparse contributions directly instead of allocating a second tensor.
+    ue_batch = np.lib.stride_tricks.sliding_window_view(u_batch, 4, axis=0)[::2].transpose(0, 2, 1)
+    fe_true_batch = np.einsum("eab,ebc->cea", ke_stack, ue_batch)
+    fe_true_batch[0] -= fe_g2
+    if need_g1_fem:
+        fe_true_batch[1] -= fe_g1
+    fe_true_batch[udl_case_ids, el_idx_arr] -= unit_fe_udl
+    fe_true_batch[pint_case_ids, int_el_ids] -= fe_pt_flat
+    # Convert from element sign convention in place. Keep cases contiguous
+    # so extrema over load cases below need no strided gather.
+    fe_true_batch[:, :, 1:3] *= -1.0
+    v_left_batch, m_left_batch, v_right_batch, m_right_batch = fe_true_batch.transpose(2, 0, 1)
+    m_nodes_batch = np.empty((n_cases, n_nodes), dtype=float, order="F")
     m_nodes_batch[:, 0] = m_left_batch[:, 0]
     if total_el > 1:
-        m_nodes_batch[:, 1:total_el] = 0.5 * (m_right_batch[:, :-1] + m_left_batch[:, 1:])
+        interior = m_nodes_batch[:, 1:total_el]
+        np.add(m_right_batch[:, :-1], m_left_batch[:, 1:], out=interior)
+        interior *= 0.5
     m_nodes_batch[:, total_el] = m_right_batch[:, -1]
 
     # Stage 1 & Stage 2 dead loads
@@ -656,7 +693,8 @@ def solve_continuous_bridge_superstructure(
     el_unit_vl = v_left_batch[sl_udl]
     el_unit_vr = v_right_batch[sl_udl]
     el_unit_r = reactions_batch[sl_udl]
-    el_unit_m_grid = el_unit_ml[:, :, None] + el_unit_vl[:, :, None] * el_xi_grid[None, :, :]
+    el_unit_m_grid = el_unit_vl[:, :, None] * el_xi_grid[None, :, :]
+    el_unit_m_grid += el_unit_ml[:, :, None]
     el_unit_m_grid[el_idx_arr, el_idx_arr, :] -= 0.5 * (el_xi_grid**2)
 
     # Explicit multi-span pattern set (single-span, adjacent two-span, alternating odd/even, all-span, and subsets)
@@ -679,7 +717,8 @@ def solve_continuous_bridge_superstructure(
 
     m_udl_max = qk * np.sum(np.maximum(el_unit_m, 0.0), axis=0)
     m_udl_min = qk * np.sum(np.minimum(el_unit_m, 0.0), axis=0)
-    m_udl_max_grid = qk * np.sum(np.maximum(el_unit_m_grid, 0.0), axis=0)
+    np.maximum(el_unit_m_grid, 0.0, out=el_unit_m_grid)
+    m_udl_max_grid = qk * np.sum(el_unit_m_grid, axis=0)
     r_udl_max = qk * np.sum(np.maximum(el_unit_r, 0.0), axis=0)
     r_udl_min = qk * np.sum(np.minimum(el_unit_r, 0.0), axis=0)
 
@@ -709,19 +748,17 @@ def solve_continuous_bridge_superstructure(
     pk_r_max = np.maximum(pk_r_max, np.max(reactions_batch[sl_pk_all], axis=0))
     pk_r_min = np.minimum(0.0, np.min(reactions_batch[sl_pk_all], axis=0))
 
-    pk_m_max_grid = np.zeros((total_el, n_sub_pts + 1), dtype=float)
-    if n_free_nodes > 0:
-        sl_pn = slice(off_pnode, off_pint)
-        mg_pn = m_left_batch[sl_pn, :, None] + v_left_batch[sl_pn, :, None] * el_xi_grid[None, :, :]
-        pk_m_max_grid = np.maximum(pk_m_max_grid, np.max(mg_pn, axis=0))
-
-    sl_pi = slice(off_pint, n_cases)
-    mg_pi = m_left_batch[sl_pi, :, None] + v_left_batch[sl_pi, :, None] * el_xi_grid[None, :, :]
+    # Stream the same nine stations through one scratch matrix. A point load
+    # changes the moment slope only to the right of its own location.
+    pk_m_max_grid = np.empty_like(el_xi_grid)
+    moments = np.empty_like(v_left_batch[sl_pk_all])
     a_xi_flat = a_xi_mat.reshape(n_int_cases)
-    mg_pi[np.arange(n_int_cases, dtype=int), int_el_ids, :] -= np.maximum(
-        0.0, el_xi_grid[int_el_ids, :] - a_xi_flat[:, None]
-    )
-    pk_m_max_grid = np.maximum(pk_m_max_grid, np.max(mg_pi, axis=0))
+    local_cases = (pint_case_ids - off_pnode, int_el_ids)
+    for j, xi in enumerate(el_xi_grid.T):
+        np.multiply(v_left_batch[sl_pk_all], xi, out=moments)
+        moments += m_left_batch[sl_pk_all]
+        moments[local_cases] -= np.maximum(0.0, xi[int_el_ids] - a_xi_flat)
+        pk_m_max_grid[:, j] = np.maximum(0.0, np.max(moments, axis=0))
 
     # Combine lane UDL + concentrated Pk (JTG D60-2015 §4.3.1: 1.2 * Pk for shear)
     m_live_pos = live_scale_m * (m_udl_max + pk * pk_m_max)

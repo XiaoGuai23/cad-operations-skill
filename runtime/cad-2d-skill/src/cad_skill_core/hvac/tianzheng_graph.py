@@ -11,6 +11,7 @@ native CAD geometry into a unified `cad-bim-semantic-graph/v1` topological model
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Iterable, Mapping, Sequence
 import gc
 import math
@@ -565,6 +566,92 @@ def _undirected_wall_dir_and_bucket(dx: float, dy: float) -> tuple[float, float,
     return (ux, uy, ang_b, flipped)
 
 
+def _paired_axis_walls(
+    segments: Sequence[tuple[str, float, float, float, float]],
+) -> list[dict[str, Any]] | None:
+    """Sweep isolated, exactly aligned wall-face pairs in one dimension.
+
+    A face must have a unique possible partner and the same merged coverage
+    along its entire length. Return None for ambiguous offsets, partial pairs,
+    jambs or oblique lines, which need the general local-normal algorithm.
+    """
+    horizontal: dict[float, list[tuple[float, float, int]]] = {}
+    vertical: dict[float, list[tuple[float, float, int]]] = {}
+    total_length = 0.0
+    for idx, (_, x1, y1, x2, y2) in enumerate(segments):
+        if y1 == y2:
+            lane, offset, a, b = horizontal, y1, x1, x2
+        elif x1 == x2:
+            lane, offset, a, b = vertical, x1, y1, y2
+        else:
+            return None
+        if a > b:
+            a, b = b, a
+        if b - a >= 40.0:
+            if not (2.0 * a).is_integer() or not (2.0 * b).is_integer():
+                return None
+            total_length += b - a
+            lane.setdefault(offset, []).append((a, b, idx))
+
+    def _merge(spans: list[tuple[float, float, int]]) -> list[tuple[float, float, int, str]]:
+        spans.sort()
+        lo, hi, first = spans[0]
+        handle = segments[first][0]
+        runs = []
+        for a, b, idx in spans[1:]:
+            if a - hi > 20.0:
+                runs.append((lo, hi, first, handle))
+                lo, hi, first, handle = a, b, idx, segments[idx][0]
+            else:
+                if idx < first:
+                    first = idx
+                if b > hi:
+                    hi = b
+        runs.append((lo, hi, first, handle))
+        return runs
+
+    ordered: list[tuple[float, int, dict[str, Any]]] = []
+    for lanes in (horizontal, vertical):
+        offsets = sorted(lanes)
+        if len(offsets) % 2:
+            return None
+        # The general merge averages offsets with segment-length weights.
+        # Require exact half-mm inputs and quarter-mm² weighted sums within
+        # binary64's significand, including up to one 20 mm join per segment.
+        if any(
+            not (2.0 * s).is_integer() or abs(s) * (total_length + 20.0 * len(segments)) >= 2**51
+            for s in offsets
+        ):
+            return None
+        for i in range(0, len(offsets), 2):
+            s1, s2 = offsets[i : i + 2]
+            if not 80.0 <= s2 - s1 <= 420.0 or (i and s1 - offsets[i - 1] <= 420.0):
+                return None
+            face_a, face_b = _merge(lanes[s1]), _merge(lanes[s2])
+            if len(face_a) != len(face_b):
+                return None
+            for (lo, hi, ia, ha), (a, b, ib, hb) in zip(face_a, face_b):
+                if lo != a or hi != b or hi - lo < 350.0:
+                    return None
+                # The general pass orders components by first occurrence, but
+                # takes the handle at the lower end of the winning component.
+                first, handle = (ia, ha) if ia < ib else (ib, hb)
+                mid = round(0.5 * (s1 + s2), 3)
+                start, end = round(lo, 3), round(hi, 3)
+                if lanes is horizontal:
+                    x1, y1, x2, y2 = start, mid, end, mid
+                else:
+                    x1, y1, x2, y2 = mid, start, mid, end
+                wall = {
+                    "handle": handle, "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                    "half_thickness_mm": round(0.5 * round(s2 - s1, 2), 2),
+                    "source": "native",
+                }
+                ordered.append((lo - hi, first, wall))
+    ordered.sort()
+    return [wall for _, _, wall in ordered]
+
+
 def _collapse_native_wall_segments_to_centerlines(
     raw_segs: list[tuple[str, float, float, float, float]],
     existing_proxy_walls: list[dict[str, Any]],
@@ -605,6 +692,10 @@ def _collapse_native_wall_segments_to_centerlines(
 
     if not filtered:
         return []
+
+    paired = _paired_axis_walls(filtered)
+    if paired is not None:
+        return paired
 
     # 2. Merge collinear contiguous/overlapping native segments via 2D spatial grid + exact local-normal Union-Find
     #    Zero static-bucket-normal global-coordinate projection -> 0.000 mm parasitic drift at any angle/span!
@@ -2045,6 +2136,30 @@ def _snap_columns_to_grid(
     return out_cols
 
 
+_OPEN_CELL = 2800.0
+_OpeningGrid = dict[tuple[int, int], list[tuple[float, float, float]]]
+
+
+def _index_openings(points: Sequence[tuple[float, float, float]]) -> _OpeningGrid:
+    grid: _OpeningGrid = {}
+    for x, y, width in points:
+        grid.setdefault((math.floor(x / _OPEN_CELL), math.floor(y / _OPEN_CELL)), []).append((x, y, width))
+    return grid
+
+
+def _opening_width_near(grid: _OpeningGrid, mx: float, my: float) -> float:
+    if not grid:
+        return 0.0
+    obx, oby = math.floor(mx / _OPEN_CELL), math.floor(my / _OPEN_CELL)
+    best = 0.0
+    for dox in (-1, 0, 1):
+        for doy in (-1, 0, 1):
+            for ox, oy, ow in grid.get((obx + dox, oby + doy), ()):
+                if ow > best and math.hypot(ox - mx, oy - my) <= max(0.75 * ow, 900.0):
+                    best = ow
+    return best
+
+
 def _heal_wall_centerlines(
     raw_walls: Sequence[Mapping[str, Any]],
     snapped_columns: Sequence[Mapping[str, Any]],
@@ -2148,42 +2263,16 @@ def _heal_wall_centerlines(
         return (-ux, -uy) if ei == 0 else (ux, uy)
 
     # Spatial indices for openings, explicit doors, explicit windows, and glazing lines
-    open_cell = 2800.0
-    open_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
-    for ox, oy, ow in opening_pts:
-        open_grid.setdefault((int(math.floor(ox / open_cell)), int(math.floor(oy / open_cell))), []).append((ox, oy, ow))
-
-    door_heal_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
-    for dx_i, dy_i, dw_i in door_pts_in:
-        door_heal_grid.setdefault((int(math.floor(dx_i / open_cell)), int(math.floor(dy_i / open_cell))), []).append(
-            (dx_i, dy_i, dw_i)
-        )
-
-    win_heal_grid: dict[tuple[int, int], list[tuple[float, float, float]]] = {}
-    for wx_i, wy_i, ww_i in window_pts_in:
-        win_heal_grid.setdefault((int(math.floor(wx_i / open_cell)), int(math.floor(wy_i / open_cell))), []).append(
-            (wx_i, wy_i, ww_i)
-        )
+    open_cell = _OPEN_CELL
+    open_grid = _index_openings(opening_pts)
+    door_heal_grid = _index_openings(door_pts_in)
+    win_heal_grid = _index_openings(window_pts_in)
 
     glaz_heal_grid: _FastSegGrid2D | None = None
     if glazing_segs_in:
         glaz_heal_grid = _FastSegGrid2D(cell_size_mm=2800.0)
         for idx_gl, (gx1, gy1, gx2, gy2) in enumerate(glazing_segs_in):
             glaz_heal_grid.insert_segment(idx_gl, gx1, gy1, gx2, gy2, pad=0.0)
-
-    def _opening_width_near(mx: float, my: float) -> float:
-        if not open_grid:
-            return 0.0
-        obx = int(math.floor(mx / open_cell))
-        oby = int(math.floor(my / open_cell))
-        best_ow = 0.0
-        for dox in (-1, 0, 1):
-            for doy in (-1, 0, 1):
-                for ox, oy, ow in open_grid.get((obx + dox, oby + doy), ()):
-                    if math.hypot(ox - mx, oy - my) <= max(0.75 * ow, 900.0):
-                        if ow > best_ow:
-                            best_ow = ow
-        return best_ow
 
     def _min_dist_in_grid(
         grid_map: dict[tuple[int, int], list[tuple[float, float, float]]],
@@ -2328,7 +2417,7 @@ def _heal_wall_centerlines(
                         continue
                     ext_j, anch_j = _endpoint_column_reach(px_j, py_j)
                     mx, my = 0.5 * (px_i + px_j), 0.5 * (py_i + py_j)
-                    open_w = _opening_width_near(mx, my)
+                    open_w = _opening_width_near(open_grid, mx, my)
                     has_opening = open_w > 0.0
                     max_bridge = max(ext_i, ext_j) + (0.5 * min(ext_i, ext_j))
                     if has_opening:
@@ -2812,6 +2901,240 @@ def _signed_polygon_area(pts: Sequence[tuple[float, float]]) -> float:
     return 0.5 * sum(pts[i][0] * pts[(i + 1) % n][1] - pts[(i + 1) % n][0] * pts[i][1] for i in range(n))
 
 
+def _room_label(raw: str, layer: str) -> str:
+    if _is_axis_layer(layer):
+        return ""
+    text = raw.strip()
+    if _NON_ROOM_TEXT_RE.match(text) or "平面图" in text or (len(text) == 1 and text.isalnum()):
+        return ""
+    return text
+
+
+def _room_identity(texts: Sequence[str], index: int, used_ids: set[str]) -> tuple[str, str]:
+    code: str | None = None
+    name: str | None = None
+    for text in texts:
+        both = _ROOM_CODE_AND_NAME_RE.match(text)
+        if both:
+            code = code or both.group(1).strip()
+            name = name or both.group(2).strip()
+        elif _ROOM_CODE_ONLY_RE.match(text):
+            code = code or text
+        else:
+            name = name or text
+    base_id = code or f"R{index + 1:02d}"
+    rid = base_id
+    suffix = 2
+    while rid in used_ids:
+        rid = f"{base_id}_{suffix}"
+        suffix += 1
+    used_ids.add(rid)
+    return rid, name or code or rid
+
+
+def _planarize_axis_grid(
+    raw_walls: Sequence[dict[str, Any]],
+    opening_pts: Sequence[tuple[float, float, float]],
+    wall_gap_heal_mm: float,
+    text_labels: Sequence[tuple[float, float, str, str]],
+    min_room_area_m2: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int]] | None:
+    """Heal and split a complete orthogonal subdivision without spatial searches.
+
+    Verify full coverage of *every* row and column. At each break the adjacent
+    intervals must be the only possible mates, and the join must be clear of
+    crossing walls. Otherwise defer to general column, corner, spur and weld
+    handling. A complete grid has no nested boundaries needing doorway evidence.
+    """
+    rows: dict[float, list[tuple[float, float, int]]] = {}
+    cols: dict[float, list[tuple[float, float, int]]] = {}
+    for idx, w in enumerate(raw_walls):
+        x1, y1, x2, y2 = w["x1"], w["y1"], w["x2"], w["y2"]
+        if y1 == y2 and x2 - x1 >= 20.0:
+            rows.setdefault(y1, []).append((x1, x2, idx))
+        elif x1 == x2 and y2 - y1 >= 20.0:
+            cols.setdefault(x1, []).append((y1, y2, idx))
+        else:
+            return None
+    if len(rows) < 2 or len(cols) < 2 or wall_gap_heal_mm < 0.0:
+        return None
+    xs, ys = sorted(cols), sorted(rows)
+    span = max(xs[-1] - xs[0], ys[-1] - ys[0])
+    # Respect the general pass's 1e-6 split-parameter deduplication and
+    # 120 mm maximum transverse tolerance. Keep corner arithmetic exact.
+    clearance = max(120.0, wall_gap_heal_mm, span * 1e-6)
+    for axis in (xs, ys):
+        if any(b - a <= clearance for a, b in zip(axis, axis[1:])):
+            return None
+        if any(not (v * 2.0).is_integer() or math.ulp(v * v) > 0.01 for v in axis):
+            return None
+
+    grid = _index_openings(opening_pts)
+    reach = wall_gap_heal_mm + 0.5 * wall_gap_heal_mm
+    max_reach = max(reach, 2600.0, 1.25 * max(w for _, _, w in opening_pts)) if grid else reach
+    walls = [w.copy() for w in raw_walls]
+    # For each line, store the source wall index at each orthogonal crossing.
+    row_sources: list[list[int]] = []
+    col_sources: list[list[int]] = []
+    exterior: set[int] = set()
+    for lanes, offsets, axis, sources in ((rows, ys, xs, row_sources), (cols, xs, ys, col_sources)):
+        horizontal = lanes is rows
+        start_key, end_key = ("x1", "x2") if horizontal else ("y1", "y2")
+        for offset in offsets:
+            intervals = lanes[offset]
+            intervals.sort()
+            if intervals[0][0] != axis[0] or intervals[-1][1] != axis[-1]:
+                return None
+            if offset == offsets[0] or offset == offsets[-1]:
+                exterior.update(idx for _, _, idx in intervals)
+            crossing_ids: list[int] = []
+            last_join, end, prev = intervals[0]
+            for start, next_end, idx in intervals[1:]:
+                gap = start - end
+                if gap < 0.0 or gap > max_reach or (not grid and gap > 4200.0):
+                    return None
+                mid = 0.5 * (start + end)
+                xy = (mid, offset) if horizontal else (offset, mid)
+                if gap > reach:
+                    width = _opening_width_near(grid, *xy)
+                    if width <= 0.0 or gap > max(2600.0, 1.25 * width):
+                        return None
+                # If a non-neighbor could also bridge this interval, the
+                # general algorithm's endpoint visitation order matters.
+                if crossing_ids and mid - last_join <= max_reach:
+                    return None
+                k = bisect_left(axis, mid)
+                # At most one seam per side, well away from any crossing.
+                if not len(crossing_ids) < k < len(axis) or min(mid - axis[k - 1], axis[k] - mid) <= clearance:
+                    return None
+                if mid - last_join <= clearance or mid != end + 0.5 * gap or mid != start - 0.5 * gap:
+                    return None
+                crossing_ids.extend([prev] * (k - len(crossing_ids)))
+                walls[prev][end_key] = walls[idx][start_key] = mid
+                last_join, end, prev = mid, next_end, idx
+            crossing_ids.extend([prev] * (len(axis) - len(crossing_ids)))
+            sources.append(crossing_ids)
+
+    # Labels on shared boundaries need the general face-area tie-breaker.
+    # Explicit courtyards need the general exterior-wall propagation pass.
+    labels: dict[tuple[int, int], list[str]] = {}
+    for tx, ty, raw, layer in text_labels:
+        text = _room_label(raw, layer)
+        if not text or tx < xs[0] - 6.0 or tx > xs[-1] + 6.0 or ty < ys[0] - 6.0 or ty > ys[-1] + 6.0:
+            continue
+        i, j = bisect_left(xs, tx), bisect_left(ys, ty)
+        if not 0 < i < len(xs) or not 0 < j < len(ys):
+            return None
+        if min(tx - xs[i - 1], xs[i] - tx, ty - ys[j - 1], ys[j] - ty) <= 6.0 or _OUTDOOR_COURTYARD_TEXT_RE.search(text):
+            return None
+        texts = labels.setdefault((i - 1, j - 1), [])
+        if text not in texts:
+            texts.append(text)
+
+    # Preserve the intersection computed by the first source in input order,
+    # including rounding of the normalized split parameter on long segments.
+    crossings: list[list[tuple[float, float]]] = []
+    for j, y in enumerate(ys):
+        row = []
+        for i, x in enumerate(xs):
+            h, v = row_sources[j][i], col_sources[i][j]
+            hw, vw = walls[h], walls[v]
+            hx, vy = hw["x1"], vw["y1"]
+            dx, dy = hw["x2"] - hx, vw["y2"] - vy
+            if h < v:
+                point = (hx + ((x - hx) * dy / (dx * dy)) * dx, y)
+            else:
+                point = (x, vy + ((y - vy) * dx / (dy * dx)) * dy)
+            row.append(point)
+        crossings.append(row)
+
+    # Every pair of consecutive lines bounds one face. Include its intermediate
+    # seam vertices in the shoelace sum, just as in the half-edge walk.
+    records = []
+    nx, ny = len(xs) - 1, len(ys) - 1
+    for j in range(ny):
+        y0, y1 = ys[j], ys[j + 1]
+        south, north = row_sources[j], row_sources[j + 1]
+        for i in range(nx):
+            x0, x1 = xs[i], xs[i + 1]
+            west, east = col_sources[i], col_sources[i + 1]
+            pts = [crossings[j][i]]
+            if south[i] != south[i + 1]:
+                pts.append((walls[south[i]]["x2"], y0))
+            se = len(pts)
+            pts.append(crossings[j][i + 1])
+            if east[j] != east[j + 1]:
+                pts.append((x1, walls[east[j]]["y2"]))
+            pts.append(crossings[j + 1][i + 1])
+            if north[i] != north[i + 1]:
+                pts.append((walls[north[i]]["x2"], y1))
+            nw = len(pts)
+            pts.append(crossings[j + 1][i])
+            if west[j] != west[j + 1]:
+                pts.append((x0, walls[west[j]]["y2"]))
+
+            # Start the sum at the first vertex inserted by the source walls,
+            # preserving half-edge arithmetic even at a room-area cutoff.
+            first = min(south[i], south[i + 1], west[j], west[j + 1], east[j], east[j + 1], north[i], north[i + 1])
+            if first in (south[i], west[j]):
+                start = 0
+            elif first == south[i + 1]:
+                start = se - 1
+            elif first == west[j + 1]:
+                start = nw + 1
+            elif first == east[j]:
+                start = se
+            elif first == east[j + 1]:
+                start = se + 1
+            else:
+                start = nw if first == north[i] else nw - 1
+            area = _signed_polygon_area(pts[start:] + pts[:start])
+            bx0, by0, bx1, by1 = _polygon_bbox_2d(pts)
+            if abs(area - (bx1 - bx0) * (by1 - by0)) > 1.0:
+                return None
+            if area / 1e6 >= min_room_area_m2:
+                cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+                records.append((round(cy, -2), round(cx, -2), i, j, area))
+    # Centers along each axis are >120 mm apart. The first two sort keys
+    # therefore uniquely identify a cell, even at a rounding boundary.
+    records.sort()
+    used: set[str] = set()
+    identities = {
+        (i, j): _room_identity(labels.get((i, j), ()), idx, used)
+        for idx, (_, _, i, j, _) in enumerate(records)
+    }
+    rooms = []
+    for _, _, i, j, area in records:
+        rid, name = identities[i, j]
+        x0, x1, y0, y1 = xs[i], xs[i + 1], ys[j], ys[j + 1]
+        width, height = x1 - x0, y1 - y0
+        adjacent = []
+        orientations = []
+        exposed = 0.0
+        for direction, side, a, b in (
+            ("north", width, i, j + 1), ("south", width, i, j - 1),
+            ("east", height, i + 1, j), ("west", height, i - 1, j),
+        ):
+            if a < 0 or b < 0 or a >= nx or b >= ny:
+                orientations.append(direction)
+                exposed += side
+            elif (a, b) in identities:
+                adjacent.append(identities[a, b][0])
+        rooms.append({
+            "room_id": rid,
+            "room_name": name,
+            "polygon_mm": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+            "centroid_mm": [0.5 * (x0 + x1), 0.5 * (y0 + y1)],
+            "bbox_mm": [x0, y0, x1, y1],
+            "area_m2": round(area / 1e6, 4),
+            "perimeter_m": round(2.0 * (width + height) / 1000.0, 4),
+            "exterior_wall_length_m": round(exposed / 1000.0, 4),
+            "exterior_orientations": orientations,
+            "adjacent_rooms": sorted(adjacent),
+        })
+    return walls, rooms, exterior
+
+
 def _extract_rooms_via_planar_half_edges(
     healed_walls: Sequence[Mapping[str, Any]],
     text_labels: Sequence[tuple[float, float, str, str]],
@@ -3164,10 +3487,8 @@ def _extract_rooms_via_planar_half_edges(
     # Pre-match raw text labels directly inside each `pos_cycle \ holes_by_pos[pc]` via spatial grid + area-asc early break
     direct_texts_by_pos_cid: dict[int, list[str]] = {pc["cycle_id"]: [] for pc in pos_cycles}
     for tx, ty, raw_t, lyr in text_labels:
-        if _is_axis_layer(lyr):
-            continue
-        ts = raw_t.strip()
-        if not ts or _NON_ROOM_TEXT_RE.match(ts) or "平面图" in ts or (len(ts) == 1 and ts.isalnum()):
+        ts = _room_label(raw_t, lyr)
+        if not ts:
             continue
         best_pc_cid: int | None = None
         for pc in _cands_at_xy_asc(tx, ty):
@@ -3330,36 +3651,10 @@ def _extract_rooms_via_planar_half_edges(
         pos_cycle_to_room_idx[rec["cycle_id"]] = r_idx
 
     # 7. Match interior `TEXT`/`MTEXT` labels to the smallest-area containing room polygon
-    room_texts_by_idx: dict[int, list[str]] = {
-        idx: list(direct_texts_by_pos_cid.get(rec["cycle_id"], ()))
-        for idx, rec in enumerate(room_records)
-    }
-
     used_room_ids: set[str] = set()
     for idx, rec in enumerate(room_records):
-        fallback_id = f"R{idx + 1:02d}"
-        txts = room_texts_by_idx[idx]
-        code_tok: str | None = None
-        name_tok: str | None = None
-        for t in txts:
-            m_both = _ROOM_CODE_AND_NAME_RE.match(t)
-            if m_both:
-                code_tok = code_tok or m_both.group(1).strip()
-                name_tok = name_tok or m_both.group(2).strip()
-            elif _ROOM_CODE_ONLY_RE.match(t):
-                code_tok = code_tok or t
-            else:
-                name_tok = name_tok or t
-
-        base_rid = code_tok if code_tok else fallback_id
-        rid = base_rid
-        dup_n = 2
-        while rid in used_room_ids:
-            rid = f"{base_rid}_{dup_n}"
-            dup_n += 1
-        used_room_ids.add(rid)
-        rec["room_id"] = rid
-        rec["room_name"] = name_tok if name_tok else (code_tok if code_tok else rid)
+        texts = direct_texts_by_pos_cid.get(rec["cycle_id"], ())
+        rec["room_id"], rec["room_name"] = _room_identity(texts, idx, used_room_ids)
 
     # 8. Compute exact `exterior_wall_length_m`, `exterior_orientations`, and symmetric `adjacent_rooms` via twin half-edges
     adj_sets: dict[int, set[int]] = {idx: set() for idx in range(len(room_records))}
@@ -3621,23 +3916,29 @@ def _build_tianzheng_bim_graph_impl(
         columns_out = []
 
     # 3. Heal wall graph & extract exact minimal-face interior rooms
-    healed_doorways: list[tuple[float, float, float]] = []
-    healed_walls = _heal_wall_centerlines(
-        raw_walls,
-        columns_out,
-        opening_pts,
-        wall_gap_heal_mm=wall_gap_heal_mm,
-        healed_doorways_out=healed_doorways,
-        door_pts_in=door_pts,
-        window_pts_in=window_pts,
-        glazing_segs_in=glazing_segs,
+    grid = None if columns_out else _planarize_axis_grid(
+        raw_walls, opening_pts, wall_gap_heal_mm, text_labels, min_room_area_m2
     )
-    rooms_out, ext_wall_idxs = _extract_rooms_via_planar_half_edges(
-        healed_walls,
-        text_labels,
-        min_room_area_m2=min_room_area_m2,
-        door_pts=[*door_pts, *healed_doorways],
-    )
+    if grid is not None:
+        healed_walls, rooms_out, ext_wall_idxs = grid
+    else:
+        healed_doorways: list[tuple[float, float, float]] = []
+        healed_walls = _heal_wall_centerlines(
+            raw_walls,
+            columns_out,
+            opening_pts,
+            wall_gap_heal_mm=wall_gap_heal_mm,
+            healed_doorways_out=healed_doorways,
+            door_pts_in=door_pts,
+            window_pts_in=window_pts,
+            glazing_segs_in=glazing_segs,
+        )
+        rooms_out, ext_wall_idxs = _extract_rooms_via_planar_half_edges(
+            healed_walls,
+            text_labels,
+            min_room_area_m2=min_room_area_m2,
+            door_pts=[*door_pts, *healed_doorways],
+        )
 
     walls_out: list[dict[str, Any]] = []
     for idx_w, hw in enumerate(healed_walls):

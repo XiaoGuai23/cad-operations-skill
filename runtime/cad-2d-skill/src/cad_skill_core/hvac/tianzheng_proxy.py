@@ -755,13 +755,60 @@ def _count_trailing_col_dims(sb: bytes, pos_after_xy: int, *, max_dims: int = 2)
     return cnt
 
 
+def _column_pair_candidates(
+    shifted: list[bytes],
+    coord_bounds: tuple[float, float, float, float],
+) -> list[tuple[int, int, float, float]]:
+    """Collect possible XY and XYZ records preceding two consecutive dimensions.
+
+    Every little-endian double in the accepted [150, 2500] mm range has
+    high byte 0x40. Scan all byte alignments, then leave exact dimension,
+    elevation and tie checks to the regular scorer.
+    """
+    xmin, ymin, xmax, ymax = coord_bounds
+    candidates = []
+    for si, sb in enumerate(shifted):
+        if si and sb == shifted[0]:
+            continue
+        starts: set[int] = set()
+        # Skip two doubles for XY and seven low bytes of the first dimension.
+        high = sb.find(b"\x40", 23, len(sb) - 8)
+        while high >= 0:
+            if sb[high + 8] == 0x40 and 0x62 <= sb[high - 1] <= 0xA3:
+                starts.add(high - 23)
+                if high >= 31:
+                    starts.add(high - 31)
+            high = sb.find(b"\x40", high + 1, len(sb) - 8)
+        for pos in sorted(starts):
+            x, y, z_or_dim = struct.unpack_from("<3d", sb, pos)
+            if (
+                math.isfinite(x) and math.isfinite(y)
+                and xmin <= x <= xmax and ymin <= y <= ymax
+                and (x == 0.0 or abs(x) >= 1e-2)
+                and (y == 0.0 or abs(y) >= 1e-2)
+                and (x != 0.0 or y != 0.0 or z_or_dim != 0.0)
+            ):
+                candidates.append((si, pos, x, y))
+    return candidates
+
+
 def _scan_fallback_2d_point(
     shifted: list[bytes],
     coord_bounds: tuple[float, float, float, float],
     *,
     max_col_dims: int = 0,
 ) -> tuple[tuple[float, float], int, int] | None:
-    """Scan `<2d` / `<3d` coordinate records across shifted views via vectorized `np.frombuffer` prefiltering."""
+    """Scan `<2d` / `<3d` coordinate records across shifted views."""
+    if max_col_dims >= 2:
+        pairs = _column_pair_candidates(shifted, coord_bounds)
+        if pairs:
+            best, _ = _score_fallback_points(shifted, pairs, max_col_dims)
+            # Any record with fewer than two dimensions scores at most
+            # alignment 50 + one dimension (60+15) + shift 25 + XY 20+15.
+            # Ties must still be resolved in full original stream order.
+            if best is not None and best[0] > 50 + 60 + 15 + 25 + 20 + 15:
+                return best[1], best[2], best[3]
+
     xmin, ymin, xmax, ymax = coord_bounds
     chunks: list[bytes] = []
     spans: list[tuple[int, int, int, int]] = []  # (d_start, d_end_pairs, si, off)
@@ -829,6 +876,24 @@ def _scan_fallback_2d_point(
         cands_ordered.append((si, pos, float(arr[idx]), float(arr[idx + 1])))
     cands_ordered.sort(key=lambda item: (item[0], item[1]))
 
+    best_cand, zero_cand = _score_fallback_points(shifted, cands_ordered, max_col_dims)
+    if best_cand is not None:
+        return (best_cand[1], best_cand[2], best_cand[3])
+    if zero_cand is not None:
+        return zero_cand
+    if xmin <= 0.0 <= xmax and ymin <= 0.0 <= ymax:
+        for si_z, sb_z in enumerate(shifted):
+            z_off = sb_z.find(b"\x00" * 16, 16)
+            if z_off >= 16:
+                return ((0.0, 0.0), si_z, z_off + 16)
+    return None
+
+
+def _score_fallback_points(
+    shifted: list[bytes],
+    cands_ordered: list[tuple[int, int, float, float]],
+    max_col_dims: int,
+) -> tuple[tuple[int, tuple[float, float], int, int] | None, tuple[tuple[float, float], int, int] | None]:
     best_cand: tuple[int, tuple[float, float], int, int] | None = None
     zero_cand: tuple[tuple[float, float], int, int] | None = None
     min_req_zero_dims = max(1, max_col_dims)
@@ -894,20 +959,9 @@ def _scan_fallback_2d_point(
         elif x == 0.0 or y == 0.0:
             sc -= 5
 
-        cand_pt = (round(x, 4), round(y, 4))
         if best_cand is None or sc > best_cand[0]:
-            best_cand = (sc, cand_pt, si, after_xy_pos)
-
-    if best_cand is not None:
-        return (best_cand[1], best_cand[2], best_cand[3])
-    if zero_cand is not None:
-        return zero_cand
-    if xmin <= 0.0 <= xmax and ymin <= 0.0 <= ymax:
-        for si_z, sb_z in enumerate(shifted):
-            z_off = sb_z.find(b"\x00" * 16, 16)
-            if z_off >= 16:
-                return ((0.0, 0.0), si_z, z_off + 16)
-    return None
+            best_cand = (sc, (round(x, 4), round(y, 4)), si, after_xy_pos)
+    return best_cand, zero_cand
 
 
 def _clean_polygon_vertices(

@@ -35,6 +35,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as rl_canvas
 
 from cad_skill_core.dxf_safety import decode_r12_labels, read_dxf_private as _private_drawing
+from . import _delivery_reuse
 from cad_skill_core.rendering.plot_style_table import (
     BUILTIN_GB_CTB as _BUILTIN_GB_CTB,
     BUILTIN_MONOCHROME_CTB as _BUILTIN_MONOCHROME_CTB,
@@ -2139,6 +2140,67 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
     return scene_out, tables_out
 
 
+def _cached_ctb_key(
+    doc: Any, src: Path, layouts: list[str], margin_mm: float,
+    font_name: str, coverage: set[int] | None, ctb: dict[int, CTBColorStyle],
+    custom: bool, monochrome: bool, cap_scale: float,
+) -> tuple[Any, ...] | None:
+    digest = _delivery_reuse.plot_digest(doc, "source")
+    if digest is None or custom or layouts != ["Model"]:
+        return None
+    # A registered face can change under the same name. Bind both its file
+    # contents and the selected subfont/coverage, including the symbol policy.
+    face = pdfmetrics.getFont(font_name).face
+    filename = getattr(face, "filename", None)
+    if not filename or not isinstance(filename, (str, Path)):
+        return None
+    try:
+        font_sha = sha256_file(Path(filename))
+    except OSError:
+        return None
+    return (digest, src.stem, margin_mm, font_name, font_sha, cap_scale, frozenset(coverage or ()),
+            repr(ctb), monochrome, repr(LINETYPE_DASH_PATTERNS))
+
+
+def _finish_ctb_plot(
+    src: Path, dst: Path, doc_obj: Any, layouts_to_render: list[str],
+    ctb_source: str | Path | None, pdf_bytes: bytes, pages_meta: list[dict[str, Any]],
+    rendered_scenes: dict[str, dict[str, Any]], precomputed_expected_by_layout: dict[str, Any],
+    dxf_tables: dict[str, Any] | None, _out_scenes: dict[str, dict[str, Any]] | None,
+    *, reused: bool,
+) -> dict[str, Any]:
+    import hashlib as _hashlib_rl
+
+    dst.write_bytes(pdf_bytes)
+    if _out_scenes is not None:
+        _out_scenes.update(rendered_scenes)
+    ctb_ver = verify_pdf_ctb_plot_styles(
+        src,
+        dst,
+        layout_names=layouts_to_render,
+        ctb_source=ctb_source,
+        doc=doc_obj,
+        precomputed_scenes=rendered_scenes,
+        dxf_tables=dxf_tables,
+        _pdf_bytes=pdf_bytes,
+        _precomputed_expected=precomputed_expected_by_layout,
+    )
+    first_page_size = pages_meta[0]["page_size_pt"] if pages_meta else (0.0, 0.0)
+    return {
+        "pdf_path": str(dst),
+        "sha256": _hashlib_rl.sha256(pdf_bytes).hexdigest(),
+        "size": len(pdf_bytes),
+        "layout_name": layouts_to_render[0],
+        "layout_names": layouts_to_render,
+        "page_count": len(pages_meta),
+        "pages": pages_meta,
+        "primitive_count": sum(p["primitive_count"] for p in pages_meta),
+        "render_reused": reused,
+        "page_size_pt": first_page_size,
+        "ctb_stream_verification": ctb_ver,
+    }
+
+
 def export_dxf_vector_pdf_with_ctb(
     dxf_path: Path | str,
     pdf_path: Path | str,
@@ -2151,8 +2213,6 @@ def export_dxf_vector_pdf_with_ctb(
     _out_scenes: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Render a true vector PDF (single or multi-page) from `dxf_path` with `.ctb` entity/layer colors & lineweights."""
-    import hashlib as _hashlib_rl
-
     src = Path(dxf_path).expanduser().resolve(strict=True)
     dst = Path(pdf_path).expanduser().resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -2164,6 +2224,18 @@ def export_dxf_vector_pdf_with_ctb(
     monochrome_ctb = _is_monochrome_ctb_source(ctb_source)
     font_name, supported_cps = _ensure_cjk_pdf_font_info()
     cap_scale = _reportlab_cap_scale(font_name)
+
+    key = _cached_ctb_key(
+        doc_obj, src, layouts_to_render, margin_mm, font_name, supported_cps,
+        ctb_map, custom_ctb, monochrome_ctb, cap_scale,
+    )
+    cached = _delivery_reuse.previous_plot("reportlab", key)
+    if cached is not None:
+        pdf_bytes, (pages_meta, rendered_scenes, expected) = cached
+        return _finish_ctb_plot(
+            src, dst, doc_obj, layouts_to_render, ctb_source, pdf_bytes, pages_meta,
+            rendered_scenes, expected, None, _out_scenes, reused=True,
+        )
 
     fast_ms_pair = (
         _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj)
@@ -2193,7 +2265,6 @@ def export_dxf_vector_pdf_with_ctb(
 
         pages_meta: list[dict[str, Any]] = []
         rendered_scenes: dict[str, dict[str, Any]] = {}
-        total_primitives = 0
 
         for ln in layouts_to_render:
             if ln == "Model" and fast_ms_scene is not None:
@@ -2528,7 +2599,6 @@ def export_dxf_vector_pdf_with_ctb(
 
             c.showPage()
             prim_cnt = len(scene["primitives"])
-            total_primitives += prim_cnt
             pages_meta.append(
                 {
                     "layout_name": scene["active_layout"],
@@ -2545,35 +2615,16 @@ def export_dxf_vector_pdf_with_ctb(
 
         c.save()
         pdf_bytes = rl_buf.getvalue()
-        dst.write_bytes(pdf_bytes)
     finally:
         _rl_cfg.useA85 = _prev_rl_a85
-    if _out_scenes is not None:
-        _out_scenes.update(rendered_scenes)
-    ctb_ver = verify_pdf_ctb_plot_styles(
-        src,
-        dst,
-        layout_names=layouts_to_render,
-        ctb_source=ctb_source,
-        doc=doc_obj,
-        precomputed_scenes=rendered_scenes,
-        dxf_tables=dxf_tables,
-        _pdf_bytes=pdf_bytes,
-        _precomputed_expected=precomputed_expected_by_layout,
+    if fast_ms_pair is not None and pages_meta[0]["primitive_count"] > 2000:
+        _delivery_reuse.remember_plot(
+            "reportlab", key, pdf_bytes, (pages_meta, rendered_scenes, precomputed_expected_by_layout),
+        )
+    return _finish_ctb_plot(
+        src, dst, doc_obj, layouts_to_render, ctb_source, pdf_bytes, pages_meta,
+        rendered_scenes, precomputed_expected_by_layout, dxf_tables, _out_scenes, reused=False,
     )
-    first_page_size = pages_meta[0]["page_size_pt"] if pages_meta else (0.0, 0.0)
-    return {
-        "pdf_path": str(dst),
-        "sha256": _hashlib_rl.sha256(pdf_bytes).hexdigest(),
-        "size": len(pdf_bytes),
-        "layout_name": layouts_to_render[0],
-        "layout_names": layouts_to_render,
-        "page_count": len(pages_meta),
-        "pages": pages_meta,
-        "primitive_count": total_primitives,
-        "page_size_pt": first_page_size,
-        "ctb_stream_verification": ctb_ver,
-    }
 
 
 def _resolve_opensource_plot_layouts(
@@ -3888,6 +3939,46 @@ def _try_fast_matplotlib_line_collection(
     return True
 
 
+def _cached_replot_key(
+    doc: Any, layouts: list[str], pages: Sequence[dict[str, Any]], margin: float,
+    nonplot: set[str], has_non_ascii: bool, mpl: Any,
+) -> tuple[Any, ...] | None:
+    digest = _delivery_reuse.plot_digest(doc, "readback")
+    if digest is None or layouts != ["Model"]:
+        return None
+    if has_non_ascii:
+        prop = _get_matplotlib_cjk_font_prop() or _get_matplotlib_cjk_fallback_font_prop()
+        path = prop.get_file() if prop is not None else None
+        if not path:
+            return None
+        try:
+            font = (str(prop), sha256_file(Path(path)))
+        except OSError:
+            return None
+    else:
+        font = None
+    return (digest, json.dumps(pages, sort_keys=True), margin, frozenset(nonplot),
+            font, mpl.__version__, repr(sorted(mpl.rcParams.copy().items())))
+
+
+def _write_replot(
+    dst: Path, mpl_pdf_bytes: bytes, target_layouts: list[str],
+    outline_fonts: list[dict[str, str]], *, reused: bool,
+) -> dict[str, Any]:
+    dst.write_bytes(mpl_pdf_bytes)
+    import hashlib as _hashlib_mpl
+
+    return {
+        "pdf_path": str(dst),
+        "sha256": _hashlib_mpl.sha256(mpl_pdf_bytes).hexdigest(),
+        "size": len(mpl_pdf_bytes),
+        "page_count": len(target_layouts),
+        "render_reused": reused,
+        "backend": "ezdxf_matplotlib_pdf",
+        "outline_font_replacements": outline_fonts,
+    }
+
+
 def _export_dxf_matplotlib_pdf(
     dxf_path: Path,
     pdf_path: Path,
@@ -3953,6 +4044,12 @@ def _export_dxf_matplotlib_pdf(
                         break
                 if has_non_ascii_text:
                     break
+            key = _cached_replot_key(
+                doc_obj, target_layouts, pages_meta, margin_mm, extra_np_cf, has_non_ascii_text, matplotlib,
+            )
+            cached = _delivery_reuse.previous_plot("matplotlib", key)
+            if cached is not None:
+                return _write_replot(dst, cached[0], target_layouts, cached[1], reused=True)
             import io as _io_mpl
             import logging as _logging
 
@@ -4020,6 +4117,8 @@ def _export_dxf_matplotlib_pdf(
                                 coord_to_mm=eff_coord_to_mm,
                                 extra_non_plottable_cf=extra_np_cf,
                             ):
+                                # The general glyph path can depend on external fonts.
+                                key = None
                                 from ezdxf.addons.drawing.config import ColorPolicy, Configuration
                                 from cad_skill_core.rendering.glyph_paths import (
                                     GlyphAwareMatplotlibBackend, draw_checked_outline_layout,
@@ -4049,17 +4148,8 @@ def _export_dxf_matplotlib_pdf(
                 lyr.on()
 
     mpl_pdf_bytes = mpl_buf.getvalue()
-    dst.write_bytes(mpl_pdf_bytes)
-    import hashlib as _hashlib_mpl
-
-    return {
-        "pdf_path": str(dst),
-        "sha256": _hashlib_mpl.sha256(mpl_pdf_bytes).hexdigest(),
-        "size": len(mpl_pdf_bytes),
-        "page_count": len(target_layouts),
-        "backend": "ezdxf_matplotlib_pdf",
-        "outline_font_replacements": outline_fonts,
-    }
+    _delivery_reuse.remember_plot("matplotlib", key, mpl_pdf_bytes, outline_fonts)
+    return _write_replot(dst, mpl_pdf_bytes, target_layouts, outline_fonts, reused=False)
 
 
 _LIBREDWG_ROUNDTRIP_CACHE: dict[tuple[str, ...], dict[str, Any]] = {}
@@ -4193,7 +4283,11 @@ def _run_opensource_vector_delivery_verification_impl(
     started = time.monotonic()
     src = Path(source_dxf).expanduser().resolve(strict=True)
     src_sha = sha256_file(src)
-    src_doc = read_dxf_readonly_cached(src, _expected_sha256=src_sha)
+    src_doc = (
+        _delivery_reuse.private_copy(src, src_sha, "source", _private_drawing, _check_delivery_file)
+        if _delivery_reuse.large_dxf(src)
+        else read_dxf_readonly_cached(src, _expected_sha256=src_sha)
+    )
     from .delivery_evidence import _delivery_json_path
     from .native_ops import _checked_output_stem, _publish_output_safe
     from cad_skill_core.revision.common import atomic_write_text
@@ -4239,6 +4333,13 @@ def _run_opensource_vector_delivery_verification_impl(
     rendered_plot_scenes: dict[str, dict[str, Any]] = {}
     pdf_info: dict[str, Any] | None = None
 
+    def _render_primary() -> dict[str, Any]:
+        with _delivery_reuse.plotting(src_doc, src_sha, "source"):
+            return export_dxf_vector_pdf_with_ctb(
+                src, delivered_pdf, layout_names=layouts, ctb_source=ctb_source,
+                doc=src_doc, _out_scenes=rendered_plot_scenes,
+            )
+
     rb_doc: Any | None = None
     if dwg_attempted:
         from concurrent.futures import ThreadPoolExecutor
@@ -4267,7 +4368,15 @@ def _run_opensource_vector_delivery_verification_impl(
             # audit() may repair a drawing in place. Keep the shared source and
             # its handle generator untouched, including when running in parallel.
             if d_obj is src_doc:
-                d_obj = _private_drawing(p_dxf)
+                d_obj = _delivery_reuse.private_copy(
+                    p_dxf, expected_sha, "source", _private_drawing, _check_delivery_file,
+                )
+            elif _delivery_reuse.has_snapshot("readback", expected_sha):
+                # Inspect a detached copy. An audit fix must not become part of
+                # the plot or of the reversible edit probe on the saved export.
+                d_obj = _delivery_reuse.private_copy(
+                    p_dxf, expected_sha, "readback", _private_drawing, _check_delivery_file,
+                )
             aud = d_obj.audit()
             rt_issues: list[Any] = []
             if aud.has_errors:
@@ -4687,7 +4796,9 @@ def _run_opensource_vector_delivery_verification_impl(
                 dwg_sha = rt_cached_hit["dwg_sha256"]
                 _check_delivery_file(rb_hit_p, rb_sha)
                 _check_delivery_file(cand_dwg_p_hit, dwg_sha)
-                rb_doc = _private_drawing(rb_hit_p)
+                rb_doc = _delivery_reuse.private_copy(
+                    rb_hit_p, rb_sha, "readback", _private_drawing, _check_delivery_file,
+                )
                 _check_delivery_file(src, src_sha)
                 published_dwg = _native_ops_mod._publish_output_safe(
                     cand_dwg_p_hit, out_root / f"{stem}.dwg", expected_sha256=dwg_sha
@@ -4756,14 +4867,7 @@ def _run_opensource_vector_delivery_verification_impl(
                     fut_dwg = pool.submit(_libredwg_roundtrip_worker)
                     # Render primary CTB PDF + pre-compute & cache source DXF structure summary concurrently on main thread
                     # while C subprocesses (`dxf2dwg` + `dwg2dxf`) run with zero Python GIL contention!
-                    pdf_info = export_dxf_vector_pdf_with_ctb(
-                        src,
-                        delivered_pdf,
-                        layout_names=layouts,
-                        ctb_source=ctb_source,
-                        doc=src_doc,
-                        _out_scenes=rendered_plot_scenes,
-                    )
+                    pdf_info = _render_primary()
                     _, src_audit_issues = _fast_summarize_for_roundtrip(src, src_doc, src_sha)
                     worker_out = fut_dwg.result()
 
@@ -4777,7 +4881,9 @@ def _run_opensource_vector_delivery_verification_impl(
                     _check_delivery_file(raw_rb_done, rb_sha)
                     try:
                         try:
-                            parsed_rb = _private_drawing(raw_rb_done)
+                            parsed_rb = _delivery_reuse.private_copy(
+                                raw_rb_done, rb_sha, "readback", _private_drawing, _check_delivery_file,
+                            )
                             final_rb_p = raw_rb_done
                         except (OSError, ezdxf.DXFError, UnicodeError):
                             from ezdxf import recover
@@ -5073,14 +5179,7 @@ def _run_opensource_vector_delivery_verification_impl(
 
     # 2. Primary `.ctb` vector PDF (ReportLab) + genuinely independent secondary replot PDF (ezdxf + Matplotlib)
     if pdf_info is None:
-        pdf_info = export_dxf_vector_pdf_with_ctb(
-            src,
-            delivered_pdf,
-            layout_names=layouts,
-            ctb_source=ctb_source,
-            doc=src_doc,
-            _out_scenes=rendered_plot_scenes,
-        )
+        pdf_info = _render_primary()
     _check_delivery_file(src, src_sha)
     delivered_pdf = _publish_output_safe(
         delivered_pdf, out_root / f"{stem}.pdf", expected_sha256=pdf_info["sha256"]
@@ -5110,14 +5209,15 @@ def _run_opensource_vector_delivery_verification_impl(
     ]
     replot_info = None
     try:
-        replot_info = _export_dxf_matplotlib_pdf(
-            replot_source,
-            replot_pdf,
-            pages_meta=pdf_info["pages"],
-            layout_names=layouts,
-            doc=replot_doc,
-            extra_non_plottable_layers=src_non_plottable_layers,
-        )
+        with _delivery_reuse.plotting(replot_doc, rb_sha if replot_doc is rb_doc else None, "readback"):
+            replot_info = _export_dxf_matplotlib_pdf(
+                replot_source,
+                replot_pdf,
+                pages_meta=pdf_info["pages"],
+                layout_names=layouts,
+                doc=replot_doc,
+                extra_non_plottable_layers=src_non_plottable_layers,
+            )
     except Exception as exc:
         pdf_check_status = "failed"
         pdf_summary = f"Independent ezdxf+Matplotlib PDF replot failed on {replot_source.name}: {exc}"
@@ -5215,6 +5315,8 @@ def _run_opensource_vector_delivery_verification_impl(
             "summary": pdf_summary,
             "replot_backend": replot_backend_name,
             "replot_source": str(replot_source),
+            "primary_render_reused": bool(pdf_info.get("render_reused")),
+            "replot_render_reused": bool((replot_info or {}).get("render_reused")),
             "outline_font_replacements": (replot_info or {}).get("outline_font_replacements", []),
             "missing_evidence": [] if pdf_check_status == "passed" else ["pdf_independent_replot_compare"],
             "pdf_compare": pdf_cmp,
