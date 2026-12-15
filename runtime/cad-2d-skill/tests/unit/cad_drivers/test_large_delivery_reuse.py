@@ -12,6 +12,10 @@ import pytest
 from cad_skill_core.cad_drivers import _delivery_reuse as reuse, vector_pdf_delivery as plots
 
 
+# Stay above the 512 KiB threshold even with single-byte line endings.
+_LINE_COUNT = 5200
+
+
 @pytest.fixture
 def sheet(tmp_path, monkeypatch):
     monkeypatch.setattr(reuse, "_drawings", {})
@@ -20,10 +24,11 @@ def sheet(tmp_path, monkeypatch):
     doc = ezdxf.new("R2010")
     doc.units = 4
     msp = doc.modelspace()
-    for i in range(4200):
+    for i in range(_LINE_COUNT):
         x, y = i % 100, i // 100
         msp.add_line((x, y), (x + 0.25, y + 0.5))
-    doc.saveas(path)
+    with path.open("w", encoding=doc.output_encoding, newline="\n") as stream:
+        doc.write(stream)
     assert reuse.large_dxf(path)
     return path, hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -49,7 +54,7 @@ def test_private_parse_is_bound_to_the_exact_bytes_even_during_a_temporary_swap(
 
     monkeypatch.setattr(reuse, "parse_dxf_bytes", swap_during_parse)
     first = _read(path, digest)
-    assert len(first.modelspace()) == 4200
+    assert len(first.modelspace()) == _LINE_COUNT
     monkeypatch.setattr(reuse, "parse_dxf_bytes", lambda _: pytest.fail("snapshot was not used"))
     assert _read(path, digest).modelspace()[0].dxf.end == (0.25, 0.5, 0)
 
@@ -63,14 +68,14 @@ def test_exact_bytes_return_detached_readbacks_with_current_paths(sheet, tmp_pat
     reopened.modelspace()[0].dxf.start = (17, 19)
     reopened.layers.get("0").lock()
     reopened.modelspace().add_circle((1, 2), 3)
-    assert not source.layers.get("0").is_locked() and len(source.modelspace()) == 4200
+    assert not source.layers.get("0").is_locked() and len(source.modelspace()) == _LINE_COUNT
 
     other = tmp_path / "readback.dxf"
     shutil.copyfile(path, other)
     monkeypatch.setattr(plots, "_private_drawing", lambda p: pytest.fail(f"redundant parse of {p}"))
     copy = _read(other, digest, "readback")
     assert copy is not reopened and copy is not source
-    assert Path(copy.filename) == other and len(copy.modelspace()) == 4200
+    assert Path(copy.filename) == other and len(copy.modelspace()) == _LINE_COUNT
     assert copy.modelspace()[0].doc is copy and copy.modelspace()[0].dxf.start == (0, 0, 0)
     assert str(copy.entitydb.handles) == seed
     probe = plots._probe_readback_entity(copy)
