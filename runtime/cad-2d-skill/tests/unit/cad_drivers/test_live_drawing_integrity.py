@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -221,7 +222,11 @@ def test_com_requires_ordered_progress_and_completion(annotated, tmp_path, monke
     proc = SimpleNamespace(stdout=io.StringIO(stdout), stderr=io.StringIO(""), wait=lambda timeout: 0, poll=lambda: 0)
     monkeypatch.setattr(live_draw, "_is_windows", lambda: True)
     monkeypatch.setattr(live_draw, "_resolve_windows_powershell", lambda: tmp_path / "worker.exe")
-    monkeypatch.setattr(live_draw.subprocess, "Popen", lambda *_a, **_k: proc)
+    def launch(args, **kwargs):
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        return proc
+
+    monkeypatch.setattr(live_draw.subprocess, "Popen", launch)
     result = live_draw.live_draw_journal(
         *annotated, tmp_path / "out", mode="com", pace_ms=0,
         on_stage=lambda n, total, title: seen.append((n, total, title)),
@@ -341,6 +346,7 @@ def test_com_snapshot_handles_timeout_and_missing_export_without_stale_file(tmp_
     (tmp_path / "live_snapshot.dxf").write_bytes(b"previous user drawing")
     def run(argv, **kwargs):
         assert "-STA" in argv
+        assert kwargs["stdin"] == subprocess.DEVNULL
         script = argv[-1]
         assert "待核验.dwg" in script and "[guid]::NewGuid()" in script
         assert ".Delete()" in script and "SelectionSets.Item" not in script
@@ -352,6 +358,31 @@ def test_com_snapshot_handles_timeout_and_missing_export_without_stale_file(tmp_
     assert result["status"] == "export_failed" and result["error"]
     assert result["preview_png_path"] is None
     assert (tmp_path / "live_snapshot.dxf").read_bytes() == b"previous user drawing"
+
+
+def test_probe_is_noninteractive_and_uses_only_system_modules(tmp_path, monkeypatch):
+    system = tmp_path / "System32"
+    ps = system / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    monkeypatch.setenv("PSModulePath", str(tmp_path / "untrusted"))
+    monkeypatch.setattr(live_session, "trusted_system_directory", lambda: system)
+    monkeypatch.setattr(live_session, "_resolve_windows_powershell", lambda: ps)
+    monkeypatch.setattr(live_session, "os", SimpleNamespace(
+        name="nt", environ=os.environ, pathsep=";",
+    ))
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        assert kwargs["env"]["PSModulePath"] == str(ps.parent / "Modules")
+        return SimpleNamespace(returncode=0, stderr="", stdout=(
+            '{"driver_id":"autocad","prog_id":"AutoCAD.Application","doc_name":"已有图纸.dwg","doc_full_name":""}'
+        ))
+
+    monkeypatch.setattr(live_session.subprocess, "run", run)
+    result = live_session._probe_windows_active_com("autocad")
+    assert result["connected"] and result["doc_name"] == "已有图纸.dwg"
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("conflict", ["preexisting", "edited", "removed"])

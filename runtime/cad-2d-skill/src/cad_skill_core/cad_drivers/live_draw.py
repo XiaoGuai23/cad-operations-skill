@@ -497,6 +497,7 @@ def live_draw_journal(
         proc = subprocess.Popen(
             [str(ps_exe), "-STA", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
             env=_minimal_powershell_env(out, ps_exe=ps_exe),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

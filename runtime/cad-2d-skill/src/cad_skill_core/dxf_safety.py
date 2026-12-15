@@ -6,7 +6,9 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 import hashlib
+import io
 from math import isfinite
+import os
 from pathlib import Path
 import re
 import threading
@@ -460,16 +462,60 @@ def inspect_dxf_safety_limits(
 
     resolved = Path(dxf_path).resolve(strict=True)
     with resolved.open("rb") as bstream:
-        prefix = bstream.read(len(BINARY_DXF_SENTINEL))
-        if prefix == BINARY_DXF_SENTINEL:
-            data = prefix + bstream.read()
-            return _inspect_binary_dxf(
-                resolved,
-                data,
-                max_entities=max_entities,
-                max_abs_coord=max_abs_coord,
-                max_insert_cells=max_insert_cells,
-            )
+        return _inspect_dxf_stream(
+            resolved, bstream, max_entities=max_entities, max_abs_coord=max_abs_coord,
+            max_insert_cells=max_insert_cells,
+        )
+
+
+def parse_dxf_bytes(data: bytes) -> Any:
+    """Parse the exact DXF snapshot supplied by the caller, without repairs or text changes."""
+    import ezdxf
+    from ezdxf.filemanagement import dxf_stream_info
+    from ezdxf.lldxf.tagger import binary_tags_loader
+
+    if data.startswith(BINARY_DXF_SENTINEL):
+        return ezdxf.document.Drawing.load(binary_tags_loader(data, errors="surrogateescape"))
+    # Only the header is needed for the legacy code page. Stream both passes
+    # to avoid a second full-sized Unicode copy for large referenced drawings.
+    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="ignore") as header:
+        info = dxf_stream_info(header)
+    with io.TextIOWrapper(io.BytesIO(data), encoding=info.encoding, errors="surrogateescape") as stream:
+        return ezdxf.read(stream)
+
+
+def read_xref_bytes(path: Path) -> bytes:
+    """Take a size-bounded snapshot for XREF content checks and hashing."""
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > DEFAULT_MAX_INPUT_BYTES:
+            raise MCPSandboxError(f"XREF file exceeds {DEFAULT_MAX_INPUT_BYTES} byte limit: {path.name}")
+        data = stream.read(size + 1)
+    if len(data) != size:
+        raise MCPSandboxError(f"XREF size changed while reading: {path.name}")
+    return data
+
+
+def inspect_xref_bytes(path: Path, data: bytes, *, max_entities: int = DEFAULT_MAX_DXF_ENTITIES) -> None:
+    with io.BytesIO(data) as stream:
+        _inspect_dxf_stream(path, stream, max_entities=max_entities)
+
+
+def _inspect_dxf_stream(
+    resolved: Path,
+    bstream: Any,
+    *,
+    max_entities: int = DEFAULT_MAX_DXF_ENTITIES,
+    max_abs_coord: float = DEFAULT_MAX_ABS_COORD,
+    max_insert_cells: int = DEFAULT_MAX_INSERT_ARRAY_CELLS,
+) -> dict[str, int | float]:
+    prefix = bstream.read(len(BINARY_DXF_SENTINEL))
+    bstream.seek(0)
+    if prefix == BINARY_DXF_SENTINEL:
+        return _inspect_binary_dxf(
+            resolved, bstream.read(), max_entities=max_entities,
+            max_abs_coord=max_abs_coord, max_insert_cells=max_insert_cells,
+        )
 
     def _ascii_pairs(stream: Any) -> Any:
         while True:
@@ -491,7 +537,7 @@ def inspect_dxf_safety_limits(
             yield code_int, val_line.strip()
 
     # Fast line-pair scan before full DOM materialization
-    with resolved.open("r", encoding="utf-8", errors="replace") as stream:
+    with io.TextIOWrapper(bstream, encoding="utf-8", errors="replace") as stream:
         return _scan_dxf_tag_stream(
             _ascii_pairs(stream),
             filename=resolved.name,

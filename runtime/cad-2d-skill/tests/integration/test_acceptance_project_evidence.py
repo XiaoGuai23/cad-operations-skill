@@ -422,6 +422,85 @@ def test_delivery_checks_cached_placeholder_values_before_passing(tmp_path):
     assert {m["displayed_value"] for m in truth["evidence"]["dimension_geometry_mismatches"]} == {10000, 2000}
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+def test_libredwg_project_readback_stays_on_the_selected_driver(tmp_path, monkeypatch, persistent):
+    import tempfile
+
+    from cad_skill_core.cad_drivers import native_ops
+    from cad_skill_core.inspection import project_editability
+
+    if not native_ops._libredwg_converter_status()["ready"]:
+        pytest.skip("Requires LibreDWG writer and reader")
+    pytest.importorskip("matplotlib")
+    src, rules = _drawing_and_rules(tmp_path)
+    original = sha256_file(src)
+
+    def reject_native(*args, **kwargs):
+        pytest.fail("An explicit LibreDWG delivery attempted unrelated CAD discovery")
+
+    snapshots = []
+    convert = project_editability.convert_dwg_to_dxf_verified
+
+    def observe(snapshot, output, **kwargs):
+        assert kwargs.get("libredwg_only") is True
+        snapshots.append((snapshot.resolve(), sha256_file(snapshot)))
+        return convert(snapshot, output, **kwargs)
+
+    monkeypatch.setattr(project_editability, "convert_dwg_to_dxf_verified", observe)
+    monkeypatch.setattr(native_ops, "execute_native_cad_job", reject_native)
+    monkeypatch.setattr(native_ops, "select_preferred_installation", reject_native)
+    # Keep the implicit delivery in the same ordinary, isolated test directory.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    dest = src.parent / "output" if persistent else None
+    report = ua.run_unified_acceptance(
+        src, tier="delivery", run_native_delivery=True, driver_preference="opensource",
+        delivery_output_dir=dest, editability_rules=rules,
+    )
+    formal = report["checks_by_id"]["formal_dwg_pdf_delivery"]
+    assert formal["status"] == "passed", formal["summary_zh"]
+    assert formal["evidence"]["driver"]["driver_id"] == "libredwg"
+    project = report["checks_by_id"]["project_editability"]
+    assert project["status"] == "passed", project
+    assert project["evidence"]["readback_driver"] == "libredwg"
+    assert project["evidence"]["required_readback_driver"] == "libredwg"
+    assert project["evidence"]["observations"]["layers"][0]["counts"]["DIMENSION"] == 2
+    assert sha256_file(src) == original
+    assert len(snapshots) == 1
+    assert snapshots[0][1] == project["evidence"]["delivered_dwg_sha256"]
+    assert not snapshots[0][0].exists()
+    if persistent:
+        dwg = Path(formal["evidence"]["bound_files"]["delivered_dwg"]["path"]).resolve()
+        assert snapshots[0][0] != dwg and snapshots[0][1] == sha256_file(dwg)
+        repeated = ua.run_unified_acceptance(
+            src, tier="delivery", run_native_delivery=False, driver_preference="opensource",
+            delivery_evidence_path=dest / "delivery-evidence.json", editability_rules=rules,
+        )
+        checked = repeated["checks_by_id"]["project_editability"]
+        assert checked["status"] == "passed" and checked["evidence"]["readback_driver"] == "libredwg"
+        assert len(snapshots) == 2 and snapshots[1][0] != dwg and not snapshots[1][0].exists()
+        assert snapshots[1][1] == sha256_file(dwg)
+        original_state = ua.verify_acceptance_report_freshness(
+            repeated, expected_target_dxf=src, expected_editability_rules=rules,
+        )
+        assert original_state["fresh"], original_state["mismatches"]
+        for key in ("readback_driver", "required_readback_driver", None):
+            altered = copy.deepcopy(repeated)
+            for row in [*altered["checks"], altered["checks_by_id"]["project_editability"]]:
+                if row["id"] != "project_editability":
+                    continue
+                if key is None:
+                    row["evidence"].pop("required_readback_driver", None)  # legacy report
+                else:
+                    row["evidence"][key] = "unrelated"
+            state = ua.verify_acceptance_report_freshness(
+                altered, expected_target_dxf=src, expected_editability_rules=rules,
+            )
+            if key is None:
+                assert state["fresh"], state
+            else:
+                assert "project_editability:invalid_readback_result" in state["mismatches"]
+
+
 def test_real_layer_properties_bound_after_delivery_and_tamper(tmp_path):
     if not probe_dwg_converter_status()["ready"]:
         pytest.skip("Requires a DWG writer and reader")

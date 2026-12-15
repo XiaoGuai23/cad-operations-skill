@@ -19,6 +19,8 @@ Generate audited 2D/3D CAD deliverables **from scratch** or revise authoritative
 
 正式出图时记录交付文件、校验值、布局页序和未验证项。可从[机械板规则示例](examples/project-editability.json)起步，按项目核对图层属性和原生对象。检查最终 PDF 的中文、工程符号和标注间距。DWG 回读发现图层状态、颜色、线型、尺寸倍率、显示文字或填充边界变化时，先查明原因再重新验收。旧证据缺少图层或可编辑几何比对，或旧开源证据缺少回读哈希、对象编辑记录时，在新目录重新验收。开源回读仅证明报告列出的文件检查，原生 CAD 的夹点操作和关联更新需要另行实测。
 
+复制整套图纸或更换外部参照后，重新打开目标目录的主图，核对实际挂载路径及图纸空间中的标注。按最终纸幅检查长文字和旋转文字是否越界。记录 PDF 中能检索的原文、可见字形及缺字位置，原生 CAD 的字体替换情况另列。
+
 ## 1. What Can Be Drafted From Scratch vs. Revised
 
 - **Mechanical 2D From-Scratch Drafting**:

@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 from xml.sax.saxutils import escape, quoteattr
@@ -326,18 +327,27 @@ def draw_bus_tap(d: Diagram, x: float, y_bus: float, is_double: bool, direction:
     return y_merge
 
 
+@lru_cache(maxsize=512)
+def _visual_cell(ch: str) -> float:
+    return 0.95 if ord(ch) >= 0x2E80 else (0.35 if ch in " .,:;|!il1-'()" else 0.58)
+
+
 def _vis_units(text: str) -> float:
-    return sum(0.95 if ord(ch) >= 0x2E80 else (0.35 if ch in " .,:;|!il1-'()" else 0.58) for ch in str(text))
+    return sum(map(_visual_cell, str(text)))
+
+
+@lru_cache(maxsize=512)
+def _cap_cell(ch: str) -> float:
+    if ord(ch) >= 0x2E80 or ch in "MW@":
+        return 1.45
+    if ch in " .,:;|!il-'()/":
+        return 0.48
+    return 1.05 if ch.isupper() or ord(ch) > 127 else 0.8
 
 
 def _cap_advance_units(text: str) -> float:
     """Conservative cell widths per DXF cap-height for horizontal labels."""
-    return sum(
-        1.45 if ord(ch) >= 0x2E80 or ch in "MW@" else
-        0.48 if ch in " .,:;|!il-'()/" else
-        1.05 if ch.isupper() or ord(ch) > 127 else 0.8
-        for ch in text
-    )
+    return sum(map(_cap_cell, text))
 
 
 def _resolve_titleblock_geometry(width: float, height: float) -> Tuple[float, float, float, float]:
@@ -3200,8 +3210,11 @@ def _solve_sld_layout_plan_with_diagram(
         b_scale = min(0.78, max(0.50, pitch_mm / 21.0))
         if orient in ("up", "down"):
             b_scale = min(b_scale, max(0.24, (max(5.0, avail_v) - 1.0) / (tap_c + denom_r)))
-        max_f_vis = max((_cap_advance_units(fb) for fb in feeders), default=3.0)
-        rot_deg = 90.0 if (pitch_mm < 15.0 or (0.84 * pitch_mm) / max(1.2, max_f_vis) < 1.32) else 0.0
+        rot_deg = 90.0
+        if pitch_mm >= 15.0:
+            max_f_vis = max(map(_cap_advance_units, feeders), default=3.0)
+            if (0.84 * pitch_mm) / max(1.2, max_f_vis) >= 1.32:
+                rot_deg = 0.0
 
         for sx1, sx2 in secs:
             min_border_margin = min(min_border_margin, sx1 - inner_border[0], inner_border[2] - sx2)
@@ -3288,7 +3301,7 @@ def _solve_sld_layout_plan_with_diagram(
             continue
         edata = ent_obj.data
         lay = edata.get("layer", "0") or "0"
-        if lay in ("BORDER", "FRAME", "TITLE") or str(lay).upper() in ("BORDER", "FRAME", "TITLE"):
+        if lay not in ("WIRE", "EQUIP", "BUS", "TEXT") and str(lay).upper() in ("BORDER", "FRAME", "TITLE"):
             continue
         ekind = ent_obj.kind
         if ekind == "line":
@@ -3811,7 +3824,7 @@ class _CoordinateStrings(dict[float, str]):
 
     def __missing__(self, value: float) -> str:
         text = str(value)
-        if value and len(self) < 16384:  # Preserve both signs of zero.
+        if value and len(self) < 32768:  # Preserve both signs of zero.
             self[value] = text
         return text
 
@@ -3931,8 +3944,8 @@ def _export_dxf_impl(d: Diagram, path: Path, *, unicode_font: str | None = None)
                     handles.append(h_hex)
                     ent_chunks.append(
                         f"  0\nTEXT\n  5\n{h_hex}\n330\n{msp_owner}\n100\nAcDbEntity\n  8\n{layer}\n100\nAcDbText\n"
-                        f" 10\n{xv}\n 20\n{yv}\n 30\n0.0\n 40\n{sz}\n  1\n{dxf_txt}{rot_part}\n  7\nCN{halign_part}\n"
-                        f" 11\n{xv}\n 21\n{yv}\n 31\n0.0\n100\nAcDbText\n 73\n2{xd_part}"
+                        f" 10\n{coord[xv]}\n 20\n{coord[yv]}\n 30\n0.0\n 40\n{coord[sz]}\n  1\n{dxf_txt}{rot_part}\n  7\nCN{halign_part}\n"
+                        f" 11\n{coord[xv]}\n 21\n{coord[yv]}\n 31\n0.0\n100\nAcDbText\n 73\n2{xd_part}"
                     )
                 else:
                     handles.append("")
@@ -4041,11 +4054,15 @@ def register_reportlab_font_file(font_name: str, font_path: str | Path, *, subfo
         return False
     if font_name in pdfmetrics.getRegisteredFontNames():
         return True
+    from cad_skill_core.fonts.pdf_unifont import preserve_shared_advances
+
     is_ttc = fp.suffix.lower() == ".ttc"
     trial_kwargs = ({"subfontIndex": int(subfont_index)}, {}) if is_ttc else ({},)
     for kwargs in trial_kwargs:
         try:
-            pdfmetrics.registerFont(TTFont(font_name, str(fp), **kwargs))
+            font = TTFont(font_name, str(fp), **kwargs)
+            preserve_shared_advances(font.face)
+            pdfmetrics.registerFont(font)
             return True
         except Exception:
             continue
@@ -4089,6 +4106,11 @@ def choose_pdf_font(*, require_diameter: bool = False, required_chars: set[str] 
                     fallback = fallback or name
                     continue
                 return name
+        from cad_skill_core.fonts.pdf_unifont import pdf_unifont
+
+        common = pdf_unifont(required_chars or set())
+        if common is not None:
+            return common.fontName
         if fallback and not required_chars:
             return fallback
     if required_chars:

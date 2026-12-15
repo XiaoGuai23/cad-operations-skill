@@ -2372,6 +2372,20 @@ def run_unified_acceptance(
     should_run_native = bool(run_native_delivery) if run_native_delivery is not None else (tier == "delivery")
 
     project_check = None
+
+    def check_project_dwg(delivery: dict[str, Any]) -> dict[str, Any]:
+        # Reopen a separate DWG copy even when a delivery readback is available.
+        # Keep the selected LibreDWG path for both temporary and saved deliveries.
+        driver = delivery.get("driver")
+        use_libredwg = (
+            str(driver_preference).strip().lower() == "opensource"
+            and isinstance(driver, dict) and driver.get("driver_id") == "libredwg"
+        )
+        bound = delivery.get("bound_files") or {}
+        return project_editability_check(
+            project_rules, rule_binding, bound.get("delivered_dwg"), libredwg_only=use_libredwg,
+        )
+
     if existing_deliv is not None and not run_native_delivery:
         allowed_ev_roots: list[Path] = [base_dir, existing_deliv.parent]
         sub_deliv_cand = base_dir / f"{dxf_path.stem}_delivery"
@@ -2524,9 +2538,7 @@ def run_unified_acceptance(
                     **_deliv_kw,
                 )
                 if project_rules is not None:
-                    project_check = project_editability_check(
-                        project_rules, rule_binding, (deliv_rep.get("bound_files") or {}).get("delivered_dwg")
-                    )
+                    project_check = check_project_dwg(deliv_rep)
         deliv_st = deliv_rep["status"]
         miss_deliv = list(deliv_rep.get("missing_evidence") or [])
         checks.append(
@@ -2609,8 +2621,7 @@ def run_unified_acceptance(
     if project_rules is not None:
         if project_check is None:
             # Stale external evidence exposes no trusted DWG binding at this level.
-            bound = checks[-1]["evidence"].get("bound_files") or {}
-            project_check = project_editability_check(project_rules, rule_binding, bound.get("delivered_dwg"))
+            project_check = check_project_dwg(formal["evidence"])
         checks.append(project_check)
 
     # Check 7: Dimension Provenance & Mating Assumption Confirmation (`dimension_provenance_and_assumptions`)
@@ -3214,7 +3225,14 @@ def verify_acceptance_report_freshness(
             driver = evidence.get("readback_driver")
             digest = evidence.get("readback_dxf_sha256")
             observations = evidence.get("observations")
-            if (not isinstance(driver, str) or driver.strip().lower() in ("", "dxf-passthrough")
+            # Older reports have no driver constraint. New pinned reports must
+            # agree with both the actual reader and the bound delivery driver.
+            delivery_driver = delivery.get("driver")
+            wrong_driver = "required_readback_driver" in evidence and (
+                evidence["required_readback_driver"] != "libredwg" or driver != "libredwg"
+                or not isinstance(delivery_driver, dict) or delivery_driver.get("driver_id") != "libredwg"
+            )
+            if (wrong_driver or not isinstance(driver, str) or driver.strip().lower() in ("", "dxf-passthrough")
                     or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
                     or evidence.get("findings") != [] or project.get("missing_evidence") != []
                     or not isinstance(observations, dict)

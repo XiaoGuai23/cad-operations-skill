@@ -1262,8 +1262,9 @@ def convert_dwg_to_dxf_verified(
     output_stem: str = "converted",
     work_dir: Path | None = None,
     timeout_seconds: float = 120.0,
+    libredwg_only: bool = False,
 ) -> dict[str, object]:
-    """Convert an uploaded `.dwg` into an audited `.dxf` using sanctioned CAD / ODA / LibreDWG drivers."""
+    """Convert to an audited DXF. A pinned LibreDWG readback never starts other drivers."""
 
     _checked_output_stem(output_stem)
     src = Path(input_dwg).expanduser().resolve()
@@ -1274,7 +1275,7 @@ def convert_dwg_to_dxf_verified(
         head_bytes = stream.read(64)
     if not (len(head_bytes) >= 6 and head_bytes[:4] == b"AC10" and head_bytes[4:6].isdigit()):
         # Handle ASCII/UTF-8 DXF accidentally saved with `.dwg` extension
-        if b"SECTION" in head_bytes or head_bytes.lstrip().startswith((b"0\r", b"0\n", b"999")):
+        if not libredwg_only and (b"SECTION" in head_bytes or head_bytes.lstrip().startswith((b"0\r", b"0\n", b"999"))):
             _validate_dxf_file(src)
             published = _publish_output_safe(src, Path(output_dir) / f"{output_stem}.dxf")
             return {
@@ -1295,45 +1296,48 @@ def convert_dwg_to_dxf_verified(
     w_root = Path(work_dir).expanduser().resolve() if work_dir is not None else (out_root / ".dwg_work")
     w_root.mkdir(parents=True, exist_ok=True)
 
-    # 1. Native CAD (AutoCAD / ZWCAD / GstarCAD) or verified ODA File Converter
-    native_res = execute_native_cad_job(
-        NativeJobRequest(
-            job_kind="dwg-to-dxf",
-            input_path=src,
-            output_dir=out_root,
-            task_work_dir=w_root,
-            output_stem=output_stem,
-            timeout_seconds=timeout_seconds,
+    native_res = None
+    failure = None
+    if not libredwg_only:
+        # 1. Native CAD (AutoCAD / ZWCAD / GstarCAD) or verified ODA File Converter
+        native_res = execute_native_cad_job(
+            NativeJobRequest(
+                job_kind="dwg-to-dxf",
+                input_path=src,
+                output_dir=out_root,
+                task_work_dir=w_root,
+                output_stem=output_stem,
+                timeout_seconds=timeout_seconds,
+            )
         )
-    )
-    if native_res.status == "succeeded" and native_res.outputs:
-        return {
-            "status": "succeeded",
-            "dxf_path": str(native_res.outputs[0]),
-            "driver_id": native_res.driver_id or "native",
-            "driver_version": native_res.driver_version,
-            "dwg_version": dwg_magic,
-        }
+        if native_res.status == "succeeded" and native_res.outputs:
+            return {
+                "status": "succeeded",
+                "dxf_path": str(native_res.outputs[0]),
+                "driver_id": native_res.driver_id or "native",
+                "driver_version": native_res.driver_version,
+                "dwg_version": dwg_magic,
+            }
 
-    failure = str(native_res.error_message or "原生转换失败") if native_res.driver_id else None
-    # 2. ezdxf.addons.odafc (if configured on custom path)
-    try:
-        from ezdxf.addons import odafc
+        failure = str(native_res.error_message or "原生转换失败") if native_res.driver_id else None
+        # 2. ezdxf.addons.odafc (if configured on custom path)
+        try:
+            from ezdxf.addons import odafc
 
-        if odafc.is_installed():
-            with tempfile.TemporaryDirectory(prefix="odafc-", dir=w_root) as stg:
-                cand_dxf = Path(stg) / "converted.dxf"
-                odafc.convert(str(src), str(cand_dxf), version="R2018", replace=True)
-                _validate_dxf_file(cand_dxf)
-                published = _publish_output_safe(cand_dxf, out_root / f"{output_stem}.dxf")
-                return {
-                    "status": "succeeded",
-                    "dxf_path": str(published),
-                    "driver_id": "odafc",
-                    "dwg_version": dwg_magic,
-                }
-    except Exception as exc:
-        failure = str(exc)
+            if odafc.is_installed():
+                with tempfile.TemporaryDirectory(prefix="odafc-", dir=w_root) as stg:
+                    cand_dxf = Path(stg) / "converted.dxf"
+                    odafc.convert(str(src), str(cand_dxf), version="R2018", replace=True)
+                    _validate_dxf_file(cand_dxf)
+                    published = _publish_output_safe(cand_dxf, out_root / f"{output_stem}.dxf")
+                    return {
+                        "status": "succeeded",
+                        "dxf_path": str(published),
+                        "driver_id": "odafc",
+                        "dwg_version": dwg_magic,
+                    }
+        except Exception as exc:
+            failure = str(exc)
 
     # 3. LibreDWG `dwg2dxf` CLI (open-source fallback on PATH / LIBREDWG_BIN_DIR / ~/.cad-operations/tools/libredwg)
     dwg2dxf_exe = _find_libredwg_cli("dwg2dxf")
@@ -1369,6 +1373,11 @@ def convert_dwg_to_dxf_verified(
         return {
             "status": "failed", "error_code": "conversion-failed", "dwg_version": dwg_magic,
             "message_zh": f"生成完整可编辑 DXF 失败。请用 CAD 另存为 DXF 后重试。转换详情：{failure}",
+        }
+    if native_res is None:
+        return {
+            "status": "unavailable", "error_code": "not-installed", "driver_id": "libredwg",
+            "dwg_version": dwg_magic, "message_zh": "未找到 LibreDWG 的 dwg2dxf，无法完成指定的 DWG 回读。",
         }
     reason = native_res.error_message or "未检测到可用的受信任 DWG 转换驱动"
     return {

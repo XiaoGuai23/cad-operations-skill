@@ -83,6 +83,69 @@ def _two_segment_gap(first, second, *, extra, units=4):
     return [i for i in report.issues if i.code == "OPEN_CONTOUR_GAP"]
 
 
+@pytest.mark.parametrize("kind", ["TEXT", "MTEXT"])
+def test_blank_text_keeps_its_handle_and_allows_review_before_cleanup(kind):
+    doc = ezdxf.new("R2018")
+    doc.units = 4
+    model = doc.modelspace()
+    field = model.add_text("　 ") if kind == "TEXT" else model.add_mtext("　 ")
+    field.dxf.insert = (50, 10)
+    label = model.add_text("制图", dxfattribs={"insert": (15, 10)})
+    handle = field.dxf.handle
+    report = audit.audit_legacy_dxf(dxf_doc=doc)
+    (issue,) = [item for item in report.issues if handle in item.handles]
+    assert (issue.code, issue.severity, issue.handles) == ("ZERO_LENGTH_DEGENERATE", "info", (handle,))
+    assert "预留" in issue.suggestion_zh and "核对" in issue.suggestion_zh
+    assert doc.entitydb[handle] is field and field.dxf.insert == (50, 10, 0)
+    assert field.dxf.text == "　 " and label.dxf.text == "制图"
+
+    field.dxf.text = "李工"
+    current = audit.audit_legacy_dxf(dxf_doc=doc)
+    assert not any(handle in item.handles and item.code == "ZERO_LENGTH_DEGENERATE" for item in current.issues)
+    assert len(model) == 2
+
+
+@pytest.mark.parametrize("extra", [0, 65])
+@pytest.mark.parametrize("layer", ["equip", "WIRE", "BUS"])
+def test_gap_guidance_follows_the_current_layer_without_hiding_findings(extra, layer):
+    doc = ezdxf.new("R2018")
+    doc.units = 4
+    doc.layers.add(layer)
+    model = doc.modelspace()
+    start = model.add_line((0, 0), (10, 0))
+    end = model.add_line((10.5, 0), (20, 0))
+    for i in range(extra):
+        model.add_line((0, 100 + 8 * i), (20, 100 + 8 * i))
+
+    def find():
+        report = audit.audit_legacy_dxf(dxf_doc=doc)
+        return next(issue for issue in report.issues if issue.code == "OPEN_CONTOUR_GAP")
+
+    original = find()
+    end.dxf.layer = layer
+    wiring = find()
+    assert wiring.severity == original.severity == "error"
+    assert wiring.measured_value == original.measured_value == 0.5
+    assert wiring.location_box == original.location_box
+    assert set(wiring.handles) == {start.dxf.handle, end.dxf.handle}
+    assert "接线" in wiring.suggestion_zh and "建议执行微缝自动吸附" not in wiring.suggestion_zh
+    assert "下料" in original.suggestion_zh
+    end.dxf.layer = "0"
+    assert find() == original
+    assert start.dxf.end.x == 10 and end.dxf.start.x == 10.5
+
+
+def test_nearly_closed_device_polyline_retains_gap_and_electrical_guidance():
+    doc = ezdxf.new("R2018")
+    doc.units = 4
+    doc.layers.add("EQUIP")
+    poly = doc.modelspace().add_lwpolyline([(0, 0), (12, 0), (12, 12), (0, 0.5)], dxfattribs={"layer": "EQUIP"})
+    report = audit.audit_legacy_dxf(dxf_doc=doc)
+    issue = next(item for item in report.issues if item.code == "OPEN_CONTOUR_GAP")
+    assert issue.handles == (poly.dxf.handle,) and issue.measured_value == 0.5
+    assert "接线" in issue.suggestion_zh and not poly.closed
+
+
 @pytest.mark.parametrize("extra", [0, 65])
 @pytest.mark.parametrize("units", [4, 6])
 def test_gap_marker_is_stable_across_decimal_readback(extra, units):

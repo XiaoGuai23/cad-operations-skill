@@ -101,6 +101,8 @@ def _minimal_powershell_env(work_dir: Path | None = None, ps_exe: Path | None = 
             if ps_exe is not None and str(ps_exe.parent).casefold() != str(sys_dir).casefold():
                 path_dirs.append(str(ps_exe.parent))
             env["PATH"] = os.pathsep.join(path_dirs)
+            # Only the built-in modules are needed for Add-Type and ConvertTo-Json.
+            env["PSModulePath"] = str(sys_dir / "WindowsPowerShell" / "v1.0" / "Modules")
             env["SystemRoot"] = str(sys_root)
             env["WINDIR"] = str(sys_root)
             env["COMSPEC"] = str(sys_dir / "cmd.exe")
@@ -149,6 +151,7 @@ def _probe_windows_active_com(driver_preference: str = "auto") -> dict[str, Any]
             proc = subprocess.run(
                 [str(ps_exe), "-STA", "-NoProfile", "-NonInteractive", "-Command", with_com_retry(ps_script)],
                 env=ps_env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -269,6 +272,7 @@ def capture_live_session_snapshot(
             proc = subprocess.run(
                 [str(ps_exe), "-STA", "-NoProfile", "-NonInteractive", "-Command", with_com_retry(ps_export)],
                 env=_minimal_powershell_env(out, ps_exe=ps_exe),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",

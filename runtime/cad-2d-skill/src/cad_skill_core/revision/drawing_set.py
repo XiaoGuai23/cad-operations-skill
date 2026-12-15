@@ -2,15 +2,14 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import math
 from pathlib import Path, PureWindowsPath
 import re
 
 import ezdxf
-from ezdxf.filemanagement import dxf_stream_info
-from ezdxf.lldxf.tagger import binary_tags_loader
+
+from cad_skill_core.dxf_safety import parse_dxf_bytes
 
 from .common import RevisionError, resolve_entity, sha256_file, validate_tolerance
 
@@ -176,11 +175,7 @@ def _validate(manifest):
 
 def read_dxf_snapshot(data: bytes):
     """Read exactly the bound bytes; reject audit errors and automatic repairs."""
-    if data.startswith(b"AutoCAD Binary DXF\r\n\x1a\x00"):
-        doc = ezdxf.document.Drawing.load(binary_tags_loader(data, errors="surrogateescape"))
-    else:
-        info = dxf_stream_info(io.StringIO(data.decode("utf-8", errors="ignore"), newline=None))
-        doc = ezdxf.read(io.StringIO(data.decode(info.encoding, errors="surrogateescape"), newline=None))
+    doc = parse_dxf_bytes(data)
     audit = doc.audit()
     if audit.has_errors or audit.has_fixes:
         raise RevisionError('DXF audit found errors or automatic repairs; inspect a separate copy')

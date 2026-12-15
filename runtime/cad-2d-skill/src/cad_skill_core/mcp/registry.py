@@ -5657,6 +5657,12 @@ def _compact_json_schema(raw_schema: Mapping[str, Any]) -> dict[str, Any]:
         for k, v in node.items():
             if k in {"title", "$defs"}:
                 continue
+            # Pydantic versions differ on whether a plain dict[str, Any]
+            # explicitly allows extra keys. Keep typed maps, closed models
+            # and schemas with evaluation keywords intact.
+            if (k == "additionalProperties" and v is True and node.get("type") == "object"
+                    and node.keys() <= {"type", "title", "description", "default", "additionalProperties"}):
+                continue
             if k == "default" and not is_required and (v is None or v is False or v == "" or v == [] or v == {}):
                 continue
             if k == "description" and isinstance(v, str) and not is_root:

@@ -20,6 +20,34 @@ def _spec():
     }
 
 
+@pytest.mark.parametrize("label", ["220kV进线1", "⌀120管母 Φ Ø ∅", "MW@i-l 1/'", "Aé\u2e7f\u2e80电"])
+def test_caption_measurement_keeps_original_cell_widths(label):
+    assert de._vis_units(label) == sum(
+        0.95 if ord(c) >= 0x2E80 else (0.35 if c in " .,:;|!il1-'()" else 0.58) for c in label
+    )
+    assert de._cap_advance_units(label) == sum(
+        1.45 if ord(c) >= 0x2E80 or c in "MW@" else
+        0.48 if c in " .,:;|!il-'()/" else
+        1.05 if c.isupper() or ord(c) > 127 else 0.8
+        for c in label
+    )
+
+
+def test_large_coordinate_cache_keeps_signed_zero_and_live_edits(tmp_path):
+    drawing = de.Diagram(420, 297)
+    for i in range(8200):
+        drawing.line(i + 0.125, 0.0, i + 0.875, -0.0, layer="支路")
+    for index, x in enumerate((0.125, 0.125000000000001)):
+        drawing.entities[0].data["x1"] = x
+        out = tmp_path / f"lines-{index}.dxf"
+        handles = de.export_dxf(drawing, out)
+        model = ezdxf.readfile(out).modelspace()
+        assert [e.dxf.handle for e in model] == handles
+        assert model[0].dxf.start.x == x and model[-1].dxf.end.x == 8199.875
+        assert model[-1].dxf.layer == "支路"
+        assert out.read_bytes().count(b"\n 21\n-0.0\n") == 8200
+
+
 def test_disk_audit_reads_new_labels_at_unchanged_size_and_timestamp(tmp_path):
     path = tmp_path / "layout.dxf"
     de.export_dxf(de.draw_diagram(_spec()), path, unicode_font="arialuni.ttf")

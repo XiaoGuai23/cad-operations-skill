@@ -310,6 +310,7 @@ def load_ctb_plot_styles(ctb_source: str | Path | None = None) -> dict[int, CTBC
 
 
 _CACHED_CJK_PDF_FONT_INFO: tuple[str, set[int] | None] | None = None
+_CJK_FONT_LOCK = threading.RLock()
 
 _SYSTEM_CJK_TTF_CANDIDATES: tuple[tuple[str, int | None], ...] = (
     # macOS
@@ -385,45 +386,70 @@ def _probe_ttf_codepoints(font_path: Path, subfont_index: int | None) -> set[int
 
 
 def _ensure_cjk_pdf_font_info() -> tuple[str, set[int] | None]:
-    """Register a system CJK TrueType font if available; otherwise fall back to `STSong-Light`."""
+    """Return the selected face and its actual coverage from one registration."""
     global _CACHED_CJK_PDF_FONT_INFO
-    if _CACHED_CJK_PDF_FONT_INFO is not None:
+    with _CJK_FONT_LOCK:
+        if _CACHED_CJK_PDF_FONT_INFO is None:
+            _CACHED_CJK_PDF_FONT_INFO = _select_cjk_pdf_font()
         return _CACHED_CJK_PDF_FONT_INFO
 
-    reg_name = "CADSkillCJKTTF"
+
+def _select_cjk_pdf_font() -> tuple[str, set[int] | None]:
+    from hashlib import sha256
+    from io import BytesIO
+    from cad_skill_core.fonts.pdf_unifont import pdf_unifont, preserve_shared_advances
+
+    required = {ord(c) for c in "中文Φ"}
+    symbols = {ord(c) for c in "⌀Ø∅"}
+    fallback = None
     for raw_fp, sub_idx in _SYSTEM_CJK_TTF_CANDIDATES:
         fp = Path(raw_fp)
         if not fp.is_file():
             continue
         try:
-            tt_obj = TTFont(reg_name, str(fp), subfontIndex=sub_idx) if sub_idx is not None else TTFont(reg_name, str(fp))
-            cw_map = getattr(getattr(tt_obj, "face", None), "charWidths", None)
-            if isinstance(cw_map, dict):
-                if ord("中") not in cw_map or ord("文") not in cw_map or ord("Φ") not in cw_map:
-                    continue
-                cps: set[int] | None = set(cw_map.keys())
-            else:
-                cps = _probe_ttf_codepoints(fp, sub_idx)
-                if cps is None:
-                    continue
-            pdfmetrics.registerFont(tt_obj)
-            _CACHED_CJK_PDF_FONT_INFO = (reg_name, cps)
-            return _CACHED_CJK_PDF_FONT_INFO
+            # ReportLab aliases both registry and PostScript names. Two font
+            # versions can share a family name while covering different glyphs.
+            data = fp.read_bytes()
+            identity = sha256(bytes(fp))
+            identity.update(data)
+            name = f"CADSkillCJKTTF{identity.hexdigest()[:20]}-{sub_idx or 0}"
+            font = TTFont(name, BytesIO(data), subfontIndex=sub_idx or 0)
+            font.face.filename = str(fp)
+            font.face.name = name.encode("ascii")
+            widths = getattr(font.face, "charWidths", None)
+            cps = set(widths) if isinstance(widths, dict) else _probe_ttf_codepoints(fp, sub_idx)
+            if not cps or not required <= cps:
+                continue
+            preserve_shared_advances(font.face)
+            if symbols <= cps:
+                pdfmetrics.registerFont(font)
+                return name, cps
+            if fallback is None:
+                fallback = (font, cps)
         except Exception:
             continue
 
+    # An empty candidate list explicitly disables local font probing.
+    if _SYSTEM_CJK_TTF_CANDIDATES:
+        common = pdf_unifont(set("中文Φ⌀Ø∅"))
+        if common is not None:
+            return common.fontName, set(common.face.charWidths)
+    if fallback is not None:
+        font, cps = fallback
+        try:
+            pdfmetrics.registerFont(font)
+            return font.fontName, cps
+        except Exception:
+            pass
+
     try:
         pdfmetrics.getFont("STSong-Light")
-        _CACHED_CJK_PDF_FONT_INFO = ("STSong-Light", None)
-        return _CACHED_CJK_PDF_FONT_INFO
     except Exception:
         try:
             pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
-            _CACHED_CJK_PDF_FONT_INFO = ("STSong-Light", None)
-            return _CACHED_CJK_PDF_FONT_INFO
         except Exception:
-            _CACHED_CJK_PDF_FONT_INFO = ("Helvetica", None)
-            return _CACHED_CJK_PDF_FONT_INFO
+            return "Helvetica", None
+    return "STSong-Light", None
 
 
 def _ensure_cjk_pdf_font() -> str:
@@ -1267,6 +1293,8 @@ def _plot_bounds(scene: dict[str, Any], doc: Any, font_name: str) -> tuple[float
     if scene.get("paper_setup") is not None:
         return xmin, ymin, xmax, ymax
     scale = _reportlab_cap_scale(font_name)
+    # ReportLab's built-in Helvetica exposes its cap height as ascent.
+    core_scale = _cap_to_em_scale(pdfmetrics.getAscent("Helvetica"), 1000.0)
     for p in scene["primitives"]:
         if p["k"] != "text":
             continue
@@ -1276,7 +1304,14 @@ def _plot_bounds(scene: dict[str, Any], doc: Any, font_name: str) -> tuple[float
         width, spacing = _plot_text_factors(doc, p)
         cap = float(p.get("s", 3.0))
         size = cap * scale
-        advance = max(pdfmetrics.stringWidth(line, font_name, size) for line in lines) * width
+        advance = max(pdfmetrics.stringWidth(line, font_name, size) for line in lines)
+        # The independent PDF backend uses Helvetica for ASCII drawings.
+        # In particular the CID fallback has a much narrower W. Fit the
+        # common model window to both advances before rotating the label.
+        if font_name != "Helvetica" and all(line.isascii() for line in lines):
+            core_width = max(pdfmetrics.stringWidth(line, "Helvetica", cap * core_scale) for line in lines)
+            advance = max(advance, core_width)
+        advance *= width
         height = cap * (1.0 + (len(lines) - 1) * (5.0 / 3.0) * spacing)
         align = str(p.get("a", "") or "").strip().lower()
         left = -advance if align.endswith("r") else (-0.5 * advance if align.endswith("c") else 0.0)
@@ -2714,7 +2749,7 @@ _CACHED_MPL_CJK_TTF_PATH: str | None = None
 _CACHED_MPL_CJK_FT2FONT: Any = None
 _CACHED_MPL_CJK_FALLBACK_PROP: Any = None
 _CACHED_MPL_CJK_FALLBACK_FT2FONT: Any = None
-_EXTRACTED_TTC_TTF_CACHE: dict[tuple[str, int], str] = {}
+_EXTRACTED_TTC_TTF_CACHE: dict[tuple[str, int], tuple[Path, str]] = {}
 _CACHED_MPL_CJK_ADVANCE_EM: dict[tuple[Any, int], float] = {}
 _CACHED_MPL_FONT_PROP_BY_SIZE: dict[tuple[bool, float], Any] = {}
 _MPL_SUBSET_CACHE_INSTALLED: bool = False
@@ -2734,53 +2769,31 @@ def _is_valid_cjk_ft2font(ft_cand: Any, font_name_hint: str) -> bool:
 
 
 def _extract_ttc_subfont_cached_ttf(ttc_path: Path | str, subfont_index: int = 0) -> Path | None:
-    """Extract face `subfont_index` from a `.ttc`/`.otc` collection into a process-cached temporary `.ttf` file."""
-    import atexit as _atexit_ttc
-    import hashlib as _hashlib_ttc
-    import os as _os_ttc
-    import tempfile as _tempfile_ttc
+    """Extract a single verified face without renaming files on the temp volume."""
+    from io import BytesIO
+    from fontTools.ttLib import TTCollection
+    from cad_skill_core.rendering.pdf_font_cache import private_font_file
 
     src_p = Path(ttc_path)
-    if not src_p.is_file():
+    if subfont_index < 0 or not src_p.is_file():
         return None
     try:
-        st = src_p.stat()
-        key = (f"{src_p.resolve()}:{st.st_size}:{st.st_mtime_ns}", int(subfont_index))
-    except OSError:
-        return None
-
-    cached_s = _EXTRACTED_TTC_TTF_CACHE.get(key)
-    if cached_s:
-        cp = Path(cached_s)
-        if cp.is_file() and cp.stat().st_size > 0:
-            return cp
-
-    try:
-        from fontTools.ttLib import TTCollection as _FTCollection
-
-        digest12 = _hashlib_ttc.sha256(f"{key[0]}#{key[1]}".encode("utf-8")).hexdigest()[:12]
-        out_dir = Path(_tempfile_ttc.gettempdir())
-        dst_ttf = out_dir / f"cad_skill_cjk_ttc_{_os_ttc.getpid()}_{digest12}_f{int(subfont_index)}.ttf"
-        if not (dst_ttf.is_file() and dst_ttf.stat().st_size > 0):
-            coll = _FTCollection(str(src_p))
-            try:
-                if not coll.fonts or int(subfont_index) >= len(coll.fonts):
-                    return None
-                tmp_part = out_dir / f".{dst_ttf.name}.tmp"
-                coll.fonts[int(subfont_index)].save(str(tmp_part))
-                tmp_part.replace(dst_ttf)
-            finally:
-                coll.close()
-
-            def _cleanup_ttc_tmp(p_rm: Path = dst_ttf) -> None:
-                try:
-                    p_rm.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
-            _atexit_ttc.register(_cleanup_ttc_tmp)
-        _EXTRACTED_TTC_TTF_CACHE[key] = str(dst_ttf)
-        return dst_ttf
+        key = (sha256_file(src_p), subfont_index)
+        cached = _EXTRACTED_TTC_TTF_CACHE.get(key)
+        if cached is not None:
+            path, digest = cached
+            if path.is_file() and not path.is_symlink() and sha256_file(path) == digest:
+                return path
+        buffer = BytesIO()
+        with TTCollection(src_p, lazy=True) as collection:
+            if subfont_index >= len(collection.fonts):
+                return None
+            collection.fonts[subfont_index].save(buffer)
+        if sha256_file(src_p) != key[0]:
+            return None
+        entry = private_font_file(buffer.getvalue())
+        _EXTRACTED_TTC_TTF_CACHE[key] = entry
+        return entry[0]
     except Exception:
         return None
 
@@ -3009,7 +3022,8 @@ def _measure_cached_ttf_width_pt(text: str, fsize_pt: float, *, use_cjk: bool) -
         return 0.0
     ft_obj = (_CACHED_MPL_CJK_FT2FONT or _CACHED_MPL_CJK_FALLBACK_FT2FONT) if use_cjk else None
     if ft_obj is None:
-        return _mpl_core_metrics().string_width_height(text)[0] * fsize_pt / 1000.0
+        # AFM's bounding-box tuple reports the kerned advance at index 2.
+        return _mpl_core_metrics().get_str_bbox_and_descent(text)[2] * fsize_pt / 1000.0
     em_total = 0.0
     for ch in text:
         cp = ord(ch)

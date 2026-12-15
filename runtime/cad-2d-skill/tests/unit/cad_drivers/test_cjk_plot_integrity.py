@@ -144,6 +144,73 @@ def test_separated_measurements_and_reordered_labels_keep_their_values():
     assert not _matches_source_labels(expected, "公差 ±0.1 30° 给水管 ⌀ 21 100")
 
 
+def test_font_cleanup_never_removes_an_unverified_file(tmp_path, monkeypatch):
+    import os
+    from cad_skill_core.rendering import pdf_font_cache as cache
+
+    path = tmp_path / "private.ttf"
+    path.write_bytes(b"original")
+    digest = cache.sha256_file(path)
+    cache._release_subset(path, os.getpid() + 1, digest)
+    assert path.exists()
+    path.write_bytes(b"replacement")
+    cache._release_subset(path, os.getpid(), digest)
+    assert path.read_bytes() == b"replacement"
+
+    def denied(candidate):
+        raise PermissionError("cannot verify file")
+
+    monkeypatch.setattr(cache, "sha256_file", denied)
+    cache._release_subset(path, os.getpid(), digest)
+    assert path.read_bytes() == b"replacement"
+
+
+def test_ttc_cache_rechecks_extracted_font_and_rejects_invalid_index(tmp_path, monkeypatch):
+    from fontTools.ttLib import TTCollection, TTFont
+    from matplotlib.font_manager import findfont
+
+    collection = TTCollection()
+    collection.fonts = [TTFont(findfont("DejaVu Sans"))]
+    source = tmp_path / "collection.ttc"
+    collection.save(source)
+    collection.close()
+    monkeypatch.setattr(plots, "_EXTRACTED_TTC_TTF_CACHE", {})
+    monkeypatch.setattr(plots.tempfile, "tempdir", str(tmp_path))
+    assert plots._extract_ttc_subfont_cached_ttf(source, -1) is None
+    assert plots._extract_ttc_subfont_cached_ttf(source, 1) is None
+    first = plots._extract_ttc_subfont_cached_ttf(source)
+    assert first and first.is_file()
+    assert plots._extract_ttc_subfont_cached_ttf(source) == first
+    raw = first.read_bytes()
+    first.write_bytes(b"X" * len(raw))
+    fresh = plots._extract_ttc_subfont_cached_ttf(source)
+    assert fresh and fresh != first
+    assert first.read_bytes() == b"X" * len(raw)
+    with TTFont(fresh) as face:
+        assert ord("X") in face.getBestCmap()
+
+
+def test_ttc_extraction_needs_no_cross_volume_rename(tmp_path, monkeypatch):
+    from fontTools.ttLib import TTCollection, TTFont
+    from matplotlib.font_manager import findfont
+    from pathlib import Path
+
+    bundle = TTCollection()
+    bundle.fonts = [TTFont(findfont("DejaVu Sans"))]
+    source = tmp_path / "collection.ttc"
+    bundle.save(source)
+    bundle.close()
+    monkeypatch.setattr(plots.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(plots, "_EXTRACTED_TTC_TTF_CACHE", {})
+
+    def no_rename(*args):
+        raise OSError(650, "temporary volume cannot rename files")
+
+    monkeypatch.setattr(Path, "replace", no_rename)
+    result = plots._extract_ttc_subfont_cached_ttf(source, 0)
+    assert result and result.parent == tmp_path and result.is_file()
+
+
 def test_matplotlib_subset_cache_reuses_only_same_glyphs_and_replots_geometry(tmp_path, monkeypatch):
     from matplotlib.backends import _backend_pdf_ps, backend_pdf
     if hasattr(backend_pdf.RendererPdf, "_encode_glyphs"):
@@ -282,6 +349,48 @@ def test_model_fit_keeps_wide_labels_inside_the_media_box(tmp_path, rotation):
     length_mm = float(media.height if rotation else media.width) * 25.4 / 72
     assert length_mm >= 28 * 4 * 1.2 * 1.15 + 12
     assert _pdf_text(dst) == "W" * 28
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
+def test_model_fit_reserves_both_renderers_with_cid_fallback(tmp_path, monkeypatch, rotation):
+    # A CID font may have a narrower W than the independent PDF core font.
+    monkeypatch.setattr(plots, "_SYSTEM_CJK_TTF_CANDIDATES", ())
+    monkeypatch.setattr(plots, "_CACHED_CJK_PDF_FONT_INFO", None)
+    doc = ezdxf.new("R2018")
+    doc.units = 4
+    value = "W" * 28
+    doc.modelspace().add_text(value, height=4, dxfattribs={"rotation": rotation, "width": 1.2})
+    source, target = tmp_path / "wide.dxf", tmp_path / "wide.pdf"
+    doc.saveas(source)
+    plots.export_dxf_vector_pdf_with_ctb(source, target)
+    assert plots._ensure_cjk_pdf_font() == "STSong-Light"
+    media = PdfReader(target).pages[0].mediabox
+    length_mm = float(media.height if rotation else media.width) * 25.4 / 72
+    # Helvetica.afm has a 718 unit cap height and 944 units of advance for W.
+    assert length_mm >= len(value) * 4 * 1.2 * 944 / 718 + 12 - 0.001
+    assert _pdf_text(target) == value
+
+
+def test_expanding_model_text_never_resizes_fixed_paper():
+    doc = ezdxf.new("R2018")
+    bounds = (0.0, 0.0, 297.0, 210.0)
+    scene = {"paper_setup": {}, "bounds_mm": bounds,
+             "primitives": [{"k": "text", "x": 290, "y": 170, "s": 5, "t": "W" * 50}]}
+    assert plots._plot_bounds(scene, doc, "Helvetica") == bounds
+
+
+def test_ascii_advance_uses_pdf_font_metrics_with_kerning(monkeypatch):
+    # Model the AFM API shared by the old and new Matplotlib backends.
+    metrics = plots._mpl_core_metrics()
+
+    class CoreMetrics:
+        get_str_bbox_and_descent = staticmethod(metrics.get_str_bbox_and_descent)
+
+    monkeypatch.setattr(plots, "_mpl_core_metrics", CoreMetrics)
+    assert plots._measure_cached_ttf_width_pt("", 12, use_cjk=False) == 0
+    for text in ("AV", "To", "W 1", "HHHH"):
+        expected = metrics.get_str_bbox_and_descent(text)[2] * 12 / 1000
+        assert plots._measure_cached_ttf_width_pt(text, 12, use_cjk=False) == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("second_backend", [False, True])

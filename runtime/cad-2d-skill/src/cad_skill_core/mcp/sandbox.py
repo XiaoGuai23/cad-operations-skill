@@ -229,12 +229,13 @@ class MCPWorkspaceSandbox:
         if not parts:
             return None
         root_set = tuple(roots)
-        for idx in range(len(parts), 0, -1):
+        # A direct child of a named root can start the walk at its parent.
+        # The leaf still undergoes the reparse check and final containment test.
+        direct_child = cand.parent in root_set and cand not in root_set and cand.name != ".."
+        for idx in range(len(parts) - int(direct_child), 0, -1):
             prefix = Path(*parts[:idx])
             matched_root: Path | None = None
             if prefix in root_set:
-                if _is_symlink_or_reparse(prefix):
-                    raise MCPSandboxError(f"symlinks are not permitted in sandbox: {raw_label}")
                 matched_root = prefix
             elif prefix.exists():
                 try:
@@ -436,16 +437,17 @@ class MCPWorkspaceSandbox:
         resolved.parent.mkdir(parents=True, exist_ok=True)
         return resolved
 
-    def _candidate_paths(self, path_obj: Path) -> list[Path]:
+    def _candidate_paths(self, path_obj: Path) -> Iterator[Path]:
         if path_obj.is_absolute():
-            return [path_obj]
-        cands = [self.workspace_root / path_obj]
+            yield path_obj
+            return
+        yield self.workspace_root / path_obj
         repo_root = _candidate_repo_root()
         if repo_root is not None:
-            cands.append(repo_root / path_obj)
-        return cands
+            yield repo_root / path_obj
 
-    def resolve_readable_file(self, supplied_path: str | Path) -> Path:
+    def _resolve_file_stat(self, supplied_path: str | Path) -> tuple[Path, os.stat_result]:
+        """Check roots, links, type and size. DXF callers must also scan the content."""
         raw = str(supplied_path).strip()
         if not raw:
             raise MCPSandboxError("empty file path")
@@ -458,17 +460,24 @@ class MCPWorkspaceSandbox:
                 continue
             saw_in_bounds = True
             resolved, _ = matched
-            if not resolved.is_file():
+            try:
+                st = resolved.stat()
+            except (FileNotFoundError, NotADirectoryError):
                 continue
-            st = resolved.stat()
+            if not stat.S_ISREG(st.st_mode):
+                continue
             if st.st_size > _MAX_INPUT_BYTES:
                 raise MCPSandboxError(f"input file exceeds {_MAX_INPUT_BYTES} byte limit: {raw}")
-            if resolved.suffix.casefold() == ".dxf":
-                self._check_dxf_safety(resolved, st)
-            return resolved
+            return resolved, st
         if saw_in_bounds:
             raise MCPSandboxError(f"file does not exist: {raw}")
         raise MCPSandboxError(f"path {raw!r} escapes allowed sandbox roots")
+
+    def resolve_readable_file(self, supplied_path: str | Path) -> Path:
+        resolved, st = self._resolve_file_stat(supplied_path)
+        if resolved.suffix.casefold() == ".dxf":
+            self._check_dxf_safety(resolved, st)
+        return resolved
 
     def resolve_readable_dir(self, supplied_dir: str | Path) -> Path:
         raw = str(supplied_dir).strip()

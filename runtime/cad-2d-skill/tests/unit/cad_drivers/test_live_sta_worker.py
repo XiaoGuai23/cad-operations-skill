@@ -1,11 +1,9 @@
 """Run the real Windows STA worker against controlled substitutes for the CAD objects."""
-import subprocess
 
 import ezdxf
 import pytest
 
 from cad_skill_core.cad_drivers.live_draw import build_com_replay_script
-from cad_skill_core.cad_drivers.live_session import _minimal_powershell_env, _resolve_windows_powershell
 
 
 def _plan(root):
@@ -48,10 +46,7 @@ def test_missing_font_is_disclosed_and_never_loaded_from_the_drawing(tmp_path, m
 
 
 @pytest.mark.parametrize("scenario", ["normal", "switch", "property"])
-def test_sta_chinese_text_styles_and_stop_on_changed_document(tmp_path, scenario):
-    exe = _resolve_windows_powershell()
-    if exe is None:
-        pytest.skip("requires Windows PowerShell and OLE")
+def test_sta_chinese_text_styles_and_stop_on_changed_document(tmp_path, scenario, run_sta_worker):
     plan = _plan(tmp_path)
     script = plan["script"].replace("[Runtime.InteropServices.Marshal]::GetActiveObject('AutoCAD.Application')", "$borrowed")
     assert "GetActiveObject(" not in script
@@ -105,13 +100,6 @@ if ($scenario -eq 'normal') {
 }
 """
     prefix = f"$scenario='{scenario}'\n$requireFont=$" + str(bool(plan["text_fonts"])).lower() + "\n"
-    worker = tmp_path / "worker.ps1"
-    worker.write_bytes((prefix + setup + script + checks).encode("utf-8-sig"))
-    proc = subprocess.run(
-        [str(exe), "-STA", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(worker)],
-        capture_output=True, timeout=30, env=_minimal_powershell_env(tmp_path, ps_exe=exe),
-    )
-    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
-    stdout = proc.stdout.decode("utf-8", errors="replace")
+    stdout = run_sta_worker(prefix + setup + script + checks)
     assert ("DONE" in stdout) == (scenario == "normal")
     assert ("STAGE 1/2 工图注记" in stdout) == (scenario != "property")

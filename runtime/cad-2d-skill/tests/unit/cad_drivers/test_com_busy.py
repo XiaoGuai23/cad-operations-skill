@@ -1,47 +1,33 @@
 """Exercise the same STA worker and dispatch filter used to drive a CAD GUI."""
 
-import subprocess
-
 import ezdxf
-import pytest
 
 from cad_skill_core.cad_drivers.com_retry import with_com_retry
 from cad_skill_core.cad_drivers.live_draw import build_com_replay_script
-from cad_skill_core.cad_drivers.live_session import _minimal_powershell_env, _resolve_windows_powershell
 
 
-def test_rejected_call_retry_and_single_write(tmp_path):
-    exe = _resolve_windows_powershell()
-    if exe is None:
-        pytest.skip("requires Windows PowerShell and OLE")
-    worker = tmp_path / "worker.ps1"
+def test_rejected_call_retry_and_single_write(run_sta_worker):
     # Exercise actual registration/restoration in an STA without opening a user drawing.
     script = with_com_retry("""
 foreach ($reason in @(1, 2)) {
-    if ($cadFilter.RetryRejectedCall([IntPtr]::Zero, 500, $reason) -ne 200) { throw 'no retry' }
+    foreach ($elapsed in @(0, 500, 3999)) {
+        if ($cadFilter.RetryRejectedCall([IntPtr]::Zero, $elapsed, $reason) -ne 200) { throw 'no retry' }
+    }
+    if ($cadFilter.RetryRejectedCall([IntPtr]::Zero, -1, $reason) -ne -1) { throw 'negative elapsed' }
     if ($cadFilter.RetryRejectedCall([IntPtr]::Zero, 4000, $reason) -ne -1) { throw 'unbounded retry' }
 }
 if ($cadFilter.RetryRejectedCall([IntPtr]::Zero, 0, 9) -ne -1) { throw 'unexpected retry' }
 $script:writes += 1
 throw 'later property failure'
 """)
-    worker.write_text(
+    run_sta_worker(
         "$script:writes = 0\ntry {\n" + script
         + "} catch { if ($_.Exception.Message -ne 'later property failure') { throw } }\n"
-        + "if ($script:writes -ne 1) { throw 'duplicated or lost write' }",
-        encoding="utf-8-sig",
+        + "if ($script:writes -ne 1) { throw 'duplicated or lost write' }"
     )
-    proc = subprocess.run(
-        [str(exe), "-STA", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(worker)],
-        capture_output=True, timeout=20, env=_minimal_powershell_env(tmp_path, ps_exe=exe),
-    )
-    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
 
 
-def test_borrowed_session_keeps_unsaved_document(tmp_path):
-    exe = _resolve_windows_powershell()
-    if exe is None:
-        pytest.skip("requires Windows PowerShell and OLE")
+def test_borrowed_session_keeps_unsaved_document(tmp_path, run_sta_worker):
     fixture = ezdxf.new()
     line = fixture.modelspace().add_line((0, 0), (1, 1))
     path = tmp_path / "one-line.dxf"
@@ -68,14 +54,7 @@ $docs | Add-Member ScriptMethod Add { return $created }
 $borrowed = [pscustomobject]@{Documents=$docs; ActiveDocument=$original; Visible=$true}
 $borrowed | Add-Member ScriptMethod ZoomExtents {}
 """
-    worker = tmp_path / "borrowed.ps1"
-    worker.write_text(
+    run_sta_worker(
         setup + replay.replace("[Runtime.InteropServices.Marshal]::GetActiveObject('AutoCAD.Application')", "$borrowed")
-        + "if ($script:writes -ne 1 -or $original.Saved) { throw 'borrowed document changed or write count wrong' }",
-        encoding="utf-8-sig",
+        + "if ($script:writes -ne 1 -or $original.Saved) { throw 'borrowed document changed or write count wrong' }"
     )
-    proc = subprocess.run(
-        [str(exe), "-STA", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(worker)],
-        capture_output=True, timeout=20, env=_minimal_powershell_env(tmp_path, ps_exe=exe),
-    )
-    assert proc.returncode == 0, proc.stderr.decode(errors="replace")

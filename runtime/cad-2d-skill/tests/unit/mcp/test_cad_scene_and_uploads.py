@@ -1,12 +1,79 @@
 from __future__ import annotations
 
 import base64
+from pathlib import Path
 
 import ezdxf
+import pytest
 from fastapi.testclient import TestClient
 
 from cad_skill_core.mcp import create_mcp_http_app
 from cad_skill_core.mcp.cad_scene import extract_dxf_vector_scene
+
+
+def _scene_with_reference(folder):
+    child = folder / "detail.dxf"
+    part = ezdxf.new("R2013")
+    for x in range(400):
+        part.modelspace().add_circle((x * 3, 4), 1)
+    part.saveas(child)
+    doc = ezdxf.new("R2013")
+    doc.add_xref_def(filename=child.name, name="DETAIL")
+    doc.modelspace().add_blockref("DETAIL", (1, 1))
+    doc.saveas(folder / "main.dxf")
+    return child
+
+
+@pytest.mark.parametrize("limit", [100_000, 800])
+def test_hot_scene_has_one_content_read_per_file_without_repo_fallback(tmp_path, monkeypatch, limit):
+    from cad_skill_core.mcp import sandbox
+
+    child = _scene_with_reference(tmp_path)
+    request = {"dxf_path": "main.dxf", "encoding": "columnar"}
+    with TestClient(create_mcp_http_app(tmp_path, max_dxf_entities=limit)) as client:
+        initial = client.post("/api/v1/cad-scene", json=request)
+        assert initial.status_code == 200, initial.text
+        reads, probes = [], []
+        real_open = Path.open
+
+        def track(path, mode="r", *args, **kwargs):
+            if mode.startswith("r") and path.suffix == ".dxf":
+                reads.append(path.name)
+            return real_open(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", track)
+        monkeypatch.setattr(sandbox, "_candidate_repo_root", lambda: probes.append(True))
+        repeated = client.post("/api/v1/cad-scene", json=request)
+        assert repeated.status_code == 200
+        assert repeated.json() == initial.json()
+        assert reads == ["main.dxf", child.name]
+        assert not probes
+
+
+def test_scene_in_stricter_workspace_rechecks_cached_reference_limits(tmp_path):
+    _scene_with_reference(tmp_path)
+    request = {"dxf_path": "main.dxf"}
+    with TestClient(create_mcp_http_app(tmp_path)) as client:
+        assert client.post("/api/v1/cad-scene", json=request).status_code == 200
+    with TestClient(create_mcp_http_app(tmp_path, max_dxf_entities=200)) as strict:
+        rejected = strict.post("/api/v1/cad-scene", json=request)
+        assert rejected.status_code == 422
+        assert "detail.dxf" in rejected.text and "200" in rejected.text
+
+
+def test_nested_xref_limit_applies_to_fresh_and_cached_drawings(tmp_path):
+    leaf = _scene_with_reference(tmp_path)
+    top = ezdxf.new("R2013")
+    top.add_xref_def(filename="main.dxf", name="MAIN")
+    top.modelspace().add_blockref("MAIN", (50, 20))
+    top.saveas(tmp_path / "set.dxf")
+    payload = {"dxf_path": "set.dxf"}
+    for maximum, expected in ((200, 422), (800, 200), (200, 422), (800, 200)):
+        with TestClient(create_mcp_http_app(tmp_path, max_dxf_entities=maximum)) as client:
+            response = client.post("/api/v1/cad-scene", json=payload)
+            assert response.status_code == expected, response.text[:140]
+            if expected == 422:
+                assert leaf.name in response.text and "200" in response.text
 
 
 def test_extract_dxf_vector_scene_preserves_layers_handles_colors_and_bounds(tmp_path):

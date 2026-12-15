@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 import heapq
 import math
 from typing import Any, Literal
@@ -185,43 +186,54 @@ class ViewBox:
         if min_denom > max_denom + 1e-6:
             min_denom, max_denom = max_denom, min_denom
 
-        ordered: list[float] = []
-        seen: set[float] = set()
+        prefs = None if self.preferred_scales is None else tuple(parse_scale_denom(s) for s in self.preferred_scales)
+        choose = _standard_scales_cached if prefs is None or len(prefs) <= 32 else _standard_scales
+        return list(choose(min_denom, max_denom, prefs, self.allow_non_gb_preferred))
 
-        def _push(d: float) -> None:
-            d_key = round(float(d), 4)
-            if d_key < min_denom - 1e-6 or d_key > max_denom + 1e-6:
+
+def _standard_scales(
+    min_denom: float, max_denom: float, prefs: tuple[float, ...] | None, allow_non_gb: bool,
+) -> tuple[float, ...]:
+    """Many views on one sheet share the same validated scale preferences."""
+    ordered: list[float] = []
+    seen: set[float] = set()
+
+    def _push(d: float) -> None:
+        d_key = round(float(d), 4)
+        if d_key < min_denom - 1e-6 or d_key > max_denom + 1e-6:
+            return
+        if not allow_non_gb:
+            if abs(d_key - round(d_key)) > 1e-6 or int(round(d_key)) not in STANDARD_GB_SCALE_SET:
                 return
-            if not self.allow_non_gb_preferred:
-                if abs(d_key - round(d_key)) > 1e-6 or int(round(d_key)) not in STANDARD_GB_SCALE_SET:
-                    return
-            if d_key not in seen:
-                seen.add(d_key)
-                ordered.append(d_key)
+        if d_key not in seen:
+            seen.add(d_key)
+            ordered.append(d_key)
 
-        if self.preferred_scales is not None:
-            prefs = [parse_scale_denom(s) for s in self.preferred_scales]
-            for p in prefs:
-                if self.allow_non_gb_preferred:
-                    _push(p)
-                elif abs(p - round(p)) <= 1e-6 and int(round(p)) in STANDARD_GB_SCALE_SET:
-                    _push(float(int(round(p))))
-                else:
-                    # Snap non-GB preference up to the nearest valid GB denominator >= p
-                    for gb_s in STANDARD_GB_SCALES:
-                        if gb_s >= p - 1e-6:
-                            _push(float(gb_s))
-                            break
-            # Also allow stepping to larger GB denominators up to max_denom if preferred scales overflow!
-            min_pref = min(prefs) if prefs else min_denom
-            for gb_s in STANDARD_GB_SCALES:
-                if gb_s >= min_pref - 1e-6:
-                    _push(float(gb_s))
-        else:
-            for gb_s in STANDARD_GB_SCALES:
+    if prefs is not None:
+        for p in prefs:
+            if allow_non_gb:
+                _push(p)
+            elif abs(p - round(p)) <= 1e-6 and int(round(p)) in STANDARD_GB_SCALE_SET:
+                _push(float(int(round(p))))
+            else:
+                # Snap non-GB preference up to the nearest valid GB denominator >= p
+                for gb_s in STANDARD_GB_SCALES:
+                    if gb_s >= p - 1e-6:
+                        _push(float(gb_s))
+                        break
+        # Also allow stepping to larger GB denominators up to max_denom if preferred scales overflow!
+        min_pref = min(prefs) if prefs else min_denom
+        for gb_s in STANDARD_GB_SCALES:
+            if gb_s >= min_pref - 1e-6:
                 _push(float(gb_s))
+    else:
+        for gb_s in STANDARD_GB_SCALES:
+            _push(float(gb_s))
 
-        return ordered
+    return tuple(ordered)
+
+
+_standard_scales_cached = lru_cache(maxsize=128)(_standard_scales)
 
 
 @dataclass(frozen=True, slots=True)
@@ -841,6 +853,79 @@ def _try_pack_at_scales_once(
     """Single-pass Maximal-Rectangles placement at fixed ``scales`` using vectorized ``(R, 4)`` arrays."""
     ux0, uy0, ux1, uy1 = usable_rect
 
+    dims: list[tuple[float, float, float, AnchorHint]] = []
+    bounds: list[tuple[float, float, float, float]] = []
+    vp_area_sum = 0.0
+    pad_scale_lb = 2.0 * min(0.5, max(0.0, border_margin_scale))
+    for idx, vb in enumerate(views):
+        sd = scales[idx]
+        wb = vb.resolved_world_bounds()
+        unit_mm = _UNIT_TO_MM[vb.real_unit]
+        gw = (wb[2] - wb[0]) * unit_mm / sd
+        gh = (wb[3] - wb[1]) * unit_mm / sd
+        pl, pb, pr, pt = vb.annotation_pad_mm
+        vw_i, vh_i = gw + pl + pr, gh + pb + pt
+        bounds.append(wb)
+        dims.append((vw_i, vh_i, float(vb.margin_mm), vb.anchor_hint))
+        m_lb = pad_scale_lb * float(vb.margin_mm)
+        vp_area_sum += (vw_i + m_lb) * (vh_i + m_lb)
+
+    tb_ix = max(0.0, min(ux1, titleblock_zone[2]) - max(ux0, titleblock_zone[0]))
+    tb_iy = max(0.0, min(uy1, titleblock_zone[3]) - max(uy0, titleblock_zone[1]))
+    max_avail_area = (ux1 - ux0) * (uy1 - uy0) - tb_ix * tb_iy
+    if vp_area_sum > max_avail_area + 1e-4:
+        return None, 0
+
+    place = _place_viewports_cached if len(dims) <= 256 and len(reserved_zones) <= 64 else _place_viewports
+    placed_raw, failed = place(
+        tuple(dims), usable_rect, titleblock_zone, tuple(tuple(r) for r in reserved_zones),
+        border_margin_scale, compact_mode,
+    )
+    if placed_raw is None:
+        return None, failed
+
+    # Rebuild labels, world transforms and asymmetric annotation offsets for every revision.
+    out_views: list[PackedView | None] = [None] * len(views)
+    for idx, vx0, vy0, vx1, vy1, m_cur in placed_raw:
+        vb = views[idx]
+        sd = scales[idx]
+        wb = bounds[idx]
+        pl, pb, pr, pt = vb.annotation_pad_mm
+        gx0 = vx0 + pl
+        gy0 = vy0 + pb
+        gx1 = vx1 - pr
+        gy1 = vy1 - pt
+        paper_per_real = _UNIT_TO_MM[vb.real_unit] / sd
+        origin_x = gx0 - wb[0] * paper_per_real
+        origin_y = gy0 - wb[1] * paper_per_real
+        half_m = 0.5 * m_cur
+        out_views[idx] = PackedView(
+            name=vb.name,
+            scale_denom=sd,
+            scale_label=format_gb_scale_label(sd),
+            real_unit=vb.real_unit,
+            origin_x=origin_x,
+            origin_y=origin_y,
+            margin_mm=m_cur,
+            geom_bbox_mm=(gx0, gy0, gx1, gy1),
+            viewport_bbox_mm=(vx0, vy0, vx1, vy1),
+            padded_bbox_mm=(vx0 - half_m, vy0 - half_m, vx1 + half_m, vy1 + half_m),
+            title=vb.title,
+        )
+
+    return [pv for pv in out_views if pv is not None], -1
+
+
+def _place_viewports(
+    vp_dims: tuple[tuple[float, float, float, AnchorHint], ...],
+    usable_rect: tuple[float, float, float, float],
+    titleblock_zone: tuple[float, float, float, float],
+    reserved_zones: tuple[tuple[float, float, float, float], ...],
+    border_margin_scale: float,
+    compact_mode: bool,
+) -> tuple[tuple[tuple[int, float, float, float, float, float], ...] | None, int]:
+    """Place paper rectangles. Only immutable geometry enters the cross-revision cache."""
+    ux0, uy0, ux1, uy1 = usable_rect
     hint_priority = {
         "top": 0,
         "top_left": 1,
@@ -855,34 +940,12 @@ def _try_pack_at_scales_once(
         "bottom_right": 8,
     }
 
-    vp_dims: list[tuple[float, float, tuple[float, float, float, float]]] = []
-    vp_area_sum = 0.0
-    pad_scale_lb = 2.0 * min(0.5, max(0.0, border_margin_scale))
-    for idx, vb in enumerate(views):
-        sd = scales[idx]
-        wb = vb.resolved_world_bounds()
-        unit_mm = _UNIT_TO_MM[vb.real_unit]
-        gw = (wb[2] - wb[0]) * unit_mm / sd
-        gh = (wb[3] - wb[1]) * unit_mm / sd
-        pl, pb, pr, pt = vb.annotation_pad_mm
-        vw_i, vh_i = gw + pl + pr, gh + pb + pt
-        vp_dims.append((vw_i, vh_i, wb))
-        m_lb = pad_scale_lb * float(vb.margin_mm)
-        vp_area_sum += (vw_i + m_lb) * (vh_i + m_lb)
-
-    tb_ix = max(0.0, min(ux1, titleblock_zone[2]) - max(ux0, titleblock_zone[0]))
-    tb_iy = max(0.0, min(uy1, titleblock_zone[3]) - max(uy0, titleblock_zone[1]))
-    max_avail_area = (ux1 - ux0) * (uy1 - uy0) - tb_ix * tb_iy
-    if vp_area_sum > max_avail_area + 1e-4:
-        return None, 0
-
     margin_keys: list[float] = []
     rem_by_margin: dict[float, int] = {}
     min_w_by_margin: dict[float, float] = {}
     min_h_by_margin: dict[float, float] = {}
-    for idx_m, vb in enumerate(views):
-        mk = round(float(vb.margin_mm), 6)
-        vw_m, vh_m, _ = vp_dims[idx_m]
+    for vw_m, vh_m, margin, _hint in vp_dims:
+        mk = round(margin, 6)
         if mk not in rem_by_margin:
             rem_by_margin[mk] = 1
             min_w_by_margin[mk] = vw_m
@@ -915,7 +978,7 @@ def _try_pack_at_scales_once(
 
     if compact_mode:
         order = sorted(
-            range(len(views)),
+            range(len(vp_dims)),
             key=lambda i: (
                 -max(vp_dims[i][0], vp_dims[i][1]),
                 -(vp_dims[i][0] * vp_dims[i][1]),
@@ -924,9 +987,9 @@ def _try_pack_at_scales_once(
         )
     else:
         order = sorted(
-            range(len(views)),
+            range(len(vp_dims)),
             key=lambda i: (
-                hint_priority.get(views[i].anchor_hint, 3),
+                hint_priority.get(vp_dims[i][3], 3),
                 -(vp_dims[i][0] * vp_dims[i][1]),
                 i,
             ),
@@ -934,9 +997,7 @@ def _try_pack_at_scales_once(
 
     placed_raw: list[tuple[int, float, float, float, float, float]] = []
     for idx in order:
-        vb = views[idx]
-        vw, vh, _wb = vp_dims[idx]
-        m_cur = float(vb.margin_mm)
+        vw, vh, m_cur, hint = vp_dims[idx]
         mk_cur = margin_keys[idx]
         b_pad = m_cur * border_margin_scale
 
@@ -977,7 +1038,7 @@ def _try_pack_at_scales_once(
                 vh,
             )
 
-        eff_hint: AnchorHint = "top_left" if (compact_mode and vb.anchor_hint == "auto") else vb.anchor_hint
+        eff_hint: AnchorHint = "top_left" if (compact_mode and hint == "auto") else hint
         pos = _choose_position_fast(cur_fr, vw, vh, usable_rect, eff_hint)
         if pos is None and compact_mode and eff_hint != "top_left":
             pos = _choose_position_fast(cur_fr, vw, vh, usable_rect, "top_left")
@@ -999,36 +1060,10 @@ def _try_pack_at_scales_once(
                 pair_gap = mk_rem if mk_rem >= m_cur else m_cur
                 pend_rem.append((vx0 - pair_gap, vy0 - pair_gap, vx1 + pair_gap, vy1 + pair_gap))
 
-    # Wrap Lightweight 4-tuple placements into PackedView objects only once all views succeed
-    out_views: list[PackedView | None] = [None] * len(views)
-    for idx, vx0, vy0, vx1, vy1, m_cur in placed_raw:
-        vb = views[idx]
-        sd = scales[idx]
-        _vw, _vh, wb = vp_dims[idx]
-        pl, pb, pr, pt = vb.annotation_pad_mm
-        gx0 = vx0 + pl
-        gy0 = vy0 + pb
-        gx1 = vx1 - pr
-        gy1 = vy1 - pt
-        paper_per_real = _UNIT_TO_MM[vb.real_unit] / sd
-        origin_x = gx0 - wb[0] * paper_per_real
-        origin_y = gy0 - wb[1] * paper_per_real
-        half_m = 0.5 * m_cur
-        out_views[idx] = PackedView(
-            name=vb.name,
-            scale_denom=sd,
-            scale_label=format_gb_scale_label(sd),
-            real_unit=vb.real_unit,
-            origin_x=origin_x,
-            origin_y=origin_y,
-            margin_mm=m_cur,
-            geom_bbox_mm=(gx0, gy0, gx1, gy1),
-            viewport_bbox_mm=(vx0, vy0, vx1, vy1),
-            padded_bbox_mm=(vx0 - half_m, vy0 - half_m, vx1 + half_m, vy1 + half_m),
-            title=vb.title,
-        )
+    return tuple(placed_raw), -1
 
-    return [pv for pv in out_views if pv is not None], -1
+
+_place_viewports_cached = lru_cache(maxsize=48)(_place_viewports)
 
 
 def _try_pack_at_scales(

@@ -1078,6 +1078,15 @@ def audit_legacy_dxf(
 
     issues: list[LegacyAuditIssue] = []
 
+    def gap_guidance(*handles: str) -> str:
+        # A short gap is evidence to review, never a connectivity decision.
+        # Evaluate both members because only one may belong to a device.
+        for handle in handles:
+            entity = doc.entitydb.get(handle)
+            if entity is not None and str(entity.dxf.get("layer", "0")).upper() in {"EQUIP", "WIRE", "BUS"}:
+                return "若为接线图，请核对设备符号、端子及导线走向。保留有意断开的部位，勿仅凭间距自动连接。"
+        return "请确认此处是否为填充或下料所需的闭合边界。确认漏接后再修补微缝。"
+
     def _emit(
         code: str,
         severity: str,
@@ -1537,7 +1546,7 @@ def audit_legacy_dxf(
                                 f"轮廓多段线 #{eh} 首尾未闭合，存在 {gap_mm:.3f} mm 微小断口",
                                 (eh,),
                                 location_box=_pad_box(float(wl.x), float(wl.y), float(w0.x), float(w0.y), pad=pad_doc),
-                                suggestion_zh="下料/CNC 编程要求闭合外轮廓，建议闭合多段线首尾微缝。",
+                                suggestion_zh=gap_guidance(eh),
                                 measured_value=close_gap,
                             )
                         elif close_gap > gap_tol_doc:
@@ -1568,7 +1577,7 @@ def audit_legacy_dxf(
                         f"空白文字图元 #{eh}（坐标 ({tx:.2f}, {ty:.2f})）",
                         (eh,),
                         location_box=_pad_box(tx, ty, tx + pad_doc, ty + pad_doc, pad=pad_doc),
-                        suggestion_zh="建议清理无内容空白文字。",
+                        suggestion_zh="请先核对标题栏、图例或表格中的预留字段。确认不再需要后再清理空白文字。"
                     )
                     continue
                 h_val = float(d_dict.get("height" if dt == "TEXT" else "char_height", 3.5))
@@ -1767,7 +1776,7 @@ def audit_legacy_dxf(
                                                 message_zh=f"轮廓断线微缝：图元 #{seg_handles[si_w]} 与 #{seg_handles[seg_j_l[k_w]]} 端点未闭合，间距 {win_mm_l[k_w]:.3f} mm",
                                                 handles=(seg_handles[si_w], seg_handles[seg_j_l[k_w]]),
                                                 location_box=(bx0_l[k_w], by0_l[k_w], bx1_l[k_w], by1_l[k_w]),
-                                                suggestion_zh="肉眼不易察觉的轮廓断口会导致填充溢出或激光切割中断，建议执行微缝自动吸附闭合。",
+                                                suggestion_zh=gap_guidance(seg_handles[si_w], seg_handles[seg_j_l[k_w]]),
                                                 measured_value=win_d_r[k_w],
                                             )
                                             for k_w, si_w in enumerate(seg_i_l)
@@ -1806,7 +1815,7 @@ def audit_legacy_dxf(
                                                     message_zh=f"轮廓断线微缝：图元 #{ha} 与 #{hb} 端点未闭合，间距 {win_mm_l[k_w]:.3f} mm",
                                                     handles=(ha, hb),
                                                     location_box=(bx0_l[k_w], by0_l[k_w], bx1_l[k_w], by1_l[k_w]),
-                                                    suggestion_zh="肉眼不易察觉的轮廓断口会导致填充溢出或激光切割中断，建议执行微缝自动吸附闭合。",
+                                                    suggestion_zh=gap_guidance(ha, hb),
                                                     measured_value=win_d_r[k_w],
                                                 )
                                             )
@@ -1904,7 +1913,7 @@ def audit_legacy_dxf(
                                 f"轮廓断线微缝：图元 #{ha} 与 #{hb} 端点未闭合，间距 {gap_mm:.3f} mm",
                                 (ha, hb),
                                 location_box=_pad_box(px, py, qx, qy, pad=pad_doc),
-                                suggestion_zh="肉眼不易察觉的轮廓断口会导致填充溢出或激光切割中断，建议执行微缝自动吸附闭合。",
+                                suggestion_zh=gap_guidance(ha, hb),
                                 measured_value=best_d,
                             )
 

@@ -66,3 +66,6 @@ def test_generated_dxf_has_no_short_wire_gaps_and_still_reports_equipment_spacin
     ]
     assert ("EQUIP", "EQUIP") in pairs
     assert ("WIRE", "WIRE") not in pairs
+    for issue in issues:
+        if issue.code == "OPEN_CONTOUR_GAP" and any(doc.entitydb[h].dxf.layer == "EQUIP" for h in issue.handles):
+            assert "接线" in issue.suggestion_zh and "自动吸附闭合" not in issue.suggestion_zh

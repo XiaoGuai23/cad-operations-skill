@@ -2055,38 +2055,29 @@ def create_mcp_http_app(
         """Validate path containment + symlinks on every call, skipping redundant DXF-bomb scan when SHA-256 already verified."""
         from cad_skill_core.revision.common import sha256_file
 
-        raw = str(supplied_path).strip()
-        if not raw:
-            raise MCPSandboxError("empty file path")
-        path_obj = Path(raw).expanduser()
-        for cand in sandbox._candidate_paths(path_obj):
-            matched = sandbox._walk_and_check_under_roots(cand, sandbox.allowed_read_roots, raw)
-            if matched is None:
-                continue
-            resolved_c, _ = matched
-            if not resolved_c.is_file():
-                continue
-            if resolved_c.suffix.casefold() == ".dxf":
-                st = resolved_c.stat()
-                if st.st_size <= 50 * 1024 * 1024:
-                    f_sha = sha256_file(resolved_c)
-                    with _safe_dxf_sha_lock:
-                        already_ok = f_sha in _safe_dxf_shas
-                    if already_ok:
-                        return resolved_c, f_sha
-                    verified = sandbox.resolve_readable_file(supplied_path)
-                    with _safe_dxf_sha_lock:
-                        if f_sha not in _safe_dxf_shas:
-                            _safe_dxf_shas.append(f_sha)
-                            if len(_safe_dxf_shas) > 256:
-                                _safe_dxf_shas.pop(0)
-                    return verified, f_sha
-            break
-        verified = sandbox.resolve_readable_file(supplied_path)
-        return verified, (sha256_file(verified) if verified.suffix.casefold() == ".dxf" else None)
+        path, st = sandbox._resolve_file_stat(supplied_path)
+        if path.suffix.casefold() != ".dxf":
+            return path, None
+        digest = sha256_file(path)
+        with _safe_dxf_sha_lock:
+            if digest in _safe_dxf_shas:
+                return path, digest
+        sandbox._check_dxf_safety(path, st)
+        if sha256_file(path) != digest:
+            raise MCPSandboxError(f"DXF changed during validation: {path.name}")
+        with _safe_dxf_sha_lock:
+            if digest not in _safe_dxf_shas:
+                _safe_dxf_shas.append(digest)
+                if len(_safe_dxf_shas) > 256:
+                    _safe_dxf_shas.pop(0)
+        return path, digest
 
     def _fast_xref_validator(xr_p: Path) -> Path:
-        verified, _ = _resolve_readable_dxf_with_sha(xr_p)
+        # Authorize on each request. The scene reader scans the same bytes it
+        # hashes and parses, including any lower workspace entity limit.
+        verified, _ = sandbox._resolve_file_stat(xr_p)
+        if verified != xr_p:
+            raise MCPSandboxError(f"XREF target changed during validation: {xr_p.name}")
         return verified
 
     @app.get("/api/v1/tasks/{task_id}/cad-scene")
@@ -2113,10 +2104,11 @@ def create_mcp_http_app(
         try:
             raw_cached = try_get_cached_dxf_vector_scene_json(
                 dxf_path,
-                sha256=dxf_sha,
+                _verified_sha256=dxf_sha,
                 layout_name=layout_name,
                 allowed_xref_roots=xref_roots,
                 xref_validator=_fast_xref_validator,
+                max_xref_entities=sandbox.max_dxf_entities,
                 encoding=encoding,
             )
             if raw_cached is not None:
@@ -2125,10 +2117,11 @@ def create_mcp_http_app(
                 functools.partial(
                     extract_dxf_vector_scene,
                     dxf_path,
-                    sha256=dxf_sha,
+                    _verified_sha256=dxf_sha,
                     layout_name=layout_name,
                     allowed_xref_roots=xref_roots,
                     xref_validator=_fast_xref_validator,
+                    max_xref_entities=sandbox.max_dxf_entities,
                     encoding=encoding,
                 )
             )
@@ -2161,10 +2154,11 @@ def create_mcp_http_app(
             if not req.include_process:
                 raw_cached = try_get_cached_dxf_vector_scene_json(
                     dxf_path,
-                    sha256=dxf_sha,
+                    _verified_sha256=dxf_sha,
                     layout_name=req.layout_name,
                     allowed_xref_roots=xref_roots,
                     xref_validator=_fast_xref_validator,
+                    max_xref_entities=sandbox.max_dxf_entities,
                     encoding=req.encoding,
                 )
                 if raw_cached is not None:
@@ -2173,10 +2167,11 @@ def create_mcp_http_app(
                 functools.partial(
                     extract_dxf_vector_scene,
                     dxf_path,
-                    sha256=dxf_sha,
+                    _verified_sha256=dxf_sha,
                     layout_name=req.layout_name,
                     allowed_xref_roots=xref_roots,
                     xref_validator=_fast_xref_validator,
+                    max_xref_entities=sandbox.max_dxf_entities,
                     encoding=req.encoding,
                 )
             )

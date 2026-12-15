@@ -21,6 +21,41 @@ def _policy(tmp_path):
     return pe.load_project_rules(path)
 
 
+@pytest.mark.parametrize("outcome", ["missing", "conversion_error", "wrong_driver"])
+def test_explicit_libredwg_readback_never_switches_drivers(tmp_path, monkeypatch, outcome):
+    from cad_skill_core.cad_drivers import native_ops
+
+    rules, binding = _policy(tmp_path)
+    dwg = tmp_path / "sealed.dwg"
+    dwg.write_bytes(b"AC1032" + bytes(128))
+    entry = {"path": str(dwg), "sha256": sha256_file(dwg)}
+
+    def reject_native(*args, **kwargs):
+        pytest.fail("Unexpected native driver fallback")
+
+    monkeypatch.setattr(native_ops, "execute_native_cad_job", reject_native)
+    if outcome == "wrong_driver":
+        def unexpected_driver(*args, **kwargs):
+            return {"status": "succeeded", "driver_id": "other", "dxf_path": "ignored.dxf"}
+
+        monkeypatch.setattr(pe, "convert_dwg_to_dxf_verified", unexpected_driver)
+    else:
+        monkeypatch.setattr(native_ops, "_find_libredwg_cli", lambda _: None if outcome == "missing" else tmp_path / "reader")
+
+        def reject_conversion(*args, **kwargs):
+            raise OSError("readback not available")
+
+        monkeypatch.setattr(native_ops.subprocess, "run", reject_conversion)
+    check = pe.project_editability_check(rules, binding, entry, libredwg_only=True)
+    if outcome == "missing":
+        assert check["status"] == "pending_confirmation"
+        assert "LibreDWG" in check["evidence"]["error"]
+    else:
+        assert check["status"] == "failed"
+        assert ("driver" if outcome == "wrong_driver" else "readback not available") in check["evidence"]["error"]
+    assert sha256_file(dwg) == entry["sha256"]
+
+
 def test_many_layer_rules_scan_each_layout_once(monkeypatch):
     doc = ezdxf.new("R2018")
     model = doc.modelspace()

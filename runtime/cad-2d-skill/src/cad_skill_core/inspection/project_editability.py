@@ -282,8 +282,10 @@ def inspect_editability(doc, rules: EditabilityRules, *,
 
 
 def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
-                              dwg_entry: dict[str, Any] | None) -> dict[str, Any]:
+                              dwg_entry: dict[str, Any] | None, *, libredwg_only: bool = False) -> dict[str, Any]:
     evidence: dict[str, Any] = {"rules_sha256": binding["sha256"], "findings": [], "observations": {}}
+    if libredwg_only:
+        evidence["required_readback_driver"] = "libredwg"
     check = {
         "id": "project_editability", "title_zh": "项目 DWG 可编辑性规则",
         "category": "native_delivery", "required_for_tier": True, "applicable": True,
@@ -311,7 +313,8 @@ def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
                 raise ValueError("delivered_dwg:sha256_changed")
             evidence["delivered_dwg_sha256"] = digest
             out_dir = stage / "readback"
-            result = convert_dwg_to_dxf_verified(snapshot, out_dir)
+            options = {"libredwg_only": True} if libredwg_only else {}
+            result = convert_dwg_to_dxf_verified(snapshot, out_dir, **options)
             if not isinstance(result, dict):
                 raise ValueError("Invalid DWG readback result")
             evidence["readback_driver"] = result.get("driver_id")
@@ -319,6 +322,8 @@ def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
                 evidence["error"] = result.get("message_zh") or result.get("error_code")
                 return check
             driver = result.get("driver_id")
+            if libredwg_only and result.get("status") == "succeeded" and driver != "libredwg":
+                raise ValueError("Unexpected DWG readback driver for a LibreDWG delivery")
             if (result.get("status") != "succeeded" or not isinstance(driver, str)
                     or driver.strip().lower() in {"", "dxf-passthrough"} or not result.get("dxf_path")):
                 raise ValueError(result.get("message_zh") or "DWG readback failed")
