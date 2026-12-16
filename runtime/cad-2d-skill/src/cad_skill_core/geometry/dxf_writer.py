@@ -420,7 +420,11 @@ def _emit_entity(modelspace: ezdxf.layouts.Modelspace, entity: DrawingEntity) ->
         # One kind in the spec, native kinds in the file: a full sweep is a
         # real CIRCLE, anything smaller is a real ARC on the same carrier.
         if entity.is_full_circle:
-            modelspace.add_circle(entity.center, entity.radius, dxfattribs=attributes)
+            circle = modelspace.add_circle(entity.center, entity.radius, dxfattribs=attributes)
+            if entity.layer == "CENTER" and entity.source_id == "hlr-3d-src":
+                # Pitch-circle gaps of 0.25 mm disappear at sheet preview
+                # resolution. Keep a single editable circle with 1 mm gaps.
+                circle.dxf.ltscale = 4.0
         else:
             # Reduce first: adding a small sweep to a huge direction loses
             # the sweep in floating-point arithmetic.

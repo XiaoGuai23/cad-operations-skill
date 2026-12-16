@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 import io
 import json
@@ -466,8 +466,8 @@ class ScoreDrawingArgs(StrictInputModel):
     prior_acceptance_report_path: str | None = Field(default=None, description="Optional prior acceptance-report.json path to verify hash freshness.")
     editability_rules_path: str | None = Field(default=None, description="Project rules JSON for delivery DWG readback.")
     plot_layouts: list[str] | Literal["auto", "all"] = "auto"
-    run_native_delivery: bool | None = Field(default=None, description="Explicitly enable or skip native CAD console execution.")
-    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = Field(default="autocad")
+    run_native_delivery: bool | None = Field(default=None, description="Explicitly run or skip delivery verification.")
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = Field(default="opensource")
     ctb_path: str | None = Field(
         default=None,
         description="Optional CTB plot style path or built-in 'gb-standard.ctb' / 'monochrome.ctb'.",
@@ -779,7 +779,7 @@ class RunAcceptanceArgs(StrictInputModel):
     artifact_name: str = Field(default="drawing.dxf")
     tier: Literal["light", "delivery"] = Field(default="light", description="Acceptance tier ('light' or formal 'delivery').")
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = Field(
-        default="autocad",
+        default="opensource",
         description="CAD/PDF verification driver ('opensource' runs pure-server dual-engine vector PDF + .ctb closed-loop).",
     )
     run_native_delivery: bool | None = Field(default=None, description="Explicitly run or skip delivery verification.")
@@ -799,17 +799,32 @@ class RunAcceptanceArgs(StrictInputModel):
 
 
 class ProjectExternal3DArgs(StrictInputModel):
-    model_path: str = Field(description="Path to external .step, .stp, .stl, or .glb 3D solid inside allowed roots.")
-    action: Literal["project_hlr", "read_xcaf_bom", "project_analytic_hlr"] = Field(default="project_hlr")
+    model_path: str = Field(description="STEP/STP, CATPart/CATProduct, STL or GLB")
+    companion_step_path: str | None = Field(
+        default=None,
+        description="CATIA geometry source for project_hlr only",
+    )
+    reference_step_path: str | None = Field(
+        default=None,
+        description="Native CATPart comparison only, excludes companion",
+    )
+    include_planar_fills: bool = Field(
+        default=False, strict=True, description="CATPart convert_step only. Include verified separate planar fills for review.",
+    )
+    component_paths: list[str] = Field(default_factory=list, max_length=256)
+    assembly_stl_mm_path: str | None = None
+    part_stl_mm_paths: list[str] = Field(default_factory=list, max_length=256)
+    action: Literal["project_hlr", "read_xcaf_bom", "inspect_catpart", "project_analytic_hlr", "convert_step"] = Field(default="project_hlr")
     tool_step_path: str | None = Field(
         default=None,
-        description="Optional secondary .step/.stp solid to apply an OpenCASCADE boolean operation before HLR projection.",
+        description="Boolean STEP operand",
     )
     boolean_op: Literal["cut", "fuse", "common"] = Field(default="cut")
     section_mode: Literal["none", "full", "half"] = Field(
         default="none",
-        description="Cutting-plane sectioning mode ('none', 'full', or 'half') with ANSI31 HATCH.",
+        description="Front section. Half uses mesh geometry",
     )
+    y_plane: float | None = Field(default=None, allow_inf_nan=False, strict=True, description="Section Y in mm, default mid-Y")
     views: list[Literal["front", "top", "left", "right", "iso"]] = Field(default_factory=lambda: ["front", "top", "left"])
     sheet_size: Literal["A0", "A1", "A2", "A3", "A4"] = Field(default="A3")
     scale: str = Field(default="auto")
@@ -1327,7 +1342,7 @@ def _handle_doctor(
         skip_native=args.skip_native,
     )
     report["mcp_workspace"] = str(sandbox.workspace_root)
-    report["capabilities_3d"] = probe_3d_capabilities()
+    report["capabilities_3d"] = probe_3d_capabilities(skip_native=args.skip_native)
     return report, None, False
 
 
@@ -2372,6 +2387,16 @@ def _acceptance_artifacts(report: dict[str, Any], out: Path, *diagnostics: Path 
     return _collect_file_artifacts(files)
 
 
+def _delivery_override(args: ScoreDrawingArgs | RunAcceptanceArgs) -> bool | None:
+    # Explicit opensource historically requested delivery even for a light check.
+    # Preserve None when omitted so tier defaults and existing evidence still apply.
+    if args.run_native_delivery is not None:
+        return args.run_native_delivery
+    if "driver_preference" in args.model_fields_set and args.driver_preference == "opensource":
+        return True
+    return None
+
+
 def _handle_score_drawing(
     sandbox: MCPWorkspaceSandbox, args: ScoreDrawingArgs
 ) -> tuple[dict[str, Any], Path | bytes | None, bool]:
@@ -2405,21 +2430,9 @@ def _handle_score_drawing(
             else None
         )
         out_rep_p: Path | None = None
-        eff_run_native: bool | None = args.run_native_delivery
-        if sandbox.read_only:
-            eff_run_native = False
-            out_rep_p = None
-        else:
-            eff_run_native = (
-                True
-                if (args.run_native_delivery is None and args.driver_preference == "opensource")
-                else args.run_native_delivery
-            )
-            will_run_delivery = (
-                bool(args.run_native_delivery)
-                if args.run_native_delivery is not None
-                else (args.acceptance_tier == "delivery" or args.driver_preference == "opensource")
-            )
+        eff_run_native = False if sandbox.read_only else _delivery_override(args)
+        if not sandbox.read_only:
+            will_run_delivery = eff_run_native if eff_run_native is not None else args.acceptance_tier == "delivery"
             if args.task_id:
                 t_dir = sandbox.resolve_task_dir(args.task_id)
                 out_sub = t_dir / "output"
@@ -3464,11 +3477,9 @@ def _handle_run_acceptance(
     out_rep = acc_dir / "unified-acceptance.json"
     diag_dxf = (acc_dir / "redline-diagnostic.dxf") if args.emit_redline_diag else None
     diag_png = (acc_dir / "redline-diagnostic.png") if args.emit_redline_diag else None
-    run_native = (
-        args.run_native_delivery
-        if args.run_native_delivery is not None
-        else (True if args.driver_preference == "opensource" or args.tier == "delivery" else False)
-    )
+    run_native = _delivery_override(args)
+    if run_native is None:
+        run_native = args.tier == "delivery"
     report = run_unified_acceptance(
         src_dxf,
         tier=args.tier,
@@ -3499,27 +3510,153 @@ def _handle_run_acceptance(
     return payload, None, report.get("status") == "failed"
 
 
+def validate_catia_step_options(
+    model: Path, action: str, *, companion_step_path: str | Path | None = None,
+    reference_step_path: str | Path | None = None, boolean_requested: bool = False,
+    include_planar_fills: bool = False,
+    component_paths: Sequence[str | Path] = (), assembly_stl_mm_path: str | Path | None = None,
+    part_stl_mm_paths: Sequence[str | Path] = (),
+) -> None:
+    if include_planar_fills and (model.suffix.lower() != ".catpart" or action != "convert_step"
+                                 or reference_step_path is not None or companion_step_path is not None or boolean_requested):
+        raise ValueError("include_planar_fills (--include-planar-fills) requires native CATPart convert_step alone.")
+    if reference_step_path is not None and companion_step_path is not None:
+        raise ValueError("reference_step_path (--reference-step) and companion_step_path (--companion-step) are mutually exclusive.")
+    product = model.suffix.lower() == ".catproduct"
+    if action == "inspect_catpart":
+        if (model.suffix.lower() != ".catpart" or boolean_requested or component_paths or part_stl_mm_paths
+                or assembly_stl_mm_path is not None or companion_step_path is not None or reference_step_path is not None):
+            raise ValueError("inspect_catpart requires only the native CATPart, without boolean or additional model inputs.")
+        return
+    if product and action == "read_xcaf_bom" and boolean_requested:
+        raise ValueError("CATProduct read_xcaf_bom cannot use boolean operations or tool_step_path.")
+    if (component_paths or assembly_stl_mm_path is not None or part_stl_mm_paths
+            or (product and action == "convert_step")):
+        if not product or action not in {"read_xcaf_bom", "convert_step"}:
+            raise ValueError("Assembly components and STL inputs require CATProduct read_xcaf_bom or convert_step.")
+        if boolean_requested or companion_step_path is not None or reference_step_path is not None:
+            raise ValueError("CATProduct assembly checks cannot use boolean, companion_step_path or reference_step_path.")
+        if len(component_paths) > 256 or len(part_stl_mm_paths) > 256:
+            raise ValueError("component_paths and part_stl_mm_paths each allow at most 256 files.")
+        if (assembly_stl_mm_path is not None) != bool(part_stl_mm_paths):
+            raise ValueError("Provide assembly_stl_mm_path and part_stl_mm_paths together.")
+        if action == "convert_step" and (not component_paths or not part_stl_mm_paths):
+            raise ValueError("CATProduct convert_step requires CATPart component_paths, assembly_stl_mm_path and part_stl_mm_paths.")
+        if any(Path(item).suffix.lower() != ".catpart" for item in component_paths):
+            raise ValueError("Each component_paths entry must be a .CATPart file.")
+        if assembly_stl_mm_path is not None and (Path(assembly_stl_mm_path).suffix.lower() != ".stl"
+                or any(Path(item).suffix.lower() != ".stl" for item in part_stl_mm_paths)):
+            raise ValueError("Assembly and part STL inputs must be .stl files in millimetres.")
+        return
+    if reference_step_path is not None or action == "convert_step":
+        option = "reference_step_path (--reference-step)" if reference_step_path is not None else "convert_step"
+        if action not in {"project_hlr", "project_analytic_hlr", "convert_step"}:
+            raise ValueError(f"{option} is not supported for {action}.")
+        if model.suffix.lower() != ".catpart":
+            raise ValueError(f"{option} requires a native CATPart primary model.")
+        if boolean_requested:
+            raise ValueError(f"{option} cannot be used with a boolean operation or tool_step_path.")
+        if reference_step_path is not None and Path(reference_step_path).suffix.lower() not in {".step", ".stp"}:
+            raise ValueError("reference_step_path must be a STEP/STP file (.step or .stp).")
+    if companion_step_path is None:
+        return
+    if action != "project_hlr":
+        raise ValueError("companion_step_path (--companion-step) is only supported by project_hlr (project-hlr).")
+    if boolean_requested:
+        raise ValueError("companion_step_path cannot be used with a boolean operation or tool_step_path.")
+    if model.suffix.lower() not in {".catpart", ".catproduct"}:
+        raise ValueError("companion_step_path requires a CATPart or CATProduct primary model.")
+    if Path(companion_step_path).suffix.lower() not in {".step", ".stp"}:
+        raise ValueError("companion_step_path must be a STEP/STP file (.step or .stp).")
+
+
+def resolve_catia_assembly_options(
+    component_paths: Sequence[str | Path], assembly_stl_mm_path: str | Path | None,
+    part_stl_mm_paths: Sequence[str | Path], resolve_file: Callable[[str | Path], Path],
+) -> dict[str, Any]:
+    """Resolve only explicit inputs, using the caller's existing read policy."""
+    if not component_paths and assembly_stl_mm_path is None and not part_stl_mm_paths:
+        return {}
+    return {
+        "component_paths": [resolve_file(p) for p in component_paths],
+        "assembly_stl_mm_path": resolve_file(assembly_stl_mm_path) if assembly_stl_mm_path is not None else None,
+        "part_stl_mm_paths": [resolve_file(p) for p in part_stl_mm_paths],
+    }
+
+
 def _handle_project_external_3d(
     sandbox: MCPWorkspaceSandbox, args: ProjectExternal3DArgs
 ) -> tuple[dict[str, Any], Path | None, bool]:
     src_model = sandbox.resolve_readable_file(args.model_path)
-    if args.action == "read_xcaf_bom":
-        from cad_skill_core.modeling3d.step_xcaf import read_step_xcaf_assembly
+    validate_catia_step_options(
+        src_model, args.action, companion_step_path=args.companion_step_path,
+        reference_step_path=args.reference_step_path,
+        include_planar_fills=args.include_planar_fills,
+        component_paths=args.component_paths, assembly_stl_mm_path=args.assembly_stl_mm_path,
+        part_stl_mm_paths=args.part_stl_mm_paths,
+        boolean_requested=args.tool_step_path is not None or "boolean_op" in args.model_fields_set,
+    )
+    source_options = resolve_catia_assembly_options(
+        args.component_paths, args.assembly_stl_mm_path, args.part_stl_mm_paths, sandbox.resolve_readable_file,
+    )
+    if args.reference_step_path is not None:
+        source_options["reference_step_path"] = sandbox.resolve_readable_file(args.reference_step_path)
+    if args.include_planar_fills:
+        source_options["include_planar_fills"] = True
+    if args.companion_step_path is not None:
+        source_options["companion_step_path"] = sandbox.resolve_readable_file(args.companion_step_path)
+    if args.action == "inspect_catpart":
+        from cad_skill_core.modeling3d.catia_part_probe import inspect_catia_part
 
-        bom_res = read_step_xcaf_assembly(src_model)
-        return {"domain": "project_3d", "action": "read_xcaf_bom", **bom_res}, None, False
+        report = inspect_catia_part(src_model, stage_parent=None if sandbox.read_only else sandbox.workspace_root)
+        return {"domain": "project_3d", "action": args.action, **report}, None, report.get("status") in {"failed", "error"}
+    if args.action == "read_xcaf_bom":
+        if source_options:
+            from cad_skill_core.modeling3d.catia_assembly import inspect_catia_assembly
+
+            bom_res = inspect_catia_assembly(src_model, **source_options)
+        else:
+            from cad_skill_core.modeling3d.step_xcaf import read_step_xcaf_assembly
+
+            bom_res = read_step_xcaf_assembly(src_model)
+        return {"domain": "project_3d", "action": "read_xcaf_bom", **bom_res}, None, bom_res.get("status") in {"failed", "error"}
 
     if sandbox.read_only:
-        raise MCPSandboxError("3D projection writes DXF artifacts and is disabled in READ_ONLY mode")
+        raise MCPSandboxError("3D projection or conversion is disabled in READ_ONLY mode")
     task_id, task_dir = sandbox.allocate_task_dir("proj3d")
     out_dir = task_dir / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if args.action == "convert_step":
+        if src_model.suffix.lower() == ".catproduct":
+            from cad_skill_core.modeling3d.catia_assembly import convert_catia_assembly_to_step
+
+            conversion = convert_catia_assembly_to_step(src_model, out_dir, **source_options)
+        else:
+            from cad_skill_core.modeling3d.catia_input import convert_catia_part_to_step
+
+            conversion = convert_catia_part_to_step(src_model, out_dir, **source_options)
+        failed = conversion.get("status") not in {"passed", "partial"}
+        artifacts = []
+        if not failed:
+            step = Path(conversion.get("output_step_path") or "")
+            if step.parent != out_dir or step.suffix.lower() not in {".step", ".stp"}:
+                raise MCPSandboxError("unexpected output_step_path outside the task's published STEP outputs")
+            published = sandbox.resolve_task_artifact(task_id, step.name)
+            if published != step or not published.stat().st_size:
+                raise MCPSandboxError("missing or empty published STEP file")
+            artifacts = _collect_file_artifacts([published])
+        payload_step = {**conversion, "task_id": task_id, "domain": "project_3d",
+                        "action": "convert_step", "artifacts": artifacts}
+        sandbox.write_task_metadata(task_id, payload_step)
+        return payload_step, None, failed
     active_model = src_model
     bool_info: dict[str, Any] | None = None
     if args.tool_step_path:
         from cad_skill_core.modeling3d.step_brep import boolean_step
+        from cad_skill_core.modeling3d.step_hlr import validate_step_operands
 
         tool_step = sandbox.resolve_readable_file(args.tool_step_path)
+        validate_step_operands(src_model, tool_step)
         bool_out = task_dir / "boolean_result.step"
         bool_info = boolean_step(src_model, tool_step, args.boolean_op, bool_out)
         active_model = bool_out
@@ -3527,15 +3664,20 @@ def _handle_project_external_3d(
     if args.action == "project_analytic_hlr":
         from cad_skill_core.modeling3d.hlr_projector import project_step_analytic_views
 
-        sec_plane = {"axis": "y", "offset": 0.0} if args.section_mode != "none" else None
         out_analytic_dxf = out_dir / "analytic_views.dxf"
         an_res = project_step_analytic_views(
             active_model,
             views=tuple(args.views),
-            section_plane=sec_plane,
+            section_mode=args.section_mode,
+            y_plane=args.y_plane,
+            scale=args.scale,
+            sheet_size=args.sheet_size if "sheet_size" in args.model_fields_set else None,
+            project_name=args.project_name,
+            drawing_number=args.drawing_number,
             output_dxf_path=out_analytic_dxf,
+            **source_options,
         )
-        arts_an = _collect_file_artifacts([out_analytic_dxf, (task_dir / "boolean_result.step") if bool_info else None])
+        arts_an = _collect_file_artifacts([an_res.get("output_dxf_path") or out_analytic_dxf, (task_dir / "boolean_result.step") if bool_info else None])
         payload_an = {
             "task_id": task_id,
             "domain": "project_3d",
@@ -3556,20 +3698,34 @@ def _handle_project_external_3d(
         drawing_number=args.drawing_number,
         views=tuple(args.views),
         section_mode=args.section_mode,
+        y_plane=args.y_plane,
         sheet_size=args.sheet_size,
         scale=args.scale,
+        **source_options,
     )
-    arts = proj.get("artifacts") or _collect_file_artifacts(
-        [
-            proj.get("dxf_path"),
-            proj.get("svg_path"),
-            proj.get("png_path"),
-            (task_dir / "boolean_result.step") if bool_info else None,
-        ]
-    )
-    payload = {"task_id": task_id, "domain": "project_3d", "boolean_step": bool_info, "artifacts": arts, **proj}
+    arts = collect_projection_artifacts(sandbox, task_id, proj, include_boolean=bool_info is not None)
+    payload = {**proj, "task_id": task_id, "domain": "project_3d", "boolean_step": bool_info, "artifacts": arts}
     sandbox.write_task_metadata(task_id, payload)
     return payload, None, proj.get("status") == "failed"
+
+
+def collect_projection_artifacts(
+    sandbox: MCPWorkspaceSandbox, task_id: str, result: Mapping[str, Any], *, include_boolean: bool
+) -> list[dict[str, Any]]:
+    """Hash only the published files that this task's download endpoint would serve."""
+    task_dir = sandbox.resolve_task_dir(task_id)
+    artifacts = []
+    for key, suffix in (("dxf_path", ".dxf"), ("svg_path", ".svg"), ("png_path", ".png"),
+                        ("bom_json_path", ".json"), ("bom_csv_path", ".csv")):
+        if not result.get(key):
+            continue
+        path = Path(result[key])
+        if path.parent != task_dir / "output" or path.suffix.lower() != suffix:
+            raise MCPSandboxError(f"unexpected {key} outside the task's published outputs")
+        artifacts.append(sandbox.resolve_task_artifact(task_id, path.name))
+    if include_boolean:
+        artifacts.append(sandbox.resolve_task_artifact(task_id, "boolean_result.step"))
+    return _collect_file_artifacts(artifacts)
 
 
 def _collect_file_artifacts(candidates: list[Path | str | None] | tuple[Path | str | None, ...]) -> list[dict[str, Any]]:
@@ -4116,7 +4272,7 @@ def _handle_reconstruct_tianzheng(
     if args.inspect_only:
         if ext == ".dwg":
             with tempfile.TemporaryDirectory(prefix="tz-inspect-") as tmp_tz:
-                conv = convert_dwg_to_dxf_verified(src_file, Path(tmp_tz), output_stem="converted")
+                conv = convert_dwg_to_dxf_verified(src_file, Path(tmp_tz), output_stem="converted", allow_dxf_passthrough=True)
                 if conv.get("status") != "succeeded":
                     raise ValueError(str(conv.get("message_zh") or "DWG conversion failed"))
                 doc = ezdxf.readfile(Path(str(conv["dxf_path"])))
@@ -4160,7 +4316,7 @@ def _handle_reconstruct_tianzheng(
         if ext == ".dwg":
             work_sub = task_dir / "work"
             work_sub.mkdir(parents=True, exist_ok=True)
-            conv = convert_dwg_to_dxf_verified(src_file, work_sub, output_stem="converted")
+            conv = convert_dwg_to_dxf_verified(src_file, work_sub, output_stem="converted", allow_dxf_passthrough=True)
             if conv.get("status") != "succeeded":
                 raise ValueError(str(conv.get("message_zh") or "DWG conversion failed"))
             doc = ezdxf.readfile(Path(str(conv["dxf_path"])))
@@ -5289,7 +5445,7 @@ TOOLS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         "cad_project_external_3d",
-        "Project an external 3D solid (.step/.stp/.stl/.glb, with optional boolean_step pre-op) into first-angle 2D front/top/left DXF views with Hidden-Line Removal (HLR) and optional full/half cutting-plane ANSI31 HATCH sectioning.",
+        "Project DXF views, inspect CATPart or BOM, or convert CATIA to STEP for review. CATProduct conversion needs CATPart components and assembly and part STLs in mm.",
         ProjectExternal3DArgs,
         _handle_project_external_3d,
         title="Project External 3D Solid to 2D HLR Views",

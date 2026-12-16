@@ -1537,7 +1537,7 @@ def run_unified_acceptance(
     prior_acceptance_report: Path | str | None = None,
     delivery_evidence_path: Path | str | None = None,
     run_native_delivery: bool | None = None,
-    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad",
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "opensource",
     ctb_path: Path | str | None = None,
     plot_layouts: Sequence[str] | Literal["auto", "all"] | None = "auto",
     supersede_stale_acceptance: bool = False,
@@ -2377,10 +2377,13 @@ def run_unified_acceptance(
         # Reopen a separate DWG copy even when a delivery readback is available.
         # Keep the selected LibreDWG path for both temporary and saved deliveries.
         driver = delivery.get("driver")
-        use_libredwg = (
-            str(driver_preference).strip().lower() == "opensource"
-            and isinstance(driver, dict) and driver.get("driver_id") == "libredwg"
-        )
+        use_libredwg = None
+        if isinstance(driver, dict) and driver.get("driver_id") == "libredwg":
+            use_libredwg = True
+        elif (driver_preference in {"auto", "autocad", "zwcad", "gstarcad"}
+              and should_run_native and (existing_deliv is None or run_native_delivery)):
+            # Reusing saved evidence alone never authorizes a desktop session.
+            use_libredwg = False
         bound = delivery.get("bound_files") or {}
         return project_editability_check(
             project_rules, rule_binding, bound.get("delivered_dwg"), libredwg_only=use_libredwg,

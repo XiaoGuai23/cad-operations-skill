@@ -195,6 +195,22 @@ def _side_zones(printable: Bounds, title: Bounds, row_count: int, note_count: in
     return parts_bounds, notes_bounds
 
 
+def is_external_assembly_bom(spec: DrawingSpec) -> bool:
+    """Only HLR projections without per-part geometry bindings use table-only item numbers."""
+    params = spec.geometry.parameters
+    filename = params.get("projected_from_3d_file")
+    return (
+        spec.project.drawing_type == "assembly"
+        and params.get("external_assembly_bom") is True
+        and isinstance(filename, str) and bool(filename.strip())
+        and any(p.id == "hlr-3d-src" and p.file == filename and p.locator == "3D-BRep/Mesh" for p in spec.provenance)
+        and bool(spec.geometry.view_entity_indices)
+        and bool(spec.geometry.entities)
+        and all(item.source_id == "hlr-3d-src" for item in spec.parts_list)
+        and all(entity.source_id == "hlr-3d-src" for entity in spec.geometry.entities)
+    )
+
+
 def _parts_rows(spec: DrawingSpec) -> tuple[PartListRow, ...]:
     if spec.project.drawing_type != "assembly":
         return ()
@@ -222,7 +238,8 @@ def _place_views(spec: DrawingSpec, scale: Decimal, gap: float, printable: Bound
         right_width = sizes.get("right", (0.0, 0.0))[0]
         right_left_pad = 10.0 if ("right" in sizes and any(d.owner_view == "right" for d in spec.dimensions)) else 0.0
         top_height = sizes.get("top", (0.0, 0.0))[1]
-        balloon_margin = 8.0 * len(spec.parts_list) + 12.0 if spec.project.drawing_type == "assembly" and spec.parts_list and "right" not in sizes else (12.0 if any(d.orientation == "aligned" for d in spec.dimensions) else 0.0)
+        needs_balloons = spec.project.drawing_type == "assembly" and spec.parts_list and not is_external_assembly_bom(spec)
+        balloon_margin = 8.0 * len(spec.parts_list) + 12.0 if needs_balloons and "right" not in sizes else (12.0 if any(d.orientation == "aligned" for d in spec.dimensions) else 0.0)
         front_horiz_dims = sum(
             1
             for d in spec.dimensions
@@ -356,7 +373,8 @@ def _balance_placed_views(
         left_col_avail_max_x = right_zone_min_x - gap - front_right_pad
         cur_front = placed["front"]
         if left_col_avail_max_x > cur_front.max_x + 8.0:
-            balloon_pad = (8.0 * len(spec.parts_list) + 12.0) if (spec.project.drawing_type == "assembly" and spec.parts_list) else (16.0 if spec.datums else 0.0)
+            needs_balloons = spec.project.drawing_type == "assembly" and spec.parts_list and not is_external_assembly_bom(spec)
+            balloon_pad = (8.0 * len(spec.parts_list) + 12.0) if needs_balloons else (16.0 if spec.datums else 0.0)
             ideal_front_cx = (printable.min_x + balloon_pad + left_col_avail_max_x) / 2.0
             want_dx = round(max(0.0, min(left_col_avail_max_x - cur_front.max_x, ideal_front_cx - cur_front.center[0])) * 2.0) / 2.0
             if want_dx > 2.0:
@@ -862,7 +880,7 @@ def _annotation_layouts(spec: DrawingSpec, views: tuple[ViewLayout, ...], printa
         ]
 
         # Data rows grow bottom-up (row 1 directly above title block, row N below header)
-        default_part_mat = spec.requirements.material.text.strip() if spec.requirements.material is not None else None
+        default_part_mat = spec.requirements.material.text.strip() if spec.requirements.material is not None and not is_external_assembly_bom(spec) else None
         for row in parts.rows:
             ry0 = py0 + (row.item_no - 1) * _TABLE_ROW_HEIGHT_MM
             ry1 = ry0 + _TABLE_ROW_HEIGHT_MM
@@ -951,7 +969,8 @@ def _annotation_layouts(spec: DrawingSpec, views: tuple[ViewLayout, ...], printa
             group = f"free-{index + 1}"
             y = notes.min_y + 2 + index * _TEXT_LINE_HEIGHT_MM
             result += [_text("annotation", annotation.text, notes.min_x + 2, y, height, width_factor=width_factor, annotation_id=f"{group}-text", group_id=group, owner_zone="technical"), AnnotationLayout("leader", "", Bounds(notes.min_x + 2, y, notes.min_x + 12, y + 4), "DIM", points=((notes.min_x + 2, y), (notes.min_x + 12, y + 4)), annotation_id=f"{group}-leader", group_id=group, owner_zone="technical")]
-        for row in parts.rows:
+        balloon_rows = () if is_external_assembly_bom(spec) else parts.rows
+        for row in balloon_rows:
             group = f"balloon-{row.item_no}"
             center = (front.bounds.min_x - 8 - (row.item_no - 1) * 8, front.bounds.max_y - 8)
             result += [AnnotationLayout("balloon", str(row.item_no), Bounds(center[0] - 3.5, center[1] - 3.5, center[0] + 3.5, center[1] + 3.5), "DIM", points=(center,), radius=3.5, annotation_id=f"{group}-circle", group_id=group, owner_view=front.name, allowed_contact=("own-balloon-text", "own-leader")), _text("balloon-text", str(row.item_no), center[0] - 1, center[1] - 1.5, height, width_factor=width_factor, annotation_id=f"{group}-text", group_id=group, owner_view=front.name, allowed_contact=("own-balloon",)), AnnotationLayout("leader", "", Bounds(min(center[0], front.bounds.min_x), center[1] - 0.001, max(center[0], front.bounds.min_x), center[1] + 0.001), "DIM", points=(center, (front.bounds.min_x, center[1])), annotation_id=f"{group}-leader", group_id=group, owner_view=front.name, allowed_contact=("own-balloon", "own-view-endpoint"))]

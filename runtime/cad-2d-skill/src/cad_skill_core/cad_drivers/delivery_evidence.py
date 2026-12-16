@@ -1,7 +1,9 @@
 """Formal DWG/PDF delivery evidence chain (`cad-delivery-evidence/v1`).
 
-Binds four concrete native CAD delivery verifications to the exact SHA-256 digests of the
-delivered `.dxf`, `.dwg`, and single/multi-page `.pdf` artifacts:
+The default open-source path uses LibreDWG readback and two independent PDF
+renderers. File evidence does not establish interactive desktop behavior.
+An explicit native acceptance driver performs the following checks on copies
+and binds the results to the exact SHA-256 digests of the artifacts.
 1. `dwg_reopen_audit`: Reopen the saved `.dwg` in an isolated native CAD console session and run `AUDIT`.
 2. `representative_object_editability`: Copy the saved `.dwg` into a disposable sandbox (never mutating
    the published `.dwg`), probe representative native entities (`DIMENSION`, `MULTILEADER`/`LEADER`,
@@ -13,8 +15,7 @@ delivered `.dxf`, `.dwg`, and single/multi-page `.pdf` artifacts:
    separate process and compare `delivered.pdf` vs `replot.pdf` page-by-page (page count, mediaBox/cropBox
    dimensions, rotation, vector content-stream operators, text parity, and optional raster diff).
 
-Primary target driver: Windows AutoCAD Core Console (defaulting to AutoCAD 2023+ / `autocad` driver),
-while cleanly supporting multi-version AutoCAD (2021-2026), ZWCAD, and GstarCAD console drivers.
+Optional desktop checks support AutoCAD (2021-2026), ZWCAD, and GstarCAD console drivers.
 When no native CAD console is installed, returns `status="pending_confirmation"` with explicit
 `missing_evidence` rather than falsely claiming a native pass.
 """
@@ -2681,7 +2682,7 @@ def run_formal_delivery_verification(
     output_stem: str | None = None,
     evidence_filename: str = "delivery-evidence.json",
     plot_layouts: Sequence[str] | Literal["auto", "all"] | None = "auto",
-    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad",
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "opensource",
     ctb_path: Path | str | None = None,
     allowed_versions: Sequence[str] | None = None,
     configured_path: Path | None = None,

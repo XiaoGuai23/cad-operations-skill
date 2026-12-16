@@ -3761,7 +3761,7 @@ def _build_tianzheng_bim_graph_impl(
             from cad_skill_core.cad_drivers.native_ops import convert_dwg_to_dxf_verified
 
             with tempfile.TemporaryDirectory(prefix="tz-bim-") as tmp_d:
-                conv = convert_dwg_to_dxf_verified(src_p, Path(tmp_d), output_stem="converted")
+                conv = convert_dwg_to_dxf_verified(src_p, Path(tmp_d), output_stem="converted", allow_dxf_passthrough=True)
                 if conv.get("status") != "succeeded":
                     raise ValueError(str(conv.get("message_zh") or "DWG conversion failed"))
                 doc = ezdxf.readfile(Path(str(conv["dxf_path"])))

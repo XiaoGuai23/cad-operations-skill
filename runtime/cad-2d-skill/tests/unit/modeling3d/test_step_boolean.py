@@ -51,15 +51,26 @@ def test_empty_intersection_and_input_overwrite_do_not_replace_files(boxes, tmp_
     base = boxes('base', (0, 0, 0))
     tool = boxes('tool', (100, 0, 0))
     alias = tmp_path / 'alias.step'
-    alias.symlink_to(base)
+    try:
+        alias.symlink_to(base)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        # A hard link also exercises samefile when creating symlinks requires
+        # a Windows privilege unavailable to the current user.
+        alias.hardlink_to(base)
+    assert alias.samefile(base)
     digest = base.read_bytes()
     result = tmp_path / 'existing.stp'
     result.write_text('existing output')
 
-    def run(output):
-        return main(['boolean-step', str(base), str(tool), '--op', 'common', '--out', str(output)])
+    def run(output, operation):
+        return main(['boolean-step', str(base), str(tool), '--op', operation, '--out', str(output)])
 
-    assert run(alias) != 0
+    assert run(alias, 'cut') != 0
     assert base.read_bytes() == digest
-    assert run(result) != 0
+    assert run(result, 'cut') != 0
     assert result.read_text() == 'existing output'
+    empty = tmp_path / 'empty.stp'
+    assert run(empty, 'common') != 0
+    assert not empty.exists()

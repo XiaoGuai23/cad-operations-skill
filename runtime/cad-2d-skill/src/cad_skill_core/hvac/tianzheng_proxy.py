@@ -3544,7 +3544,7 @@ def reconstruct_tianzheng_file(
     out_tz.parent.mkdir(parents=True, exist_ok=True)
     if src_tz.suffix.lower() == ".dwg":
         with tempfile.TemporaryDirectory(prefix="tz-work-", dir=out_tz.parent) as tmp_tz:
-            conv = convert_dwg_to_dxf_verified(src_tz, Path(tmp_tz), output_stem="converted")
+            conv = convert_dwg_to_dxf_verified(src_tz, Path(tmp_tz), output_stem="converted", allow_dxf_passthrough=True)
             if conv.get("status") != "succeeded":
                 raise ValueError(str(conv.get("message_zh") or "DWG conversion failed"))
             doc_tz = ezdxf.readfile(Path(str(conv["dxf_path"])))

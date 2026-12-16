@@ -9,6 +9,8 @@ Generate deterministic, collision-free 2D mechanical CAD drawings **from scratch
 
 ## Choose the route (portable companion paths)
 
+For a supplied 3D file, use the primary `cad-operations` workflow in `references/catia-v5-and-step.md`. Preserve the distinction between CATIA native import, a supplied STEP and an independent reference. Retain the review flag for native conversions and derived views.
+
 Resolve shared references from `../cad-operations/references/` when installed flat (`.agents/skills` / `~/.agents/skills`), `../../references/` inside the Git repository, or packaged `cad_skill_core/web_assets/docs_bundle/references/`:
 
 - **New 2D mechanical drawing from scratch (parametric family, `FeatureGraphSpec`, multi-view, or sectional):** read [new-drawing workflow](references/new-drawing-workflow.md) for current runtime APIs (`run_task`, `compile_spec_from_feature_graph`, `write_dxf`, `save_dxf_deterministic`), step-by-step process journals, and multi-view `GeometryDeliveryEvidence`.

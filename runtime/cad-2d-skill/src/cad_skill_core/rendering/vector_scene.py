@@ -1112,10 +1112,38 @@ def _transform_xref_primitive(
     return sp
 
 
-def resolve_layout_paper_setup_mm(doc: ezdxf.document.Drawing, layout_name: str) -> dict[str, Any] | None:
-    """Extract physical paper dimensions (mm) and PaperSpace plot window from a DXF PaperSpace layout."""
-    if not layout_name or layout_name == "Model" or layout_name not in doc.layouts:
+_MODEL_SHEET_SIZES = {
+    f"{w}x{h}": (w, h)
+    for a, b in ((1189, 841), (841, 594), (594, 420), (420, 297), (297, 210))
+    for w, h in ((a, b), (b, a))
+}
+
+
+def resolve_layout_paper_setup_mm(
+    doc: ezdxf.document.Drawing, layout_name: str, *, source_model_sheet: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve a paper layout or an explicitly sized, generated model-space sheet."""
+    if not layout_name or layout_name not in doc.layouts:
         return None
+    if layout_name == "Model":
+        # Empty DXFs also default to A3. Never infer the page from LIMMAX,
+        # the layout defaults, or title text. A DWG round trip can drop EZDXF_META.
+        metadata = doc.rootdict.get("EZDXF_META")
+        entry = metadata.get("CAD_SKILL_MODEL_SHEET_MM_V1") if isinstance(metadata, ezdxf.entities.Dictionary) else None
+        marker = entry.dxf.get("value", "") if isinstance(entry, ezdxf.entities.DictionaryVar) else ""
+        if isinstance(source_model_sheet, str) and source_model_sheet in _MODEL_SHEET_SIZES:
+            if doc.units != 4 or (marker in _MODEL_SHEET_SIZES and marker != source_model_sheet):
+                raise ValueError("Readback conflicts with the generated model sheet")
+            marker = source_model_sheet
+        if doc.units != 4 or marker not in _MODEL_SHEET_SIZES:
+            return None
+        width, height = _MODEL_SHEET_SIZES[marker]
+        return {
+            "model_sheet_mm_v1": marker,
+            "sheet_width_mm": width, "sheet_height_mm": height,
+            "ps_window": [0.0, 0.0, width, height], "ps_to_mm": 1.0,
+            "plot_rotation": 0, "plot_paper_units": 1, "plot_type": 5,
+        }
     ps_layout = doc.layouts.get(layout_name)
     dxf = ps_layout.dxf_layout.dxf
 

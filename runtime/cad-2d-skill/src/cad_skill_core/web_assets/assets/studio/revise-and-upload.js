@@ -1,44 +1,45 @@
     // ===================== Step B: Visual DXF / DWG Upload, Highlight & Revision Studio =====================
-    let dwgConverterStatus = { ready: false, active_driver: null, can_auto_install: true, hint_zh: "" };
     let pendingDwgUploadFile = null;
 
-    async function refreshDwgConverterStatus() {
+    async function probeStudioDrivers() {
+      const button = document.getElementById("btnProbeDrivers");
+      const box = document.getElementById("driverResults");
+      if (button.disabled) return;
+      button.disabled = true;
+      box.textContent = "正在检测…";
       try {
-        const r = await fetch("/api/v1/drivers/dwg-status", { headers: authHeaders() });
-        if (r.ok) {
-          dwgConverterStatus = await r.json();
-          let pill = document.getElementById("dwgConvBadge");
-          const box = document.getElementById("driverBadges");
-          if (box && !pill) {
-            pill = document.createElement("span");
-            pill.id = "dwgConvBadge";
-            box.prepend(pill);
-          }
-          if (pill) {
-            if (dwgConverterStatus.ready) {
-              pill.className = "badge ok";
-              pill.style.cursor = "default";
-              pill.textContent = `DWG: ${dwgConverterStatus.active_driver}`;
-              pill.title = dwgConverterStatus.hint_zh || "";
-              pill.onclick = null;
-            } else {
-              pill.className = "badge";
-              pill.style.cursor = "pointer";
-              pill.style.borderColor = "var(--accent)";
-              pill.style.color = "var(--accent)";
-              pill.textContent = dwgConverterStatus.import_ready ? "DWG 可导入 · 配置导出"
-                : dwgConverterStatus.export_ready ? "DWG 可导出 · 配置导入" : "⚡ 一键配置 DWG 转换器";
-              pill.title = dwgConverterStatus.hint_zh || "点击自动下载配置免安装开源 LibreDWG 转换器";
-              pill.onclick = () => installDwgConverterStudio(true);
-            }
-          }
-          if (activeTab === "revise") renderReviseSidebar();
+        const [drivers, converter] = await Promise.all(
+          ["/api/v1/drivers", "/api/v1/drivers/dwg-status"].map(async url => {
+            const response = await fetch(url, { headers: authHeaders() });
+            const data = await readJsonSafe(response);
+            if (!response.ok) throw new Error(apiErrorText(data, response.status));
+            return data;
+          })
+        );
+        box.textContent = "";
+        const badge = (label, ok, detail) => {
+          const span = document.createElement("span");
+          span.className = "badge" + (ok ? " ok" : "");
+          span.textContent = label;
+          span.title = detail || "";
+          box.appendChild(span);
+        };
+        const statusZh = { available: "可用", unavailable: "不可用", "not-installed": "未安装", not_installed: "未安装", unsupported_platform: "平台不支持" };
+        for (const [id, info] of Object.entries(drivers.drivers || {})) {
+          badge(`${id.toUpperCase()}: ${statusZh[info.status] || info.status}`, info.status === "available", info.reason);
         }
-      } catch (_) {}
+        const dwgLabel = converter.ready ? converter.active_driver
+          : converter.import_ready ? "仅可导入" : converter.export_ready ? "仅可导出" : "不可用";
+        badge(`DWG 转换器诊断：${dwgLabel}`, converter.ready, converter.hint_zh);
+      } catch (err) {
+        box.textContent = `驱动诊断失败，${err.message || err}`;
+      } finally {
+        button.disabled = false;
+      }
     }
 
     async function installDwgConverterStudio(autoResume = true) {
-      setAlert("⚡ 正在自动下载并校验开源 LibreDWG (dwg2dxf / dxf2dwg) 免安装转换组件，请稍候...");
+      setAlert("正在配置 LibreDWG 转换器，请稍候…");
       try {
         const r = await fetch("/api/v1/drivers/setup-dwg", {
           method: "POST",
@@ -50,7 +51,6 @@
           setAlert(d.detail || d.message_zh || JSON.stringify(d), "warn");
           return;
         }
-        await refreshDwgConverterStatus();
         setAlert(`✅ ${d.message_zh || "DWG 转换器已就绪"}`, "ok");
         if (autoResume && pendingDwgUploadFile) {
           const resumeFile = pendingDwgUploadFile;
@@ -68,14 +68,12 @@
       const fmtTag = revState.sourceFormat === "dwg"
         ? ` (DWG${revState.dwgVersion ? " " + esc(revState.dwgVersion) : ""} → DXF · ${esc(revState.conversionDriver || "auto")})`
         : "";
-      const dwgStatusHtml = dwgConverterStatus.ready
-        ? `<div id="revDwgStatusRow" style="font-size:11.5px;color:#34d399;margin-top:4px;">🟢 DWG 双向转译已就绪（当前引擎：${esc(dwgConverterStatus.active_driver)}）</div>`
-        : `<div id="revDwgStatusRow" style="margin-top:6px;">
-             <div>${dwgConverterStatus.import_ready ? "DWG 导入已就绪，导出待配置" : dwgConverterStatus.export_ready ? "DWG 导出已就绪，导入待配置" : ""}</div>
-             <button type="button" class="secondary" data-action="install-dwg" style="width:100%;border-color:var(--accent);color:var(--accent);">
-               ${pendingDwgUploadFile ? `⚡ 一键配置 DWG 转换器并打开 ${esc(pendingDwgUploadFile.name)}` : "⚡ 一键免安装配置开源 DWG 转换器 (LibreDWG)"}
-             </button>
-           </div>`;
+      const dwgStatusHtml = `<div id="revDwgStatusRow" style="margin-top:6px;">
+        <div>DWG 默认通过 LibreDWG 转换。转换器不可用时，请使用 DXF。</div>
+        <button type="button" class="secondary" data-action="install-dwg" style="width:100%;">
+          ${pendingDwgUploadFile ? `下载并配置 LibreDWG，重试打开 ${esc(pendingDwgUploadFile.name)}` : "下载并配置 LibreDWG"}
+        </button>
+      </div>`;
       const boxSet = new Set((revState.boxSelectedHandles || []).map(h => String(h).toUpperCase()));
       const boxMatchedCount = boxSet.size
         ? revState.entities.filter(e => boxSet.has(String(e.handle).toUpperCase())).length
@@ -161,7 +159,7 @@
         return;
       }
       const baseStem = (active.originalFilename || (dxfPath ? dxfPath.split(/[\\/]/).pop() : "revised")).replace(/\.(dwg|dxf)$/i, "");
-      setAlert("正在调用受信任 CAD / ODA / LibreDWG 驱动导出 .dwg...");
+      setAlert("正在通过 LibreDWG 导出 DWG…");
       const r = await fetch("/api/v1/tasks/export-dwg", {
         method: "POST",
         headers: authHeaders(),
@@ -175,7 +173,9 @@
       });
       const d = await r.json();
       if (!r.ok) {
-        setAlert(d.detail || d.error || JSON.stringify(d), "warn");
+        setAlert(d.status === "dwg_converter_unavailable"
+          ? "LibreDWG 不可用，请下载 DXF，或在改图台手动配置 LibreDWG。"
+          : apiErrorText(d, r.status), "warn");
         return;
       }
       const dwgArt = (d.artifacts || [])[0];
@@ -854,7 +854,7 @@
       else if (mode === "redline-pdf") inp.accept = ".pdf";
       else if (mode === "cad-pack") inp.accept = ".zip";
       else if (mode === "ctb") inp.accept = ".ctb";
-      else if (mode === "model3d") inp.accept = ".step,.stp,.iges,.igs,.stl,.obj,.glb";
+      else if (mode === "model3d") inp.accept = ".step,.stp,.catpart,.catproduct,.iges,.igs,.stl,.obj,.glb";
       else if (mode === "step-tool") inp.accept = ".step,.stp";
       else inp.accept = ".md,.txt,.csv,.tsv,.docx,.doc,.pdf";
       inp.click();
@@ -943,14 +943,14 @@
       }
       const lowerName = file.name.toLowerCase();
       const isCadFile = lowerName.endsWith(".dxf") || lowerName.endsWith(".dwg");
-      const is3DModelFile = /\.(step|stp|iges|igs|stl|obj|glb)$/.test(lowerName);
+      const is3DModelFile = /\.(step|stp|catpart|catproduct|iges|igs|stl|obj|glb)$/.test(lowerName);
       const curUploadMode = typeof uploadMode !== "undefined" ? uploadMode : "doc";
       const reqChannel = (is3DModelFile && curUploadMode === "step-tool") ? "open-step-tool" : "open-file";
       const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken(reqChannel) : 0;
       const isCurrentOpen = () => (typeof isStudioReqCurrent === "function" ? isStudioReqCurrent(reqChannel, reqToken) : true);
       if (!isCadFile && !is3DModelFile) clearBriefUploadStatus2D();
 
-      setAlert(lowerName.endsWith(".dwg") ? `正在安全上传并自动转译 DWG 图纸 ${file.name}...` : `正在安全上传并解析 ${file.name}...`);
+      setAlert(lowerName.endsWith(".dwg") ? `正在通过 LibreDWG 将 ${file.name} 转为 DXF…` : `正在安全上传并解析 ${file.name}...`);
       const upHeaders = { ...authHeaders(), "Content-Type": "application/octet-stream" };
       const r = await fetch(`/api/v1/uploads/raw?filename=${encodeURIComponent(file.name)}`, {
         method: "POST",
@@ -962,12 +962,11 @@
       if (!r.ok) {
         if (d.status === "dwg_converter_unavailable") {
           pendingDwgUploadFile = file;
-          dwgConverterStatus = { ...dwgConverterStatus, import_ready: false, ready: false };
           if (activeTab === "revise" || showRevisionForm) {
             if (activeTab !== "revise") switchTab("revise");
             else renderReviseSidebar();
           }
-          setAlert(`⚠️ 检测到尚未配置 DWG 转换器 —— 请点击左侧「⚡ 一键配置 DWG 转换器并打开 ${file.name}」自动完成免安装配置！`, "warn");
+          setAlert("LibreDWG 不可用，请上传 DXF，或在改图台手动配置 LibreDWG 后重试。", "warn");
           return;
         }
         if (!isCadFile && !is3DModelFile) {
@@ -1076,6 +1075,11 @@
         } else {
           const infoEl = document.getElementById("ext3dFileInfo");
           if (infoEl) infoEl.textContent = `已加载主模型：${file.name}`;
+          const companion = document.getElementById("ext3dCompanion");
+          if (companion) companion.value = "";
+          const report = document.getElementById("ext3dPreflightResult");
+          if (report) report.textContent = "";
+          if (document.getElementById("ext3dAction")) syncProjectionFields();
         }
         // Local instant 3D preview for uploaded STL / OBJ files
         if ((lowerName.endsWith(".stl") || lowerName.endsWith(".obj")) && typeof file.arrayBuffer === "function") {
@@ -1108,7 +1112,7 @@
             }
           } catch (_) {}
         }
-        setAlert(`📦 已上传外部 3D 模型 ${file.name}，点击「生成消隐三视图 / 剖视 DXF」即可投影出图！`, "ok");
+        setAlert(`已上传 ${file.name}，生成投影时将检查模型能否读取。`, "ok");
         return d;
       } else if (uploadMode === "redline-pdf" && lowerName.endsWith(".pdf")) {
         uploadMode = "doc";
@@ -1173,35 +1177,134 @@
       }
     }
 
+    function syncProjectionFields() {
+      const product = /\.catproduct$/i.test(external3DState.primaryPath);
+      const analyticOption = document.getElementById("ext3dAnalyticOption");
+      if (analyticOption) analyticOption.disabled = product;
+      const action = document.getElementById("ext3dAction");
+      if (product && action.value === "project_analytic_hlr") action.value = "project_hlr";
+      const analytic = action.value === "project_analytic_hlr";
+      const catia = /\.cat(part|product)$/i.test(external3DState.primaryPath);
+      const companion = document.getElementById("ext3dCompanionGroup");
+      if (companion) companion.hidden = !catia || analytic;
+      const booleanGroup = document.getElementById("ext3dBooleanGroup");
+      if (booleanGroup) booleanGroup.hidden = catia;
+      const preflight = document.getElementById("ext3dPreflight");
+      if (preflight) preflight.hidden = !catia;
+      document.getElementById("ext3dSheet").disabled = analytic;
+      document.getElementById("ext3dScale").disabled = analytic;
+      document.getElementById("ext3dY").disabled = document.getElementById("ext3dSection").value === "none";
+    }
+
+    async function inspectCatiaProduct() {
+      const model = external3DState.primaryPath;
+      const result = document.getElementById("ext3dPreflightResult");
+      if (!result || !/\.cat(part|product)$/i.test(model)) return;
+      const part = /\.catpart$/i.test(model);
+      const token = nextStudioReqToken("catiaPreflight");
+      result.textContent = part ? "正在预检零件几何…" : "正在预检装配信息…";
+      try {
+        const r = await fetch("/api/v1/tasks/project-3d", {
+          method: "POST", headers: authHeaders(),
+          body: JSON.stringify({input_3d_path: model, action: part ? "inspect_catpart" : "read_xcaf_bom"}),
+        });
+        const d = await readJsonSafe(r);
+        if (external3DState.primaryPath !== model || !isStudioReqCurrent("catiaPreflight", token)) return;
+        if (!r.ok || !["partial", "passed"].includes(d.status)) throw new Error(apiErrorText(d, r.status));
+        if (part) {
+          const counts = d.entity_counts || {};
+          const entities = Number.isInteger(counts.faces)
+            ? `读取器报告 ${counts.bodies ?? "未知数量"} 个体、${counts.faces} 个面。` : "尚未确认几何数量。";
+          const reason = d.conversion_status === "blocked" ? "存在缺失或冲突，请提供同版 STEP。"
+            : d.conversion_status === "unknown" ? "读取器未能确认几何，请检查本地读取器或提供同版 STEP。"
+            : "需要转换并回读后才能判断实体完整性。";
+          result.textContent = `零件预检（${d.status}）· ${entities}${reason}`;
+          return;
+        }
+        result.textContent = d.status === "partial"
+          ? `部分识别（partial）· ${d.assembly_name || ""}。识别到 ${d.instance_count ?? "?"} 个实例名称、${d.reference_count ?? "?"} 个候选引用。装配位置和完整物料清单待复核。`
+          : `预检完成（${d.status}）· ${d.assembly_name || d.root_name || ""}`;
+      } catch (err) {
+        if (external3DState.primaryPath === model && isStudioReqCurrent("catiaPreflight", token)) {
+          result.textContent = `预检失败，${apiErrorText(err)}`;
+        }
+      }
+    }
+
     async function runExternal3DProjectStudio() {
       if (!external3DState.primaryPath) {
-        setAlert("请先点击上方上传一个外部 .step / .stp / .iges / .stl / .obj 三维模型。", "warn");
+        setAlert("请先上传 STEP、STP、CATPart、CATProduct 等三维模型。", "warn");
         return;
       }
       const btn = document.getElementById("btnProject3DNow");
+      const model = external3DState.primaryPath;
       const reqToken = nextStudioReqToken("project3d");
       if (btn) btn.disabled = true;
       setAlert(`正在对 ${external3DState.primaryName} 执行消隐投影并生成工程图...`);
       try {
+        const action = document.getElementById("ext3dAction")?.value || "project_hlr";
+        const section = document.getElementById("ext3dSection")?.value || "none";
+        const plane = document.getElementById("ext3dY");
+        let yPlane = null;
+        if (section !== "none" && plane) {
+          yPlane = plane.value.trim() ? Number(plane.value) : null;
+          if (plane.validity?.badInput || (yPlane !== null && !Number.isFinite(yPlane))) {
+            setAlert("请输入有效的剖切面 Y 坐标，或留空取包围盒中点。", "warn");
+            return;
+          }
+        }
+        const file = action === "project_hlr" && /\.cat(part|product)$/i.test(model)
+          ? document.getElementById("ext3dCompanion")?.files?.[0] : null;
+        if (/\.catproduct$/i.test(model) && !file) {
+          setAlert("请先选择同版本的装配 STEP。仅查看装配关系可点击原生文件预检。", "warn");
+          return;
+        }
+        let companionPath;
+        if (file) {
+          if (!/\.st(e)?p$/i.test(file.name) || file.size > MAX_STUDIO_UPLOAD_BYTES) {
+            setAlert("请选择 32 MiB 以内的配套 STEP / STP 文件。", "warn");
+            return;
+          }
+          const upload = await fetch(`/api/v1/uploads/raw?filename=${encodeURIComponent(file.name)}`, {
+            method: "POST", headers: {...authHeaders(), "Content-Type": "application/octet-stream"}, body: file,
+          });
+          const data = await readJsonSafe(upload);
+          if (!isStudioReqCurrent("project3d", reqToken) || external3DState.primaryPath !== model) return;
+          if (!upload.ok || !data.uploaded_path) throw new Error(apiErrorText(data, upload.status));
+          companionPath = data.uploaded_path;
+        }
         const r = await fetch("/api/v1/tasks/project-3d", {
           method: "POST",
           headers: authHeaders(),
           body: JSON.stringify({
-            input_3d_path: external3DState.primaryPath,
+            input_3d_path: model,
+            companion_step_path: companionPath,
             project_name: (document.getElementById("ext3dProjName")?.value || "").trim() || null,
             drawing_number: (document.getElementById("ext3dDrawNo")?.value || "HLR-01").trim(),
-            section_mode: document.getElementById("ext3dSection")?.value || "none",
-            sheet_size: document.getElementById("ext3dSheet")?.value || "A3",
+            action, section_mode: section, y_plane: yPlane,
+            ...(action === "project_hlr" ? {
+              sheet_size: document.getElementById("ext3dSheet")?.value || "A3",
+              scale: document.getElementById("ext3dScale")?.value.trim() || "auto",
+            } : {}),
           }),
         });
         const d = await readJsonSafe(r);
-        if (!isStudioReqCurrent("project3d", reqToken)) return;
-        if (!r.ok) {
+        if (!isStudioReqCurrent("project3d", reqToken) || external3DState.primaryPath !== model) return;
+        if (!r.ok || d.status === "failed" || d.task_status === "failed") {
           setAlert(`外部 3D 投影失败：${apiErrorText(d, r.status)}`, "error");
           return;
         }
+        if (!(d.artifacts || []).some(a => /\.dxf$/i.test(a.name))) {
+          setAlert("投影未生成可下载的 DXF。", "error");
+          return;
+        }
         await displayTaskResult(d);
-        setAlert(`✅ 已完成 ${external3DState.primaryName} 消隐工程图投影（图幅 ${document.getElementById("ext3dSheet")?.value || "A3"}），可下载 DXF/SVG/PNG！`, "ok");
+        if (!isStudioReqCurrent("project3d", reqToken)) return;
+        const output = [d.sheet_size, d.scale, d.engine].filter(Boolean).join(" · ");
+        const warnings = (d.warnings || []).join(" ");
+        const review = d.status === "partial" || d.task_status === "partial" || d.source_import?.review_required;
+        const note = review ? "待复核，请核对几何、装配位置和物料清单。" : "";
+        setAlert(`已生成 ${external3DState.primaryName} 的 DXF（${output}）。${note}${warnings}`, warnings || review ? "warn" : "ok");
       } catch (err) {
         if (isStudioReqCurrent("project3d", reqToken)) setAlert(`外部 3D 投影失败：${apiErrorText(err)}`, "error");
       } finally {
@@ -2564,6 +2667,8 @@
         else if (action === "submit-mating-confirm") submitOneShotMatingConfirm2D();
         else if (action === "generate-schematic-now") generateSchematic2DNow();
         else if (action === "run-project-3d") runExternal3DProjectStudio();
+        else if (action === "inspect-catia-product") inspectCatiaProduct();
+        else if (action === "clear-companion-step") document.getElementById("ext3dCompanion").value = "";
         else if (action === "run-boolean-step") runStepBooleanStudio();
         else if (action === "install-dwg") installDwgConverterStudio(true);
         else if (action === "clear-drawing") clearCurrentDrawingStudio(ev);
@@ -2653,6 +2758,7 @@
         const kind = el.dataset.change;
         if (kind === "sync-m2d-form") syncM2DFormVisibility();
         else if (kind === "sync-m3d-fields") syncM3DFields();
+        else if (kind === "sync-projection") syncProjectionFields();
         else if (kind === "sync-asm-presets") syncAsmFamilyPresets();
         else if (kind === "render-entity-list") { revEntityLimit2D = 120; renderEntityList(); }
         else if (kind === "render-rev-op-params") renderRevOpParams();
@@ -2662,6 +2768,7 @@
 
     async function initStudio() {
       bindStudioDelegatedEvents();
+      document.getElementById("btnProbeDrivers").onclick = probeStudioDrivers;
       loadBuiltinStandardsStudio();
       // Restore saved visual preferences (theme & grid)
       const savedDark = studioReadPref("darkTheme", null);
@@ -2715,22 +2822,6 @@
         hb.className = "badge err";
         hb.title = apiErrorText(err);
       }
-      try {
-        const dr = await fetch("/api/v1/drivers", { headers: authHeaders() });
-        if (dr.ok) {
-          const d = await dr.json();
-          const box = document.getElementById("driverBadges");
-          for (const [id, info] of Object.entries(d.drivers || {})) {
-            const sp = document.createElement("span");
-            sp.className = "badge " + (info.status === "available" ? "ok" : "");
-            const statusZh = { available: "可用", unavailable: "不可用", not_installed: "未安装", unsupported_platform: "平台不支持" }[info.status] || info.status;
-            sp.textContent = `${id.toUpperCase()}: ${statusZh}`;
-            sp.title = info.reason || "";
-            box.appendChild(sp);
-          }
-        }
-      } catch (_) {}
-      await refreshDwgConverterStatus();
       await refreshJobsDrawer2D(true);
     }
     initStudio();

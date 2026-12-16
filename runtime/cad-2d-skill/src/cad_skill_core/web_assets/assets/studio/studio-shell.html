@@ -19,8 +19,11 @@
     </div>
     <div class="row">
       <details class="studio-driver-status" id="studioDriverStatus">
-        <summary>驱动状态</summary>
-        <div id="driverBadges" class="row"></div>
+        <summary>驱动诊断</summary>
+        <div id="driverBadges" class="row">
+          <button type="button" class="ghost" id="btnProbeDrivers">检测桌面 CAD 和 DWG 转换器</button>
+          <div class="row" id="driverResults" role="status" aria-live="polite"></div>
+        </div>
       </details>
       <button class="ghost" type="button" id="btnJobsDrawer" aria-pressed="false" title="查看、恢复或取消后台异步任务队列">⏳ 任务队列</button>
       <button class="ghost" type="button" id="btnCommandPalette" aria-pressed="false" title="打开全局命令面板 (Ctrl+K / ⌘K)">⌘K 命令面板</button>
@@ -166,9 +169,9 @@
                   <option value="light">日常轻量 (light)</option>
                   <option value="delivery">正式交付 (delivery)</option>
                 </select>
-                <select id="selAcceptanceDriver" aria-label="验收驱动" title="正式交付验算后端（支持无 CAD 环境的开源双引擎矢量 PDF 闭环验收）" style="background:#080d18;border:1px solid var(--border);color:#f1f5f9;border-radius:5px;padding:3px 6px;font-size:11.5px;">
-                  <option value="auto">驱动: 自动 (auto)</option>
-                  <option value="opensource">开源双引擎 PDF (opensource)</option>
+                <select id="selAcceptanceDriver" aria-label="正式交付验收驱动" title="正式交付默认使用开源引擎。需要桌面 CAD 验收时，请手动选择。轻量检查不运行交付驱动。" style="background:#080d18;border:1px solid var(--border);color:#f1f5f9;border-radius:5px;padding:3px 6px;font-size:11.5px;">
+                  <option value="opensource" selected>开源双引擎 PDF（默认）</option>
+                  <option value="auto">自动选择桌面 CAD</option>
                   <option value="autocad">AutoCAD 控制台</option>
                   <option value="zwcad">中望 ZWCAD</option>
                   <option value="gstarcad">浩辰 GstarCAD</option>
@@ -269,7 +272,7 @@
     </div>
   </div>
 
-  <input type="file" id="hiddenFileInput" style="display:none;" accept=".dxf,.dwg,.step,.stp,.iges,.igs,.stl,.obj,.glb,.md,.txt,.csv,.tsv,.docx,.doc,.pdf,.json,.zip,.ctb" />
+  <input type="file" id="hiddenFileInput" style="display:none;" accept=".dxf,.dwg,.step,.stp,.catpart,.catproduct,.iges,.igs,.stl,.obj,.glb,.md,.txt,.csv,.tsv,.docx,.doc,.pdf,.json,.zip,.ctb" />
 
   <script>
     /* CORE_UTILS_JS */

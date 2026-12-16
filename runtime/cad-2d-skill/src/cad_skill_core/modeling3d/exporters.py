@@ -22,6 +22,7 @@ import numpy as np
 from cad_skill_core.rendering.preview import _FONT_RENDER_LOCK
 
 from .mesh_kernel import SolidMesh3D, _ear_clip_ring, _signed_area_2d, _triangulate_polygon_with_holes
+from .step_integrity import StepIntegrityError, validate_step_placement_axes, validate_step_shape, validate_step_triangles
 
 
 def export_binary_stl(mesh: SolidMesh3D, path: Path, *, header_label: str = "cad-operations-skill-3d") -> Path:
@@ -1005,6 +1006,49 @@ _STEP_SI_METRE_PREFIX_MM: dict[str, float] = {
 }
 
 
+def _resolve_length_unit_mm(
+    unit_rhs_by_id: dict[int, str], uid: int, consumed_base_unit_ids: set[int],
+    visiting: frozenset[int] = frozenset(),
+) -> float | None:
+    if uid in visiting or len(visiting) > 64:
+        return None
+    rhs_u = unit_rhs_by_id.get(uid, "")
+    if not rhs_u:
+        return None
+    rhs_up = rhs_u.upper()
+    if ("PLANE_ANGLE_UNIT" in rhs_up or "SOLID_ANGLE_UNIT" in rhs_up) and "LENGTH_UNIT" not in rhs_up:
+        return None
+    mcbu = re.search(
+        r"CONVERSION_BASED_UNIT\s*\(\s*'([^']*)'\s*,\s*#(\d+)\s*\)",
+        rhs_u,
+        re.IGNORECASE,
+    )
+    if mcbu is not None:
+        ref_uid = int(mcbu.group(2))
+        ref_rhs = unit_rhs_by_id.get(ref_uid, "")
+        mlmwu = re.search(
+            r"(?:LENGTH_)?MEASURE_WITH_UNIT\s*\(\s*(?:[A-Z0-9_]+\s*\(\s*)?([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)?\s*,\s*#(\d+)\s*\)",
+            ref_rhs,
+            re.IGNORECASE,
+        )
+        if mlmwu is not None:
+            factor_val = float(mlmwu.group(1))
+            base_uid = int(mlmwu.group(2))
+            consumed_base_unit_ids.add(base_uid)
+            base_scale = _resolve_length_unit_mm(unit_rhs_by_id, base_uid, consumed_base_unit_ids, visiting | {uid, ref_uid})
+            if base_scale is not None and factor_val > 0.0:
+                return factor_val * base_scale
+        return None
+    msi = re.search(
+        r"SI_UNIT\s*\(\s*(\$|\.[A-Z]+\.)\s*,\s*\.METRE\.\s*\)",
+        rhs_u,
+        re.IGNORECASE,
+    )
+    if msi is not None:
+        return _STEP_SI_METRE_PREFIX_MM.get(msi.group(1).upper())
+    return None
+
+
 def _strip_iso10303_comments(raw_txt: str) -> str:
     """Strip ISO 10303-21 `/* ... */` block comments outside `'...'` string literals."""
     out: list[str] = []
@@ -1112,6 +1156,7 @@ def _tessellate_step_parts_via_ocp(
     except ImportError:
         return None
 
+    validate_step_placement_axes(step_path)
     reader = STEPControl_Reader()
     if reader.ReadFile(str(step_path)) != IFSelect_RetDone:
         return None
@@ -1132,14 +1177,12 @@ def _tessellate_step_parts_via_ocp(
             if reader.ReadFile(str(tmp_p)) != IFSelect_RetDone:
                 return None
             reader.SetSystemLengthUnit(1.0)
-            if reader.NbRootsForTransfer() <= 0:
+            n_roots = reader.NbRootsForTransfer()
+            if n_roots <= 0:
                 return None
-            reader.TransferRoots()
-    else:
-        reader.TransferRoots()
-    shape = reader.OneShape()
-    if shape.IsNull():
-        return None
+    if reader.TransferRoots() != n_roots:
+        raise StepIntegrityError(f"Could not transfer all {n_roots} STEP roots")
+    shape = validate_step_shape(reader.OneShape())
 
     bbox = Bnd_Box()
     BRepBndLib.Add_s(shape, bbox)
@@ -1156,7 +1199,7 @@ def _tessellate_step_parts_via_ocp(
     while exp_s.More():
         solids.append(exp_s.Current())
         exp_s.Next()
-    target_shapes = solids if solids else [shape]
+    target_shapes = solids
 
     clean_names = [nm for nm in fallback_names if str(nm or "").strip()]
     parts_out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -1201,9 +1244,11 @@ def _tessellate_step_parts_via_ocp(
                         tri_idx[t_idx - 1, 1] = i2 - 1
                         tri_idx[t_idx - 1, 2] = i3 - 1
                 face_tri_blocks.append(nodes_arr[tri_idx])
+            else:
+                raise StepIntegrityError(f"STEP solid {idx_s + 1} has an unmeshed face")
             exp_f.Next()
         if not face_tri_blocks:
-            continue
+            raise StepIntegrityError(f"STEP solid {idx_s + 1} has no triangulation")
         merged = np.vstack(face_tri_blocks)
         v0, v1, v2 = merged[:, 0, :], merged[:, 1, :], merged[:, 2, :]
         cross = np.cross(v1 - v0, v2 - v0)
@@ -1332,57 +1377,10 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
 
     consumed_base_unit_ids: set[int] = set()
 
-    def _resolve_length_unit_mm(uid: int, visiting: frozenset[int] = frozenset()) -> float | None:
-        if uid in visiting:
-            return None
-        rhs_u = unit_rhs_by_id.get(uid, "")
-        if not rhs_u:
-            return None
-        rhs_up = rhs_u.upper()
-        if ("PLANE_ANGLE_UNIT" in rhs_up or "SOLID_ANGLE_UNIT" in rhs_up) and "LENGTH_UNIT" not in rhs_up:
-            return None
-        mcbu = re.search(
-            r"CONVERSION_BASED_UNIT\s*\(\s*'([^']*)'\s*,\s*#(\d+)\s*\)",
-            rhs_u,
-            re.IGNORECASE,
-        )
-        if mcbu is not None:
-            uname = mcbu.group(1).strip().upper()
-            ref_uid = int(mcbu.group(2))
-            ref_rhs = unit_rhs_by_id.get(ref_uid, "")
-            mlmwu = re.search(
-                r"(?:LENGTH_)?MEASURE_WITH_UNIT\s*\(\s*(?:[A-Z0-9_]+\s*\(\s*)?([+-]?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?)\s*\)?\s*,\s*#(\d+)\s*\)",
-                ref_rhs,
-                re.IGNORECASE,
-            )
-            if mlmwu is not None:
-                factor_val = float(mlmwu.group(1))
-                base_uid = int(mlmwu.group(2))
-                consumed_base_unit_ids.add(base_uid)
-                base_scale = _resolve_length_unit_mm(base_uid, visiting | {uid, ref_uid})
-                if base_scale is not None and factor_val > 0.0:
-                    return factor_val * base_scale
-            if uname in {"INCH", "IN", "INCHES"}:
-                return 25.4
-            if uname in {"FOOT", "FT", "FEET"}:
-                return 304.8
-            if uname in {"YARD", "YD", "YARDS"}:
-                return 914.4
-            if uname in {"MIL", "THOU"}:
-                return 0.0254
-        msi = re.search(
-            r"SI_UNIT\s*\(\s*(\$|\.[A-Z]+\.)\s*,\s*\.METRE\.\s*\)",
-            rhs_u,
-            re.IGNORECASE,
-        )
-        if msi is not None:
-            return _STEP_SI_METRE_PREFIX_MM.get(msi.group(1).upper())
-        return None
-
     context_scale_by_id: dict[int, float] = {}
     for ctx_id, u_ids in context_unit_refs.items():
         for u_id in u_ids:
-            sc = _resolve_length_unit_mm(u_id)
+            sc = _resolve_length_unit_mm(unit_rhs_by_id, u_id, consumed_base_unit_ids)
             if sc is not None:
                 context_scale_by_id[ctx_id] = sc
                 break
@@ -1478,7 +1476,9 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
                         int(ma.group(2)) if ma.group(2) else None,
                         int(ma.group(3)) if ma.group(3) else None,
                     )
-        elif head_u.startswith("CLOSED_SHELL") or head_u.startswith("OPEN_SHELL"):
+        elif head_u.startswith("OPEN_SHELL"):
+            raise StepIntegrityError(f"STEP #{eid} contains an open shell")
+        elif head_u.startswith("CLOSED_SHELL"):
             ms = _STEP_SHELL_RE.match(rhs)
             if ms:
                 shells[eid] = _ref_ids(ms.group(1))
@@ -1573,7 +1573,7 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
             rhs_ku = rhs_k.upper()
             if "LENGTH_UNIT" not in rhs_ku and "CONVERSION_BASED_UNIT" not in rhs_ku and "SI_UNIT" not in rhs_ku:
                 continue
-            sc_k = _resolve_length_unit_mm(uid_k)
+            sc_k = _resolve_length_unit_mm(unit_rhs_by_id, uid_k, consumed_base_unit_ids)
             if sc_k is not None:
                 resolved_units.append((uid_k, sc_k, "CONVERSION_BASED_UNIT" in rhs_ku))
         leaf_units = [(sc_k, is_cbu) for uid_k, sc_k, is_cbu in resolved_units if uid_k not in consumed_base_unit_ids]
@@ -1879,6 +1879,8 @@ def read_assembly_step_parts(step_path: Path) -> dict[str, tuple[np.ndarray, np.
         if active_rep_items is not None and bid not in active_rep_items:
             continue
         t_chk = _get_brep_tris(bid, brep_owner_scale.get(bid, default_unit_scale))
+        if b_kind == "FACETED_BREP":
+            validate_step_triangles(t_chk, f"STEP solid #{bid}")
         if t_chk.shape[0] == 0 and b_kind == "MANIFOLD_SOLID_BREP":
             unmeshed_analytic_breps.append(bid)
 

@@ -235,14 +235,31 @@ def _parser() -> argparse.ArgumentParser:
 
     proj3d = commands.add_parser(
         'project-3d',
-        help='project an external 3D model (.step/.stp/.stl/.glb) into a GB/T 2D multi-view + optional section DXF sheet with Hidden-Line Removal (HLR)',
+        help='project an external 3D model (STEP/STP, CATPart/CATProduct with an offline reader or companion STEP, STL or GLB) into orthographic DXF views',
     )
-    proj3d.add_argument('model_path', type=Path, help='Source .step, .stp, .stl, or .glb 3D model file.')
-    proj3d.add_argument('--action', choices=('project-hlr', 'read-xcaf-bom', 'project-analytic-hlr'), default='project-hlr')
+    proj3d.add_argument('model_path', type=Path, help='Source .step, .stp, .CATPart, .CATProduct, .stl or .glb file.')
+    proj3d.add_argument('--companion-step', type=Path, dest='companion_step_path',
+                        help='Explicit STEP/STP geometry for a CATPart or CATProduct (project-hlr only). Use the complete assembly export for a CATProduct.')
+    proj3d.add_argument('--reference-step', type=Path, dest='reference_step_path',
+                        help='Independently compare native CATPart geometry to this STEP/STP file during projection or conversion. Mutually exclusive with --companion-step.')
+    proj3d.add_argument('--include-planar-fills', action='store_true',
+                        help='CATPart convert-step only. Preserve verified separate planar fills in a mixed review STEP.')
+    proj3d.add_argument('--component', type=Path, dest='component_paths', action='append', default=[],
+                        help='Explicit CATPart for a CATProduct. Repeat for each component (maximum 256).')
+    proj3d.add_argument('--assembly-stl-mm', type=Path, dest='assembly_stl_mm_path',
+                        help='Assembly STL exported in mm. Supply together with --part-stl-mm.')
+    proj3d.add_argument('--part-stl-mm', type=Path, dest='part_stl_mm_paths', action='append', default=[],
+                        help='Local part STL exported in mm. Repeat for each part (maximum 256).')
+    proj3d.add_argument('--action', choices=('project-hlr', 'read-xcaf-bom', 'inspect-catpart', 'project-analytic-hlr', 'convert-step'), default='project-hlr',
+                        help='Preflight CATPart with inspect-catpart or CATProduct with read-xcaf-bom. '
+                             'convert-step publishes a separate STEP for review. CATProduct conversion requires '
+                             '--component, --assembly-stl-mm and --part-stl-mm.')
     proj3d.add_argument('--views', nargs='+', choices=('front', 'top', 'left', 'right', 'iso'), default=None, dest='views')
     proj3d.add_argument('--out', type=Path, default=None, dest='output_dir')
     proj3d.add_argument('--section', choices=('none', 'full', 'half'), default='none', dest='section_mode')
-    proj3d.add_argument('--scale', default='auto', dest='scale')
+    proj3d.add_argument('--y-plane', type=float, help='Front section Y in model coordinates (mm). Defaults to the bounding box midpoint.')
+    proj3d.add_argument('--sheet-size', choices=('A0', 'A1', 'A2', 'A3', 'A4'), help='Sheet size for project-hlr (default A3).')
+    proj3d.add_argument('--scale', default='auto', dest='scale', help='Sheet scale. Analytic DXF is full-size (auto or 1:1).')
     proj3d.add_argument('--title', default=None, dest='title')
     proj3d.add_argument('--drawing-number', default='HLR-3D-01', dest='drawing_number')
     proj3d.add_argument('--json', action='store_true', dest='as_json')
@@ -344,7 +361,7 @@ def _parser() -> argparse.ArgumentParser:
     acc_native = acc_cmd.add_mutually_exclusive_group()
     acc_native.add_argument('--run-native', action='store_true', default=None, dest='run_native_delivery')
     acc_native.add_argument('--no-native', action='store_false', dest='run_native_delivery')
-    acc_cmd.add_argument('--driver', choices=('auto', 'autocad', 'zwcad', 'gstarcad', 'opensource'), default='autocad', dest='driver_preference')
+    acc_cmd.add_argument('--driver', choices=('auto', 'autocad', 'zwcad', 'gstarcad', 'opensource'), default='opensource', dest='driver_preference')
     acc_cmd.add_argument('--layout', action='append', default=None, dest='plot_layouts',
                          help="Plot a layout by name, repeat in page order, or select auto/all.")
     acc_cmd.add_argument('--supersede-stale', action='store_true', dest='supersede_stale')
@@ -588,7 +605,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             rules, binding = load_project_rules(arguments.rules)
             entry = {"path": str(arguments.dwg), "sha256": sha256_file(arguments.dwg)}
-            result = project_editability_check(rules, binding, entry)
+            result = project_editability_check(rules, binding, entry, libredwg_only=True)
         except (ValueError, OSError) as error:
             _write_error(str(error), arguments.as_json)
             return 2
@@ -822,7 +839,9 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
     try:
         if arguments.command == 'boolean-step':
             from .modeling3d.step_brep import boolean_step
+            from .modeling3d.step_hlr import validate_step_operands
 
+            validate_step_operands(arguments.base, arguments.tool)
             result = boolean_step(arguments.base, arguments.tool, arguments.op, arguments.output_path)
             payload = {'command': 'boolean-step', **result}
             print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
@@ -836,27 +855,89 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
             return 0
         if arguments.command == 'project-3d':
             act_3d = getattr(arguments, 'action', 'project-hlr')
-            if act_3d == 'read-xcaf-bom':
-                from .modeling3d.step_xcaf import read_step_xcaf_assembly
+            source_options = {}
+            if (arguments.include_planar_fills or arguments.companion_step_path is not None or arguments.reference_step_path is not None
+                    or arguments.component_paths or arguments.assembly_stl_mm_path is not None
+                    or arguments.part_stl_mm_paths or act_3d in {"convert-step", "inspect-catpart"}):
+                from .mcp.registry import resolve_catia_assembly_options, validate_catia_step_options
 
-                res_bom = read_step_xcaf_assembly(arguments.model_path)
+                validate_catia_step_options(
+                    arguments.model_path, act_3d.replace("-", "_"),
+                    companion_step_path=arguments.companion_step_path,
+                    reference_step_path=arguments.reference_step_path,
+                    include_planar_fills=arguments.include_planar_fills,
+                    component_paths=arguments.component_paths, assembly_stl_mm_path=arguments.assembly_stl_mm_path,
+                    part_stl_mm_paths=arguments.part_stl_mm_paths,
+                )
+
+                def readable_assembly_file(value: str | Path) -> Path:
+                    local = Path(value).expanduser()
+                    if not local.is_file():
+                        raise ValueError(f"Assembly input file not found: {local}")
+                    return local
+
+                source_options = resolve_catia_assembly_options(
+                    arguments.component_paths, arguments.assembly_stl_mm_path, arguments.part_stl_mm_paths,
+                    readable_assembly_file,
+                )
+                if arguments.include_planar_fills:
+                    source_options["include_planar_fills"] = True
+                for option in ("reference_step_path", "companion_step_path"):
+                    path = getattr(arguments, option)
+                    if path is not None:
+                        path = path.expanduser()
+                        if not path.is_file():
+                            flag = option.removesuffix("_path").replace("_", "-")
+                            raise ValueError(f"--{flag} file not found: {path}")
+                        source_options[option] = path
+            if act_3d == 'inspect-catpart':
+                from .modeling3d.catia_part_probe import inspect_catia_part
+
+                result = inspect_catia_part(arguments.model_path, stage_parent=arguments.output_dir)
+                payload = {"command": "project-3d", "action": act_3d, **result}
+                print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+                return 0 if result.get("status") in {"passed", "partial"} else 1
+            if act_3d == 'read-xcaf-bom':
+                if source_options:
+                    from .modeling3d.catia_assembly import inspect_catia_assembly
+
+                    res_bom = inspect_catia_assembly(arguments.model_path, **source_options)
+                else:
+                    from .modeling3d.step_xcaf import read_step_xcaf_assembly
+
+                    res_bom = read_step_xcaf_assembly(arguments.model_path)
                 payload_bom = {'command': 'project-3d', 'action': 'read-xcaf-bom', **res_bom}
                 print(_stable_json(payload_bom) if arguments.as_json else json.dumps(payload_bom, ensure_ascii=False, indent=2))
-                return 0
+                return 0 if res_bom.get('status') in {'passed', 'partial'} else 1
             if arguments.output_dir is None:
                 raise ValueError("--out is required for 'project-3d'")
+            if act_3d == 'convert-step':
+                if arguments.model_path.suffix.lower() == ".catproduct":
+                    from .modeling3d.catia_assembly import convert_catia_assembly_to_step
+
+                    conversion = convert_catia_assembly_to_step(arguments.model_path, arguments.output_dir, **source_options)
+                else:
+                    from .modeling3d.catia_input import convert_catia_part_to_step
+
+                    conversion = convert_catia_part_to_step(arguments.model_path, arguments.output_dir, **source_options)
+                payload_step = {'command': 'project-3d', 'action': act_3d, **conversion}
+                print(_stable_json(payload_step) if arguments.as_json else json.dumps(payload_step, ensure_ascii=False, indent=2))
+                return 0 if conversion.get("status") in {"passed", "partial"} else 1
             if act_3d == 'project-analytic-hlr':
                 from .modeling3d.hlr_projector import project_step_analytic_views
 
-                out_dir_3d = arguments.output_dir.expanduser().resolve()
-                out_dir_3d.mkdir(parents=True, exist_ok=True)
-                sec_pl = {"axis": "y", "offset": 0.0} if arguments.section_mode != "none" else None
                 views_arg = tuple(arguments.views) if getattr(arguments, "views", None) else ("front", "top", "left")
                 res_an = project_step_analytic_views(
                     arguments.model_path,
                     views=views_arg,
-                    section_plane=sec_pl,
-                    output_dxf_path=out_dir_3d / "analytic_views.dxf",
+                    section_mode=arguments.section_mode,
+                    y_plane=arguments.y_plane,
+                    scale=arguments.scale,
+                    sheet_size=arguments.sheet_size,
+                    project_name=arguments.title,
+                    drawing_number=arguments.drawing_number,
+                    output_dxf_path=arguments.output_dir.expanduser() / "analytic_views.dxf",
+                    **source_options,
                 )
                 payload_an = {'command': 'project-3d', 'action': 'project-analytic-hlr', **res_an}
                 print(_stable_json(payload_an) if arguments.as_json else json.dumps(payload_an, ensure_ascii=False, indent=2))
@@ -867,6 +948,8 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
                 "project_name": arguments.title,
                 "drawing_number": arguments.drawing_number,
                 "section_mode": arguments.section_mode,
+                "y_plane": arguments.y_plane,
+                "sheet_size": arguments.sheet_size or "A3",
                 "scale": arguments.scale,
             }
             if getattr(arguments, "views", None):
@@ -875,6 +958,7 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
                 arguments.model_path,
                 arguments.output_dir,
                 **hlr_kwargs,
+                **source_options,
             )
             payload_hlr = {'command': 'project-3d', **res_hlr}
             print(_stable_json(payload_hlr) if arguments.as_json else json.dumps(payload_hlr, ensure_ascii=False, indent=2))
@@ -940,7 +1024,7 @@ def _phase4_command(arguments: argparse.Namespace) -> int:
             from .cad_drivers.native_ops import probe_dwg_converter_status, setup_libredwg_converter
 
             if getattr(arguments, "check_only", False):
-                status = probe_dwg_converter_status()
+                status = probe_dwg_converter_status(libredwg_only=True)
                 res = {
                     "status": "ready" if status.get("ready") else "not_ready",
                     "check_only": True,

@@ -282,7 +282,8 @@ def inspect_editability(doc, rules: EditabilityRules, *,
 
 
 def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
-                              dwg_entry: dict[str, Any] | None, *, libredwg_only: bool = False) -> dict[str, Any]:
+                              dwg_entry: dict[str, Any] | None, *, libredwg_only: bool | None = None) -> dict[str, Any]:
+    """An unbound check uses the file reader. Only explicit native acceptance can opt out."""
     evidence: dict[str, Any] = {"rules_sha256": binding["sha256"], "findings": [], "observations": {}}
     if libredwg_only:
         evidence["required_readback_driver"] = "libredwg"
@@ -313,7 +314,7 @@ def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
                 raise ValueError("delivered_dwg:sha256_changed")
             evidence["delivered_dwg_sha256"] = digest
             out_dir = stage / "readback"
-            options = {"libredwg_only": True} if libredwg_only else {}
+            options = {} if libredwg_only is None else {"libredwg_only": libredwg_only}
             result = convert_dwg_to_dxf_verified(snapshot, out_dir, **options)
             if not isinstance(result, dict):
                 raise ValueError("Invalid DWG readback result")

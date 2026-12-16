@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import importlib.util
 from math import cos, pi, sin
 from pathlib import Path
 import shutil
-from typing import Any
+from typing import Any, Literal, Protocol
 
 from .models import (
     BearingCap3D,
@@ -25,11 +26,45 @@ from .models import (
 )
 
 
-def probe_3d_capabilities() -> dict[str, Any]:
-    """Read-only probe of built-in and optional external 3D CAD kernels/drivers."""
+_TransformRow = tuple[float, float, float, float]
 
-    has_build123d = importlib.util.find_spec("build123d") is not None
-    has_cadquery = importlib.util.find_spec("cadquery") is not None
+
+@dataclass(frozen=True, slots=True)
+class CATIAV5Occurrence:
+    """One instance for comparison. The path distinguishes repeated references.
+
+    The three rows map local coordinates into the assembly root frame, with
+    translation in mm in the last column. An unknown placement stays None.
+    """
+
+    instance_path: tuple[str, ...]
+    reference_name: str
+    root_transform: tuple[_TransformRow, _TransformRow, _TransformRow] | None
+
+
+@dataclass(frozen=True, slots=True)
+class CATIAV5AcceptanceSnapshot:
+    """Read-only comparison evidence. None means no verified measurement."""
+
+    document_name: str
+    document_kind: Literal["CATPart", "CATProduct"]
+    # xmin, ymin, zmin, xmax, ymax, zmax in the document frame.
+    bbox_mm: tuple[float, float, float, float, float, float] | None
+    volume_mm3: float | None
+    occurrences: tuple[CATIAV5Occurrence, ...] | None
+
+
+class CATIAV5COMAdapter(Protocol):
+    """Reserved for future read-only acceptance of a user-selected open document.
+
+    No COM implementation is registered. Geometry and assembly observations
+    are solely for comparison against independently generated deliverables.
+    """
+
+    def read_acceptance_snapshot(self) -> CATIAV5AcceptanceSnapshot: ...
+
+
+def _probe_desktop_capabilities() -> dict[str, Any]:
     has_pywin32 = importlib.util.find_spec("win32com") is not None
 
     freecad_cmd = shutil.which("FreeCADCmd")
@@ -46,6 +81,36 @@ def probe_3d_capabilities() -> dict[str, Any]:
     sw_installed = sw_root.is_dir() and any(sw_root.glob("**/SLDWORKS.exe"))
 
     return {
+        "freecad_headless": {
+            "available": freecad_cmd is not None,
+            "executable": freecad_cmd,
+        },
+        "solidworks_com": {
+            "available": bool(has_pywin32 and sw_installed),
+            "pywin32_installed": has_pywin32,
+            "solidworks_detected": sw_installed,
+        },
+    }
+
+
+def probe_3d_capabilities(*, skip_native: bool = False) -> dict[str, Any]:
+    """Report code backends and optionally inspect desktop CAD for explicit diagnostics."""
+    has_build123d = importlib.util.find_spec("build123d") is not None
+    has_cadquery = importlib.util.find_spec("cadquery") is not None
+    if skip_native:
+        desktop = {
+            "freecad_headless": {"status": "not_probed", "available": None, "executable": None},
+            "solidworks_com": {
+                "status": "not_probed",
+                "available": None,
+                "pywin32_installed": None,
+                "solidworks_detected": None,
+            },
+        }
+    else:
+        desktop = _probe_desktop_capabilities()
+
+    return {
         "builtin_manifold_mesh": {
             "available": True,
             "formats": ["step", "stl", "obj", "glb", "dxf3d", "png_iso"],
@@ -59,14 +124,17 @@ def probe_3d_capabilities() -> dict[str, Any]:
             "available": has_cadquery,
             "formats": ["step", "stl"] if has_cadquery else [],
         },
-        "freecad_headless": {
-            "available": freecad_cmd is not None,
-            "executable": freecad_cmd,
-        },
-        "solidworks_com": {
-            "available": bool(has_pywin32 and sw_installed),
-            "pywin32_installed": has_pywin32,
-            "solidworks_detected": sw_installed,
+        **desktop,
+        "catia_v5_com": {
+            "status": "disabled",
+            "enabled": False,
+            "available": None,
+            "verification_status": "unverified",
+            "scope": "acceptance_only",
+            "read_only": True,
+            "auto_discovery": False,
+            "formats": [],
+            "note": "Reserved for read-only geometry and assembly comparison. No discovery, registry probe, startup, connection, conversion or drawing generation.",
         },
         "autocad_3dsolid_script": {
             "available": True,

@@ -220,6 +220,17 @@ def test_dual_pyproject_requirements_gitignore_and_built_wheel_contents(tmp_path
     assert not any("__pycache__/" in name or name.endswith((".pyc", ".pyo")) for name in names)
     assert "cad_skill_core/environmental/workflows.py" in names
     assert "cad_skill_core/web_assets/docs_bundle/examples/wwtp_yard_spec.json" in names
+    assert "cad_skill_core/web_assets/docs_bundle/references/catia-v5-and-step.md" in names
+    for module in ("catia_part_probe", "catia_input", "catia_surface", "catia_product", "catia_pair",
+                   "catia_placement", "catia_stl", "catia_assembly", "catia_step_writer", "step_integrity",
+                   "catia_auxiliary", "catia_cylinder_mesh", "catia_intersections", "catia_mixed",
+                   "catia_boundaries", "catia_ball_trims", "catia_offsets", "catia_cgr", "catia_cgr_edges",
+                   "catia_cgr_screen", "catia_cgr_surfaces",
+                   "catia_periodic", "catia_recovery", "catia_revolution", "catia_rolling_ball",
+                   "catia_ruled", "catia_spherical", "catia_topology", "catia_trim_accuracy", "catia_trim_mesh",
+                   "_projection_output", "projected_assembly", "projected_circles", "projected_dimensions"):
+        assert f"cad_skill_core/modeling3d/{module}.py" in names
+    assert not any(name.lower().endswith((".catpart", ".catproduct", "/cadmpeg.exe")) for name in names)
     assert "cad_skill_core/web_assets/templates/autocad/convert-and-plot.scr.j2" in names
     assert "cad_skill_core/web_assets/knowledge/standards/gb-mechanical.yaml" in names
 
@@ -304,7 +315,7 @@ def test_cli_version_flags_exit_codes_utf8_bom_and_mcp_error_handling(
     monkeypatch.setattr(
         native_ops,
         "probe_dwg_converter_status",
-        lambda: {"ready": False, "import_ready": False, "export_ready": False, "active_driver": None, "hint_zh": "missing"},
+        lambda *, libredwg_only: {"ready": False, "import_ready": False, "export_ready": False, "active_driver": None, "hint_zh": "missing"},
     )
     assert cli.main(["setup-dwg", "--check-only", "--json"]) == 1
     capsys.readouterr()
@@ -312,7 +323,7 @@ def test_cli_version_flags_exit_codes_utf8_bom_and_mcp_error_handling(
     monkeypatch.setattr(
         native_ops,
         "probe_dwg_converter_status",
-        lambda: {"ready": True, "import_ready": True, "export_ready": True, "active_driver": "libredwg", "hint_zh": "ok"},
+        lambda *, libredwg_only: {"ready": True, "import_ready": True, "export_ready": True, "active_driver": "libredwg", "hint_zh": "ok"},
     )
     assert cli.main(["setup-dwg", "--check-only", "--json"]) == 0
     chk_payload = json.loads(capsys.readouterr().out)

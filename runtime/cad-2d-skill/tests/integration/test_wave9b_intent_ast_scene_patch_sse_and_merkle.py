@@ -1007,7 +1007,7 @@ def test_wave9b_pillar5c_merkle_delivery_manifest_tamper_and_ci_fallback(
     monkeypatch.setattr(
         native_ops,
         "probe_dwg_converter_status",
-        lambda: {"ready": False, "import_ready": False, "export_ready": False, "active_driver": None},
+        lambda *, libredwg_only: {"ready": False, "import_ready": False, "export_ready": False, "active_driver": None},
     )
     ci_dir = tmp_path / "ci_headless_bundle"
     ci_dir.mkdir()

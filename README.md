@@ -163,7 +163,8 @@ Generate mechanical engineering drawings, build watertight 3D models, or revise 
 | Capability | What It Does |
 | --- | --- |
 | **2D Part &amp; Assembly Drawings** | Draft orthographic and sectioned views of flanges, shafts, gears, bearing caps, and fixtures with `Ra` roughness, GD&amp;T frames, title blocks, and BOM tables. |
-| **3D Modeling &amp; 2D Projection** | Export STEP, STL, and GLB solids plus projected 2D views from supported part parameters. Native SolidWorks files are rebuilt and saved via a local installation. |
+| **3D Modeling &amp; 2D Projection** | Export STEP, STL and GLB. Create dimensioned views and sections from STEP parts, and parts lists from supported STEP assemblies. |
+| **CATIA file review** | [Inspect CATPart and CATProduct offline](references/catia-v5-and-step.md). Recover supported native boundaries, check each flat assembly placement and export review STEP files without launching CATIA. Use `--include-planar-fills` only for separate mixed-geometry review. |
 | **Surgical &amp; Batch Local Revision** | Click, marquee-select, or run `modify_where` batch filters to resize holes, chamfer/fillet corners, or move annotations with `.cad-checkpoints` rollback and Red/Green overlay diff. |
 
 **From drawing to redline · 4 × Ø12 → Ø18 mm**
@@ -366,7 +367,7 @@ Demonstrates substation main single-line diagrams (SLD) from voltage levels, bus
       <img src="assets/cards/card-native-cad.svg" width="216" alt="Native CAD Drivers"/>
     </td>
     <td>
-      <b>Authenticode-Verified Native CAD Drivers &amp; 1-Click DWG Converter</b> — Discovers and drives headless <b>AutoCAD 2021–2026</b>, <b>ZWCAD</b>, <b>GstarCAD</b>, <b>CAXA</b>, and <b>ODA File Converter</b>, plus 1-click portable <b>LibreDWG</b> provisioning (<code>cad-skill setup-dwg</code> or inside Studio) for zero-license <code>DWG ↔ DXF</code> import/export, live COM viewport snapshots (<code>live-session</code>), and round-trip checks. <a href="references/local-cad-environment.md">Docs →</a>
+      <b>Code-based drawing and delivery</b> — Generate, revise and plot files without a desktop CAD session. <b>LibreDWG</b> handles DWG import and verified export. If a converter is missing, keep the DXF and report incomplete DWG checks. Use desktop CAD only for a requested acceptance check on a separate copy. <a href="references/local-cad-environment.md">Details →</a>
     </td>
   </tr>
   <tr>
@@ -485,6 +486,9 @@ cad-skill learn-template --docx ref_thesis.docx --dxf ref_dxf_dir --out .cad-mem
 
 # 2) Generate watertight 3D model (.step/.glb/.stl) + projected 2D sheet
 cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --json
+cad-skill project-3d part.CATPart --action inspect-catpart --json
+cad-skill project-3d frame.CATProduct --action read-xcaf-bom --json
+cad-skill project-3d part.step --section half --out output/part-review --json
 
 # 3) Substation SLD, road pavement, WWTP, 3x30m bridge & Tianzheng/HVAC (CWD-independent cad-skill CLI)
 cad-skill generate-sld --spec examples/electrical_sld_spec.json --out output/sld --stem demo_sld --json
@@ -494,10 +498,10 @@ cad-skill bridge-suite --preset custom --params examples/bridge_3x30m_spec.json 
 cad-skill reconstruct-tianzheng arch_base.dwg --out output/hvac/arch_clean.dxf --json
 cad-skill generate-hvac --model heating_network_model.json --base-dxf output/hvac/arch_clean.dxf --out output/hvac/dxf --json
 
-# 4) Atomic checkpoints, live CAD viewport snapshot & unified tiered acceptance
+# 4) File checkpoint, light review and open-source delivery verification
 cad-skill checkpoint create --dxf output/sld/demo_sld.dxf --label before-edit --json
-cad-skill live-session --live-dxf output/sld/demo_sld.dxf --snapshot --out output/live_session --json
 cad-skill acceptance output/sld/demo_sld.dxf --tier light --json
+cad-skill acceptance output/sld/demo_sld.dxf --tier delivery --delivery-dir output/sld/products --json
 ```
 </details>
 

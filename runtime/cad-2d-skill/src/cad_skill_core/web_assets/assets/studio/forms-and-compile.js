@@ -225,7 +225,7 @@
             <label>三维零件族 (与二维 1:1 全对齐，自动导出工业 .STEP)</label>
             <select id="m3dMode" data-change="sync-m3d-fields">
               <option value="assembly_coupled_3d">🔗 多零件装配工程变更联动 (夹具 / 对夹法兰 / 轴承透盖 · 3D+剖视+BOM+拍板)</option>
-              <option value="external_3d_project">📦 外部 3D 模型投影与布尔 (上传 .STEP/.IGES/.STL/.OBJ → 消隐三视图/剖视)</option>
+              <option value="external_3d_project">📦 外部 3D 模型投影与布尔（STEP / CATIA 等）</option>
               <option value="spur_gear_3d">⚙ 直齿圆柱齿轮三维实体 (Spur Gear 3D · 真实轮齿+键槽)</option>
               <option value="bearing_cap_3d">🔩 减速器轴承透盖三维实体 (Bearing Cap 3D · 止口+双腔)</option>
               <option value="ribbed_bracket_3d">📐 带三角形加强筋 L 型支座 (Ribbed Bracket 3D)</option>
@@ -605,20 +605,40 @@
         syncAsmFamilyPresets();
       } else if (m === "external_3d_project") {
         box.innerHTML = `
-          <button type="button" class="dropzone" data-action="trigger-upload" data-mode="model3d">📦 点击或拖拽上传外部 3D 模型 (.step / .stp / .iges / .stl / .obj)</button>
+          <button type="button" class="dropzone" data-action="trigger-upload" data-mode="model3d">📦 上传 STEP / STP / CATPart / CATProduct 等三维模型</button>
+          <div class="hint">可直接上传 CATIA 导出的 STEP / STP，或先上传原始文件再选择配套 STEP。</div>
           <div id="ext3dFileInfo" style="font-size:11.5px;color:var(--muted);margin:5px 0;">
             ${external3DState.primaryPath ? `已加载主模型：${esc(external3DState.primaryName)}` : "尚未上传外部 3D 模型（上传 .stl/.obj 即可在右侧实时 3D 交互预览）"}
+          </div>
+          <div id="ext3dPreflight" hidden>
+            <button type="button" class="secondary" data-action="inspect-catia-product">预检原生文件（只读）</button>
+            <div class="hint" role="status" id="ext3dPreflightResult"></div>
+          </div>
+          <div id="ext3dCompanionGroup" hidden>
+            <label for="ext3dCompanion">配套几何 STEP / STP（可选）</label>
+            <input id="ext3dCompanion" type="file" accept=".step,.stp" />
+            <button type="button" class="secondary" data-action="clear-companion-step">清除配套文件</button>
+            <div class="hint">选择后将用 STEP 的几何出图。CATProduct 需要同版完整装配 STEP，生成后请复核位置。要做原尺寸解析投影，请直接加载已转换的装配 STEP。</div>
           </div>
           <div class="form-grid">
             <div class="field full"><label>工程图名</label><input id="ext3dProjName" value="${esc(external3DState.primaryName ? external3DState.primaryName.replace(/\.[^.]+$/, "") : "外部三维零件消隐三视图")}" /></div>
             <div class="field"><label>图号</label><input id="ext3dDrawNo" value="HLR-01" /></div>
+            <div class="field"><label for="ext3dAction">投影输出</label>
+              <select id="ext3dAction" data-change="sync-projection">
+                <option value="project_hlr">带图框工程图</option>
+                <option id="ext3dAnalyticOption" value="project_analytic_hlr">解析投影 DXF（原尺寸）</option>
+              </select>
+            </div>
             <div class="field">
               <label>剖视方式</label>
-              <select id="ext3dSection">
+              <select id="ext3dSection" data-change="sync-projection">
                 <option value="none" selected>三视图（主/俯/左消隐）</option>
                 <option value="full">全剖视图 (Full Section)</option>
                 <option value="half">半剖视图 (Half Section)</option>
               </select>
+            </div>
+            <div class="field"><label for="ext3dY">模型 Y 坐标 (mm)</label>
+              <input id="ext3dY" type="number" step="any" disabled placeholder="默认取包围盒中点" />
             </div>
             <div class="field">
               <label>图幅规格</label>
@@ -630,10 +650,14 @@
                 <option value="A0">A0</option>
               </select>
             </div>
+            <div class="field"><label for="ext3dScale">图纸比例</label>
+              <input id="ext3dScale" placeholder="自动，例如 1:2" />
+            </div>
           </div>
           <div class="row" style="gap:6px;margin-top:6px;">
             <button type="button" class="primary" id="btnProject3DNow" style="flex:1;font-size:12px;" data-action="run-project-3d">📐 生成消隐三视图 / 剖视 DXF</button>
           </div>
+          <div id="ext3dBooleanGroup">
           <div class="sec-title" style="margin-top:8px;">可选：双 STEP 实体布尔运算 (cut / fuse / common)</div>
           <div class="row" style="gap:6px;margin:4px 0;">
             <button type="button" class="secondary" style="flex:1;font-size:11.5px;" data-action="trigger-upload" data-mode="step-tool">🧩 上传第二个工具 STEP</button>
@@ -647,7 +671,9 @@
             ${external3DState.toolPath ? `工具模型：${esc(external3DState.toolName)}` : "如需对两个 STEP 模型做布尔运算，请再上传工具 STEP"}
           </div>
           <button type="button" class="secondary" id="btnBoolStepNow" style="width:100%;font-size:12px;" data-action="run-boolean-step">⚡ 执行双 STEP 布尔运算并核对体积</button>
+          </div>
         `;
+        syncProjectionFields();
       } else if (m === "spur_gear_3d") {
         box.innerHTML = `
           <div class="form-grid">
@@ -999,7 +1025,7 @@
         }
         const with2d = document.getElementById("chk3DWith2D").checked;
         if (m === "brief_3d") {
-          return { domain: "model_3d", markdown_brief: document.getElementById("m3dBriefTxt").value.trim(), with_2d_sheet: with2d };
+          return { domain: "model_3d", markdown_brief: document.getElementById("m3dBriefTxt").value.trim(), with_2d_sheet: with2d, run_native_cad: false };
         }
         let bodyObj;
         let pName = "三维参数化零件";
@@ -1155,6 +1181,7 @@
         return {
           domain: "model_3d",
           with_2d_sheet: with2d,
+          run_native_cad: false,
           spec: {
             schema_version: "1.0",
             project: { name: pName, drawing_number: "CAD3D-2026-01" },

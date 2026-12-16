@@ -2,6 +2,8 @@
 
 本文档说明如何启动和接入 `cad_skill_core.mcp` 提供的标准 **MCP（Model Context Protocol）Server** 与 **自动出图网站 FastAPI HTTP 网关**。
 
+日常建模、投影、改图和预览都在文件上完成。工作台启动时不探测桌面 CAD。DWG 导入、导出和开源回读使用 LibreDWG，缺少相应工具时可继续使用 DXF。仅在用户要求验收时，用指定 CAD 检查单独的成品副本。下文的实时会话和重画接口为旧客户端保留。
+
 > **组件版本与兼容边界说明**
 > - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.16.0`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
 > - **MCP 服务端版本** `serverInfo.version` 与运行时一致，本版为 `2.16.0`。`/mcp` 使用 JSON-RPC 2.0，提供 42 项工具，可通过 `--domain` 按专业裁剪。初始化默认协商 MCP `2025-06-18`，也支持 `2025-03-26` 和 `2024-11-05`。
@@ -123,8 +125,9 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 29. `cad_get_drawing_process`：说明一张图是怎么画出来的——按顺序的制图阶段（生成时实录，或按图层推断并明确标注）及每步依据参数，加上按坐标标注的检查发现、已通过项与未检查项（只读）。
 30. `cad_live_draw` 支持 Windows COM 新文档、监听 DXF 和仅生成脚本。用 `entities_planned`、`entities_drawn`、`skipped_by_type` 和 `font_warnings` 区分计划、确认写入、未支持对象及待核实字体。
 31. `cad_propagate_fixture_change`：声明式三维/二维装配联动工程变更引擎（支持 `drilling_jig`、`flange_bolted_joint`、`bearing_cap_assembly` 多体 STEP/GLB 贴合面与同轴度实测校核、`GB/T 70.1` / `5782` 紧固件自动选型、二维全剖视图与 BOM 明细表同步及工程师决策一键重算）。
-32. `cad_run_acceptance` 支持 `light` 和 `delivery`。选择 `driver_preference="opensource"` 可运行开源 DWG 回读和双引擎 PDF 核验。
-33. `cad_project_external_3d`：外部 `.step/.stp/.stl/.glb` 三维实体消隐（HLR）与全剖/半剖 `ANSI31` 剖面二维三视图投射（可选前置 `boolean_step`）。
+32. `cad_run_acceptance` 默认执行 `light` 文件检查。正式交付用 `tier="delivery"`，默认通过 LibreDWG 回读并用双引擎核验 PDF。仅做轻量检查时省略驱动字段，或传 `run_native_delivery=false`。为兼容旧客户端，显式传 `driver_preference="opensource"` 且未指定运行开关会触发交付验证。
+33. `cad_project_external_3d` 支持 STEP、STL、GLB 的消隐投影和剖视。用 `inspect_catpart` 预检原生单件，`read_xcaf_bom` 查看装配记录，`convert_step` 导出待复核的 STEP。显式指定的 `companion_step_path` 提供出图几何，`reference_step_path` 仅作原生零件几何对照。详见 [CATIA 输入和结果判读](catia-v5-and-step.md)。
+    对原生 CATPart 单件，`convert_step` 可单独指定 `include_planar_fills=true` 保留可核对的独立平面片。该布尔选项默认关闭，与配套、参考及装配输入互斥。若返回 `unresolved_native_fills=true`，仅核实了实体。`solid_only=false` 的混合 STEP 仅供审图。请记录 `source_import.conversion.native_fill_inventory`、`repairs` 和 `warnings`，并复核片面的显隐与抑制状态。
 34. `cad_grip_edit`：零漂移单句柄微调 `DIMENSION` / `LEADER` / `TEXT` / `MTEXT` 夹点坐标（严格锁定公称测量值与未改图元）。
 35. `cad_generate_wwtp` 支持水力高程图 `hydraulic_profile`、管综审查 `yard_piping`、自动避让 `auto_route_yard`、阀门井 `valve_vault`、管底标高优化 `lp_inverts`、暴雨演算 `storm_routing` 和调蓄比选 `optimize_storm`。详见[污水厂示例](command-examples.md)。
 36. `cad_redline_closeout`：审图中心红线批注 PDF（`/Annots` 或红色云线矢量框 + 中文批注）配准、生成哈希锁 `CommentLedger`、自动逐条局部改图并输出销项回复单 PDF。

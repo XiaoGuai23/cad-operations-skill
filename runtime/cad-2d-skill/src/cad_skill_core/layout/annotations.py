@@ -125,6 +125,11 @@ def apply_annotations(
         raise LayoutOverflowError(spec.sheet.scale, "larger-sheet-required") from last_collision
 
     scratch, finalized, spans = solved
+    _set_sheet_measurement_factors(scratch, finalized, spans, spec)
+    # Model coordinates are already transformed to sheet millimetres. Preserve
+    # the solved page, including its margins, independently of DXF defaults.
+    sheet = finalized.sheet_bounds
+    scratch.ezdxf_metadata()["CAD_SKILL_MODEL_SHEET_MM_V1"] = f"{sheet.width:g}x{sheet.height:g}"
     success_text = _serialized(scratch)
     ezdxf.read(StringIO(success_text))
     backup = deepcopy(doc)
@@ -136,6 +141,54 @@ def apply_annotations(
         _reload_document(doc, _serialized(backup))
         raise
     return finalized
+
+
+def _set_sheet_measurement_factors(doc, plan: LayoutPlan, spans, spec: DrawingSpec) -> None:
+    """Retain engineering lengths when model-space geometry was placed in paper millimetres."""
+    scales = {view.name: view.scale for view in plan.views}
+    shared = set(scales.values())
+    dimensions = []
+    space = doc.modelspace()
+    for annotation, (start, end) in zip(plan.annotations, spans, strict=True):
+        if annotation.kind != "dimension":
+            continue
+        scale = scales.get(annotation.owner_view)
+        if scale is None and len(shared) == 1:
+            scale = next(iter(shared))
+        if scale is None:
+            raise ValueError("Cannot assign a sheet scale to a dimension without its owner view")
+        for index in range(start, end):
+            entity = space[index]
+            if entity.dxftype() == "DIMENSION" and entity.dimtype in (0, 1, 3, 4):
+                dimensions.append((entity, 1.0 / scale))
+    if not dimensions:
+        return
+    factors = {factor for _, factor in dimensions}
+    external = bool(spec.geometry.parameters.get("projected_from_3d_file"))
+    if factors == {1.0} and not external:
+        return
+    generated = {entity.dxf.handle for entity, _ in dimensions}
+    # Use DIMSTYLE where possible so DWG round trips retain the scale even in
+    # readers without per-entity override support. Leave existing dimensions alone.
+    use_style = len(factors) == 1 and all(
+        entity.dxf.handle in generated for entity in doc.query('DIMENSION[dimstyle=="DIM"]')
+    )
+    if use_style:
+        style = doc.dimstyles.get("DIM")
+        style.dxf.dimlfac = next(iter(factors))
+        if external:
+            style.dxf.dimdsep = ord(".")
+    for entity, factor in dimensions:
+        if not use_style:
+            override = entity.override()
+            override["dimlfac"] = factor
+            override.commit()
+        # Preserve special labels (quantity, diameter, fit and tolerance).
+        # A plain projected linear measurement can track definition-point edits.
+        if external and use_style and entity.dimtype in (0, 1):
+            nominal = float(entity.get_measurement()) * factor
+            if entity.dxf.text == f"{nominal:.2f}".rstrip("0").rstrip("."):
+                entity.dxf.text = "<>"
 
 
 def _emit_measure(
@@ -780,13 +833,15 @@ def extract_dimension_text_and_line_geometry(
     *,
     text_height_mm: float = 3.5,
     arrow_size_mm: float = 2.5,
+    include_arrowheads: bool = False,
 ) -> tuple[tuple[Bounds, ...], tuple[tuple[tuple[float, float], tuple[float, float]], ...]]:
-    """Extract `(text_boxes, dim_line_segments)` for a `DIMENSION` DXF entity or planned `AnnotationLayout`."""
+    """Return text boxes and dimension lines, optionally protecting rendered arrowheads as boxes."""
     if entity is not None and getattr(entity, "dxftype", lambda: "")() == "DIMENSION":
         dkind = fallback_ann.dim_kind if fallback_ann is not None else ""
+        cache_key = (dkind, include_arrowheads)
         try:
             cached_dim = getattr(entity, "_cad_dim_geom_cache", None)
-            if cached_dim is not None and cached_dim[0] == dkind:
+            if cached_dim is not None and cached_dim[0] == cache_key:
                 return cached_dim[1]
         except Exception:
             pass
@@ -805,6 +860,12 @@ def extract_dimension_text_and_line_geometry(
                     mx1, my1 = float(ext.extmax.x), float(ext.extmax.y)
                     inset = min(0.12, 0.1 * max(0.0, mx1 - mx0), 0.1 * max(0.0, my1 - my0))
                     t_boxes.append(Bounds(mx0 + inset, my0 + inset, max(mx0 + inset + 1e-4, mx1 - inset), max(my0 + inset + 1e-4, my1 - inset)))
+            elif include_arrowheads and vtype in {"INSERT", "SOLID", "TRACE"}:
+                # The rendered line ends at the arrow base. Its tip and flanks
+                # are separate geometry and can be covered by a radial leader.
+                ext = bbox.extents([ve])
+                if ext.has_data:
+                    t_boxes.append(_line_bounds((ext.extmin.x, ext.extmin.y), (ext.extmax.x, ext.extmax.y)))
             elif vtype == "LINE":
                 x0, y0 = float(ve.dxf.start.x), float(ve.dxf.start.y)
                 x1, y1 = float(ve.dxf.end.x), float(ve.dxf.end.y)
@@ -822,7 +883,7 @@ def extract_dimension_text_and_line_geometry(
         if t_boxes or d_segs:
             res_dim = (tuple(t_boxes), tuple(d_segs))
             try:
-                setattr(entity, "_cad_dim_geom_cache", (dkind, res_dim))
+                setattr(entity, "_cad_dim_geom_cache", (cache_key, res_dim))
             except Exception:
                 pass
             return res_dim
@@ -1080,11 +1141,15 @@ def allowed_annotation_pair(
         and first.owner_view is not None
         and first.owner_view == second.owner_view
     ):
+        kinds = {first.dim_kind, second.dim_kind}
+        radial_linear = bool(kinds & {"diameter", "radius"} and kinds & {"aligned", "vertical", "true_aligned"})
         tb1, dl1 = extract_dimension_text_and_line_geometry(
-            first_entity, first, text_height_mm=text_height_mm, arrow_size_mm=arrow_size_mm
+            first_entity, first, text_height_mm=text_height_mm, arrow_size_mm=arrow_size_mm,
+            include_arrowheads=radial_linear,
         )
         tb2, dl2 = extract_dimension_text_and_line_geometry(
-            second_entity, second, text_height_mm=text_height_mm, arrow_size_mm=arrow_size_mm
+            second_entity, second, text_height_mm=text_height_mm, arrow_size_mm=arrow_size_mm,
+            include_arrowheads=radial_linear,
         )
         # Hard invariant: dimension text boxes must NEVER collide with another dimension's text box or dimension line body!
         if any(b1.intersects(b2) for b1 in tb1 for b2 in tb2):
@@ -1130,8 +1195,7 @@ def allowed_annotation_pair(
         if (
             first_entity is not None
             and second_entity is not None
-            and ({first.dim_kind, second.dim_kind} & {"diameter", "radius"})
-            and ({first.dim_kind, second.dim_kind} & {"aligned", "vertical", "true_aligned"})
+            and radial_linear
             and dl1
             and dl2
             and not any(_segments_cross(s1, s2) for s1 in dl1 for s2 in dl2)

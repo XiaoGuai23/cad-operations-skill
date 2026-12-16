@@ -163,7 +163,8 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
 | 功能 | 面向读者的介绍 |
 | --- | --- |
 | **二维零件图与装配图** | 绘制法兰、轴、齿轮、轴承透盖与夹具的正投影和剖视图，按要求添加 `Ra` 粗糙度、形位公差、图框和装配明细。 |
-| **三维建模与二维投影** | 按支持的零件参数输出 STEP、STL、GLB 和对应的二维投影。原生 SolidWorks 文件由本机环境重建并保存。 |
+| **三维建模与二维投影** | 输出 STEP、STL、GLB。从 STEP 零件生成带标注的三视图和剖视图，按装配实例汇总明细表。 |
+| **CATIA 文件审查** | [离线预检 CATPart 和 CATProduct](references/catia-v5-and-step.md)。支持部分原生曲面及边界恢复、平级装配逐实例位置核对和审图 STEP 导出，无需启动 CATIA。含独立平面片的零件可显式使用 `--include-planar-fills` 单独审图。 |
 | **局部精改与批量修订** | 点选、框选目标或使用 `modify_where` 条件筛选，执行改孔、倒角、移标注等修订，配合 `.cad-checkpoints` 快照查看红绿叠图与实测核验。 |
 
 **从制图到圈改 · 4 × Ø12 → Ø18 mm**
@@ -366,7 +367,7 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
       <img src="assets/cards/card-native-cad.svg" width="216" alt="Native CAD Drivers"/>
     </td>
     <td>
-      <b>跨版本 AutoCAD / 国产 CAD 原生驱动与一键免安装 DWG 转换器</b> — 支持 <b>AutoCAD 2021–2026</b>、<b>中望 CAD</b>、<b>浩辰 CAD</b>、<b>CAXA</b> 与 <b>ODA</b> 的数字签名验证探测，并提供 Studio 内置一键配置 / <code>cad-skill setup-dwg</code> 免安装部署开源 <b>LibreDWG</b>，无需商业 CAD 授权即可直接导入与导出 <code>.dwg ↔ .dxf</code>。<a href="references/local-cad-environment.md">详情 →</a>
+      <b>代码出图与文件交付</b> — 建模、投影、改图和排版均由代码完成。<b>LibreDWG</b> 负责 DWG 导入、导出和回读。缺少转换器时保留 DXF，列明待验证项。只有用户要求时，才用桌面 CAD 验收独立的成品副本。<a href="references/local-cad-environment.md">详情 →</a>
     </td>
   </tr>
   <tr>
@@ -485,6 +486,9 @@ cad-skill learn-template --docx ref_thesis.docx --dxf ref_dxf_dir --out .cad-mem
 
 # 2) 三维水密建模 (.step/.glb/.stl) + 二维投影工程图联动
 cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --json
+cad-skill project-3d part.CATPart --action inspect-catpart --json
+cad-skill project-3d frame.CATProduct --action read-xcaf-bom --json
+cad-skill project-3d part.step --section half --out output/part-review --json
 
 # 3) 变电主接线、道路断面、污水厂高程、3×30m 桥梁图册 & 天正暖通全套出图（任意工作目录通用 cad-skill CLI）
 cad-skill generate-sld --spec examples/electrical_sld_spec.json --out output/sld --stem demo_sld --json
@@ -494,10 +498,10 @@ cad-skill bridge-suite --preset custom --params examples/bridge_3x30m_spec.json 
 cad-skill reconstruct-tianzheng arch_base.dwg --out output/hvac/arch_clean.dxf --json
 cad-skill generate-hvac --model heating_network_model.json --base-dxf output/hvac/arch_clean.dxf --out output/hvac/dxf --json
 
-# 4) 检查点快照回滚、活动 CAD 会话截图与统一分级审图验收
+# 4) 文件检查点、轻量审图和开源交付核验
 cad-skill checkpoint create --dxf output/sld/demo_sld.dxf --label before-edit --json
-cad-skill live-session --live-dxf output/sld/demo_sld.dxf --snapshot --out output/live_session --json
 cad-skill acceptance output/sld/demo_sld.dxf --tier light --json
+cad-skill acceptance output/sld/demo_sld.dxf --tier delivery --delivery-dir output/sld/products --json
 ```
 </details>
 

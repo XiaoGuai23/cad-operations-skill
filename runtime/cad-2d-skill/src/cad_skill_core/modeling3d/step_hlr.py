@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import ezdxf
 from ezdxf import bbox
 
 
+from ._projection_output import publish_projection_dxf
 from .step_brep import read_step
 
 
@@ -44,26 +44,66 @@ def _draw_edge(model, edge, layer, tolerance):
     return model.add_lwpolyline(points, dxfattribs=attributes)
 
 
-def _draw_view(doc, shape, view, direction, x_direction, tolerance):
-    from OCP.BRepLib import BRepLib
+def _exact_hlr_compounds(shape, axes, view, *, include_tangent):
+    """Keep the projector fixed and retry a failed HLR update on fresh topology."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
     from OCP.HLRAlgo import HLRAlgo_Projector
     from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopTools import TopTools_IndexedMapOfShape
+
+    faces = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_FACE, faces)
+    source = shape
+    retry = None
+    for attempt in range(2):
+        algorithm = HLRBRep_Algo()
+        algorithm.Add(source)
+        algorithm.Projector(HLRAlgo_Projector(axes))
+        algorithm.Update()
+        data = algorithm.DataStructure()
+        if data is None or not data.NbEdges():
+            reason = "empty_update"
+        elif data.NbFaces() != faces.Extent():
+            reason = "incomplete_face_set"
+        else:
+            algorithm.Hide()
+            result = HLRBRep_HLRToShape(algorithm)
+            visible = (result.VCompound(), result.OutLineVCompound())
+            hidden = (result.HCompound(), result.OutLineHCompound())
+            if include_tangent:
+                visible += (result.Rg1LineVCompound(),)
+                hidden += (result.Rg1LineHCompound(),)
+            if any(c is not None and not c.IsNull() and TopExp_Explorer(c, TopAbs_EDGE).More() for c in visible):
+                return visible, hidden, retry
+            reason = "no_visible_edges"
+        if attempt:
+            break
+        # OCCT can silently discard an entire shape on a zero-length
+        # outline trim. Rebuild only topological objects, sharing every
+        # geometric carrier. Neither the input nor the camera is moved.
+        copy = BRepBuilderAPI_Copy(shape, False, False)
+        if not copy.IsDone() or copy.Shape().IsNull():
+            raise ValueError(f"OpenCASCADE could not copy topology for the {view} view")
+        source = copy.Shape()
+        retry = {"method": "copy_topology", "reason": reason, "face_count": faces.Extent()}
+    raise ValueError(f"OpenCASCADE failed to project the {view} view after topology retry ({reason})")
+
+
+def _draw_view(doc, shape, view, direction, x_direction, tolerance):
+    from OCP.BRepLib import BRepLib
     from OCP.TopAbs import TopAbs_EDGE
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopoDS import TopoDS
     from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
 
     axes = gp_Ax2(gp_Pnt(), gp_Dir(*direction), gp_Dir(*x_direction))
-    algorithm = HLRBRep_Algo()
-    algorithm.Add(shape)
-    algorithm.Projector(HLRAlgo_Projector(axes))
-    algorithm.Update()
-    algorithm.Hide()
-    result = HLRBRep_HLRToShape(algorithm)
+    visible, hidden, retry = _exact_hlr_compounds(shape, axes, view, include_tangent=False)
     # Emit visible strokes last so they take precedence over coincident hidden edges.
     classes = (
-        ("HIDDEN", "HIDDEN", 25, (result.HCompound(), result.OutLineHCompound())),
-        ("VISIBLE", "CONTINUOUS", 50, (result.VCompound(), result.OutLineVCompound())),
+        ("HIDDEN", "HIDDEN", 25, hidden),
+        ("VISIBLE", "CONTINUOUS", 50, visible),
     )
     entities = []
     counts = {}
@@ -84,18 +124,34 @@ def _draw_view(doc, shape, view, direction, x_direction, tolerance):
         counts[name.lower()] = len(entities) - before
     if not counts['visible']:
         raise ValueError(f"OpenCASCADE produced no visible edges for the {view} view")
+    if retry is not None:
+        counts["hlr_retry"] = retry
     return entities, counts
+
+
+def _read_projection_step(source: Path):
+    """Keep legacy surface-only models, omit construction axes on checked solids."""
+    shape = read_step(source)
+    from OCP.TopAbs import TopAbs_SOLID
+    from OCP.TopExp import TopExp_Explorer
+    from .step_integrity import validate_step_shape, validate_step_source
+
+    if not TopExp_Explorer(shape, TopAbs_SOLID).More():
+        return shape, False
+    validate_step_source(source)
+    checked = validate_step_shape(shape)
+    return checked, checked is not shape
 
 
 def project_step(source: Path, output: Path, chord_tolerance: float = 0.05) -> dict:
     """Project one STEP model into three aligned, editable DXF views."""
     source = Path(source).expanduser().resolve(strict=True)
-    output = Path(output).expanduser().resolve()
+    output = Path(output).expanduser()
     if source.suffix.lower() not in {".step", ".stp"} or output.suffix.lower() != ".dxf":
         raise ValueError("project-step requires a .step/.stp source and a .dxf output")
     if not math.isfinite(chord_tolerance) or chord_tolerance <= 0:
         raise ValueError("chord tolerance must be a positive finite number in mm")
-    shape = read_step(source)
+    shape, auxiliary_omitted = _read_projection_step(source)
     doc = ezdxf.new("R2010", units=ezdxf.units.MM)
     doc.linetypes.add("HIDDEN", pattern=[3.0, 2.0, -1.0], description="Hidden edges")
     directions = (
@@ -122,11 +178,7 @@ def project_step(source: Path, output: Path, chord_tolerance: float = 0.05) -> d
         height=1.1 * max(drawing_bounds.size.x, drawing_bounds.size.y),
         center=drawing_bounds.center.vec2,
     )
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".step-hlr-", dir=output.parent) as temporary:
-        staged = Path(temporary) / "views.dxf"
-        doc.saveas(staged)
-        staged.replace(output)
+    output = publish_projection_dxf(doc, output)
     return {
         "status": "passed",
         "backend": "OpenCASCADE",
@@ -134,6 +186,7 @@ def project_step(source: Path, output: Path, chord_tolerance: float = 0.05) -> d
         "units": "mm",
         "views": counts,
         "output": str(output),
+        "auxiliary_geometry_omitted": auxiliary_omitted,
         "chord_tolerance_mm": chord_tolerance,
     }
 
@@ -192,6 +245,34 @@ _VIEW_ALIASES: dict[str, str] = {
 def _normalize_view_key(view_key: str) -> str:
     raw = str(view_key).strip().lower()
     return _VIEW_ALIASES.get(raw, raw)
+
+
+def validate_step_operands(base: Path, tool: Path) -> None:
+    if any(path.suffix.lower() in {".catpart", ".catproduct"} for path in (base, tool)):
+        raise ValueError("布尔运算需要两个 STEP 文件，请先将 CATPart / CATProduct 转换为 STEP 或 STP。")
+
+
+def normalize_projection_options(
+    views: Sequence[str], section_mode: str, y_plane: float | None
+) -> tuple[tuple[str, ...], str, float | None]:
+    """Validate a front-section request before either projection pipeline starts."""
+    ordered = tuple(dict.fromkeys(_normalize_view_key(v) for v in views if str(v).strip()))
+    if not ordered:
+        raise ValueError("views must contain at least one view name")
+    for view in ordered:
+        if view not in _VIEW_AXES_SPEC:
+            raise ValueError(f"unsupported HLR view: {view!r}")
+    if section_mode not in {"none", "full", "half"}:
+        raise ValueError("section_mode must be none, full or half")
+    if section_mode != "none" and "front" not in ordered:
+        raise ValueError("section_mode requires the front view (剖切必须包含主视图 front)")
+    if y_plane is not None:
+        if isinstance(y_plane, bool) or not math.isfinite(y_plane):
+            raise ValueError("y_plane must be a finite coordinate in mm")
+        if section_mode == "none":
+            raise ValueError("y_plane requires section_mode=full or half")
+        y_plane = float(y_plane)
+    return ordered, section_mode, y_plane
 
 
 def _view_orthonormal_basis(view_key: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -309,19 +390,33 @@ def _normalize_hatch_pattern_name(hatch_pattern: str) -> str:
     return hp or "ANSI31"
 
 
+def _projected_circle_interval_deg(curve, circle, first: float, last: float) -> tuple[float, float]:
+    """Use the projected circle's frame and trim, independent of edge orientation."""
+    sweep = last - first
+    radius = circle.Radius()
+    if not math.isfinite(sweep) or sweep <= 0.0:
+        raise ValueError("Invalid projected circle trim")
+    if sweep >= math.tau - min(1e-6, 1e-6 / radius):
+        return 0.0, 360.0
+    # A midpoint test with a fixed angular epsilon can invert very short
+    # clockwise trims into near-complete circles. DXF always sweeps CCW.
+    start = curve.Value(first if circle.Axis().Direction().Z() >= 0.0 else last)
+    center = circle.Location()
+    angle = math.degrees(math.atan2(start.Y() - center.Y(), start.X() - center.X())) % 360.0
+    return angle, angle + math.degrees(sweep)
+
+
 def _merge_angular_intervals_deg(intervals: list[tuple[float, float]], tol_deg: float = 1e-2) -> list[tuple[float, float]]:
     """Merge CCW angular intervals `(start_deg, end_deg)` on `[0, 360)`; returns `[ (0.0, 360.0) ]` if full circle."""
     if not intervals:
         return []
     pieces: list[tuple[float, float]] = []
-    total_raw = 0.0
     for a0, a1 in intervals:
         s = a0 % 360.0
         e = a1 % 360.0
         span = (e - s) % 360.0
         if span <= 1e-6 and abs(a1 - a0) >= 360.0 - tol_deg:
             return [(0.0, 360.0)]
-        total_raw += span
         if s + span <= 360.0 + 1e-9:
             pieces.append((s, min(360.0, s + span)))
         else:
@@ -367,7 +462,10 @@ def _shape_from_step_or_mesh_ocp(step_or_shape: Any) -> Any:
     if isinstance(step_or_shape, (str, Path)):
         p = Path(step_or_shape).expanduser().resolve(strict=True)
         if p.suffix.lower() in {".step", ".stp"}:
-            return read_step(p)
+            from .step_integrity import validate_step_shape, validate_step_source
+
+            validate_step_source(p)
+            return validate_step_shape(read_step(p))
         from .hlr_projector import load_3d_mesh_from_file
 
         mesh_loaded = load_3d_mesh_from_file(p)
@@ -431,8 +529,6 @@ def _project_with_ocp_hlr(
         GeomAbs_Line,
         GeomAbs_Plane,
     )
-    from OCP.HLRAlgo import HLRAlgo_Projector
-    from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
     from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED, TopAbs_WIRE
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopoDS import TopoDS
@@ -587,16 +683,11 @@ def _project_with_ocp_hlr(
             gp_Dir(float(n_ax[0]), float(n_ax[1]), float(n_ax[2])),
             gp_Dir(float(u_ax[0]), float(u_ax[1]), float(u_ax[2])),
         )
-        algo = HLRBRep_Algo()
-        algo.Add(active_shape)
-        algo.Projector(HLRAlgo_Projector(axes))
-        algo.Update()
-        algo.Hide()
-        hlr_res = HLRBRep_HLRToShape(algo)
+        visible, hidden, retry = _exact_hlr_compounds(active_shape, axes, vkey, include_tangent=True)
 
         compound_groups = (
-            ("visible", layers["visible"], (hlr_res.VCompound(), hlr_res.OutLineVCompound(), hlr_res.Rg1LineVCompound())),
-            ("hidden", layers["hidden"], (hlr_res.HCompound(), hlr_res.OutLineHCompound(), hlr_res.Rg1LineHCompound())),
+            ("visible", layers["visible"], visible),
+            ("hidden", layers["hidden"], hidden),
         )
         visible_full_circles: set[tuple[int, int, int]] = set()
         visible_lines_set: set[tuple[int, int, int, int]] = set()
@@ -621,30 +712,20 @@ def _project_with_ocp_hlr(
                         rad = float(circ.Radius())
                         if rad > 1e-6:
                             bkey = (int(round(cx * 1e4)), int(round(cy * 1e4)), int(round(rad * 1e4)))
-                            if abs((l_p - f_p) - math.tau) <= 1e-6:
-                                circle_buckets[bkey].append((cx, cy, rad, 0.0, 360.0))
-                            else:
-                                p_s = ca.Value(f_p)
-                                p_e = ca.Value(l_p)
-                                p_m = ca.Value(0.5 * (f_p + l_p))
-                                a_s = math.degrees(math.atan2(p_s.Y() - cy, p_s.X() - cx)) % 360.0
-                                a_e = math.degrees(math.atan2(p_e.Y() - cy, p_e.X() - cx)) % 360.0
-                                a_m = math.degrees(math.atan2(p_m.Y() - cy, p_m.X() - cx)) % 360.0
-                                ccw_se = (a_e - a_s) % 360.0
-                                ccw_sm = (a_m - a_s) % 360.0
-                                if ccw_sm > ccw_se + 1e-3:
-                                    a_s, a_e = a_e, a_s
-                                circle_buckets[bkey].append((cx, cy, rad, a_s, a_e))
+                            a_s, a_e = _projected_circle_interval_deg(ca, circ, f_p, l_p)
+                            circle_buckets[bkey].append((cx, cy, rad, a_s, a_e))
                     else:
                         other_edges.append(edge)
                     eexp.Next()
 
-            # Emit coalesced native `CIRCLE` & `ARC` entities with `< 1e-12 mm` analytic precision
+            # Bound the physical gap bridged at a seam even on large-radius profiles.
             for items in circle_buckets.values():
                 cx_avg = sum(it[0] for it in items) / len(items)
                 cy_avg = sum(it[1] for it in items) / len(items)
                 r_avg = sum(it[2] for it in items) / len(items)
-                merged_ivs = _merge_angular_intervals_deg([(it[3], it[4]) for it in items])
+                merged_ivs = _merge_angular_intervals_deg(
+                    [(it[3], it[4]) for it in items], tol_deg=min(1e-2, math.degrees(1e-6 / r_avg))
+                )
                 for a0, a1 in merged_ivs:
                     if a0 == 0.0 and a1 == 360.0:
                         ck_full = (int(round(cx_avg * 1e3)), int(round(cy_avg * 1e3)), int(round(r_avg * 1e3)))
@@ -845,6 +926,8 @@ def _project_with_ocp_hlr(
             "section_hatches": hatches_meta,
             "_entities": ents_this_view,
         }
+        if retry is not None:
+            view_reports[vkey]["hlr_retry"] = retry
 
     return view_reports, section_applied
 
@@ -1224,7 +1307,9 @@ def _extract_analytic_step_fallback_mesh(step_path: Path | str) -> Any:
 
     if not tris_out:
         raise ValueError(f"could not synthesize fallback mesh from analytic STEP '{p_step.name}'")
-    return _weld_triangles_to_mesh(np.asarray(tris_out, dtype=np.float64))
+    from .step_integrity import analytic_fallback_scale_mm
+
+    return _weld_triangles_to_mesh(np.asarray(tris_out, dtype=np.float64) * analytic_fallback_scale_mm(p_step))
 
 
 def _load_fallback_mesh(step_or_shape: Any) -> Any:
@@ -1235,12 +1320,7 @@ def _load_fallback_mesh(step_or_shape: Any) -> Any:
         return step_or_shape
     if isinstance(step_or_shape, (str, Path)):
         p = Path(step_or_shape).expanduser().resolve(strict=True)
-        try:
-            return load_3d_mesh_from_file(p)
-        except Exception:
-            if p.suffix.lower() in {".step", ".stp"}:
-                return _extract_analytic_step_fallback_mesh(p)
-            raise
+        return load_3d_mesh_from_file(p)
     raise TypeError(f"cannot project {type(step_or_shape).__name__} when OCP is unavailable")
 
 
@@ -1641,47 +1721,163 @@ def _layout_projected_views_first_angle(view_reports: dict[str, dict[str, Any]])
             rep["bbox_mm"] = [0.0, 0.0, 0.0, 0.0]
 
 
+def _mesh_half_front(doc, mesh, y_plane: float, hatch_pattern: str) -> dict[str, Any]:
+    """Emit the regular right half-section in the model frame used by analytic HLR."""
+    from .hlr_projector import slice_mesh_section_front
+
+    entities = slice_mesh_section_front(mesh, source_id="step", y_plane=y_plane, half_section=True)
+    xmin, _, zmin, *_ = mesh.actual_bbox_mm()
+    layers = _ensure_dxf_projection_layers(doc, "FRONT")
+    doc.layers.add("FRONT_CENTER", linetype="CENTER", lineweight=18, color=4)
+    layer_map = {"OUTLINE": layers["visible"], "HIDDEN": layers["hidden"], "CENTER": "FRONT_CENTER"}
+    msp = doc.modelspace()
+    drawn, hatches, circles = [], [], []
+    counts: dict[str, int] = defaultdict(int)
+    pattern = _normalize_hatch_pattern_name(hatch_pattern)
+
+    def world(point):
+        return point[0] + xmin, point[1] + zmin
+
+    for item in entities:
+        if item.kind == "hatch":
+            ent = msp.add_hatch(dxfattribs={"layer": layers["hatch"]})
+            ent.set_pattern_fill(pattern, scale=1.0)
+            ent.paths.add_polyline_path([world(p) for p in item.boundary], is_closed=True,
+                                        flags=ezdxf.const.BOUNDARY_PATH_EXTERNAL)
+            hatches.append({
+                "view": "front", "layer": layers["hatch"], "pattern": pattern,
+                "requested_pattern": hatch_pattern, "loop_count": 1,
+                "area_mm2": round(_polygon_area_2d_abs(item.boundary), 4),
+            })
+        elif item.kind == "line":
+            ent = msp.add_line(world(item.start), world(item.end), dxfattribs={"layer": layer_map[item.layer]})
+        elif item.kind == "circular" and item.sweep == 360:
+            center = list(world(item.center))
+            layer = layer_map[item.layer]
+            ent = msp.add_circle(center, item.radius, dxfattribs={"layer": layer})
+            circles.append({"center": center, "local_center": center, "radius": item.radius,
+                            "layer": layer, "visibility": "hidden" if item.layer == "HIDDEN" else "visible"})
+        else:
+            raise ValueError(f"unsupported half-section entity: {item.kind}")
+        counts[ent.dxftype()] += 1
+        drawn.append(ent)
+    return {
+        "visible_count": sum(e.layer == "OUTLINE" for e in entities),
+        "hidden_count": sum(e.layer == "HIDDEN" for e in entities),
+        "section_hatch_count": len(hatches), "entity_counts_by_type": dict(counts),
+        "circles": circles, "arcs": [], "ellipses": [], "section_hatches": hatches, "_entities": drawn,
+    }
+
+
 def project_step_analytic_views(
     step_or_shape: Path | str | Any,
     *,
     views: Sequence[str] = ("front", "top", "right"),
     section_plane: Mapping[str, Any] | Sequence[Any] | float | None = None,
+    section_mode: str = "none",
+    y_plane: float | None = None,
+    scale: str = "auto",
+    sheet_size: str | None = None,
+    project_name: str | None = None,
+    drawing_number: str | None = None,
     output_dxf_path: Path | str | None = None,
     chord_tolerance_mm: float = 0.02,
     hatch_pattern: str = "ANSI31",
+    reference_step_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Project a 3D STEP/B-Rep solid into multi-view native DXF curves (`CIRCLE`/`ARC`/`ELLIPSE`/`LINE`/`SPLINE`) + section `HATCH`."""
     if not math.isfinite(float(chord_tolerance_mm)) or float(chord_tolerance_mm) <= 0.0:
         raise ValueError("chord_tolerance_mm must be a positive finite number")
-    views_norm: list[str] = []
-    for v in views:
-        if str(v).strip():
-            vn = _normalize_view_key(str(v))
-            if vn not in views_norm:
-                views_norm.append(vn)
-    if not views_norm:
-        raise ValueError("views must contain at least one view name")
-    for vk in views_norm:
-        _view_orthonormal_basis(vk)
+    if scale not in {"auto", "1:1"} or sheet_size not in {None, "A3"}:
+        raise ValueError("Analytic DXF is 1:1 model space only. Use project-hlr for sheet size or scale.")
+    if section_plane is not None and (section_mode != "none" or y_plane is not None):
+        raise ValueError("section_plane cannot be combined with section_mode or y_plane")
+    ordered, section_mode, y_plane = normalize_projection_options(views, section_mode, y_plane)
+    if isinstance(step_or_shape, (str, Path)) and Path(step_or_shape).suffix.lower() in {".catpart", ".catproduct"}:
+        from .catia_input import resolve_catia_source
 
+        stage_parent = Path(output_dxf_path).parent if output_dxf_path is not None else None
+        with resolve_catia_source(
+            Path(step_or_shape), reference_step_path=reference_step_path, stage_parent=stage_parent,
+        ) as (step_path, source_info):
+            result = project_step_analytic_views(
+                step_path, views=ordered, section_plane=section_plane, section_mode=section_mode,
+                y_plane=y_plane, scale=scale, sheet_size=sheet_size, project_name=project_name,
+                drawing_number=drawing_number, output_dxf_path=output_dxf_path,
+                chord_tolerance_mm=chord_tolerance_mm, hatch_pattern=hatch_pattern,
+            )
+            result["source_import"] = source_info
+            if source_info.get("review_required"):
+                result["status"] = "partial"
+                result.setdefault("warnings", []).extend(source_info.get("warnings", []))
+            return result
+    if reference_step_path is not None:
+        raise ValueError("reference_step_path requires a native CATPart")
+    views_norm = list(ordered)
     sec_spec = _parse_section_plane_spec(section_plane, views_norm)
     doc = ezdxf.new("R2010", units=ezdxf.units.MM)
     doc.header["$INSUNITS"] = 4
+    for key, value in (("PROJECT_NAME", project_name), ("DRAWING_NUMBER", drawing_number)):
+        if value:
+            doc.ezdxf_metadata()[key] = value
 
     ocp_ok = _is_analytic_hlr_ocp_available()
-    if ocp_ok:
-        shape = _shape_from_step_or_mesh_ocp(step_or_shape)
+    half = section_mode == "half"
+    other_views = [v for v in views_norm if not (half and v == "front")]
+    mesh_fb = _load_fallback_mesh(step_or_shape) if half or not ocp_ok else None
+    shape = _shape_from_step_or_mesh_ocp(step_or_shape) if ocp_ok and other_views else None
+    if section_mode != "none":
+        if mesh_fb is not None:
+            bounds = mesh_fb.actual_bbox_mm()
+        else:
+            from OCP.Bnd import Bnd_Box
+            from OCP.BRepBndLib import BRepBndLib
+
+            box = Bnd_Box()
+            BRepBndLib.AddOptimal_s(shape, box, False, False)
+            bounds = box.Get()
+        ymin, ymax = float(bounds[1]), float(bounds[4])
+        if y_plane is None:
+            y_plane = (ymin + ymax) * 0.5
+        if not ymin < y_plane < ymax:
+            raise ValueError(f"y_plane={y_plane:g} mm must be inside the model Y range ({ymin:g}, {ymax:g})")
+        if not half:
+            sec_spec = _parse_section_plane_spec(y_plane, views_norm)
+
+    if shape is not None:
         view_reports, sec_applied = _project_with_ocp_hlr(
-            doc, shape, views_norm, sec_spec, float(chord_tolerance_mm), hatch_pattern
+            doc, shape, other_views, sec_spec, float(chord_tolerance_mm), hatch_pattern
         )
         engine_name = "ocp_hlr"
     else:
-        mesh_fb = _load_fallback_mesh(step_or_shape)
         view_reports, sec_applied = _project_with_mesh_fallback(
-            doc, mesh_fb, views_norm, sec_spec, hatch_pattern
+            doc, mesh_fb, other_views, sec_spec, hatch_pattern
         )
         engine_name = "mesh_fallback"
 
+    view_engines = dict.fromkeys(other_views, engine_name)
+    if half:
+        view_reports["front"] = _mesh_half_front(doc, mesh_fb, y_plane, hatch_pattern)
+        view_reports = {v: view_reports[v] for v in views_norm}
+        view_engines["front"] = "mesh_fallback"
+        if shape is not None:
+            engine_name = "mixed"
+    if section_mode != "none":
+        sec_applied = bool(view_reports["front"]["section_hatch_count"])
+        if not sec_applied:
+            raise ValueError(f"No solid section produced at y_plane={y_plane:g} mm (剖切面未生成有效剖面)")
+    for view in views_norm:
+        report = view_reports.get(view)
+        if not report or not report["visible_count"] or not report["_entities"]:
+            raise ValueError(f"Projection produced no visible geometry for the {view} view")
+    warnings = []
+    if sheet_size == "A3":
+        # Older clients send the default A3 unconditionally, including model-space commands.
+        warnings.append("解析投影仅生成 1:1 模型空间 DXF，不含 A3 图框。需要图框时请选择 project-hlr。")
+    if engine_name == "mesh_fallback":
+        warnings.append("当前视图采用三角网格近似，弦差参数不代表网格视图的尺寸精度。")
+    elif half:
+        warnings.append("半剖主视图采用三角网格近似，其他视图采用解析投影。")
     _layout_projected_views_first_angle(view_reports)
 
     all_msp_ents = list(doc.modelspace())
@@ -1699,19 +1895,10 @@ def project_step_analytic_views(
 
     out_path_str: str | None = None
     if output_dxf_path is not None:
-        out_p = Path(output_dxf_path).expanduser().resolve()
+        out_p = Path(output_dxf_path).expanduser()
         if out_p.suffix.lower() != ".dxf":
             raise ValueError(f"output_dxf_path must have .dxf suffix, got {out_p.name!r}")
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix=".analytic-hlr-", dir=out_p.parent) as td:
-            staged = Path(td) / "analytic_views.dxf"
-            doc.saveas(staged)
-            reopened = ezdxf.readfile(staged)
-            re_audit = reopened.audit()
-            if len(re_audit.errors) > 0:
-                raise RuntimeError(f"saved analytic HLR DXF failed audit with {len(re_audit.errors)} error(s)")
-            staged.replace(out_p)
-        out_path_str = str(out_p)
+        out_path_str = str(publish_projection_dxf(doc, out_p))
 
     # Strip internal `_entities` / `_entity` handles before returning JSON-serializable report
     entity_summary: dict[str, int] = defaultdict(int)
@@ -1734,6 +1921,16 @@ def project_step_analytic_views(
         "status": "passed",
         "engine": engine_name,
         "ocp_available": ocp_ok,
+        "view_engines": view_engines,
+        "view_order": views_norm,
+        "scale": "1:1",
+        "output_kind": "model_space",
+        "sheet_size": None,
+        "project_name": project_name,
+        "drawing_number": drawing_number,
+        "section_mode": "custom" if section_plane is not None else section_mode,
+        "y_plane_mm": y_plane,
+        "warnings": warnings,
         "projection": "first-angle",
         "units": "mm",
         "section_applied": sec_applied,

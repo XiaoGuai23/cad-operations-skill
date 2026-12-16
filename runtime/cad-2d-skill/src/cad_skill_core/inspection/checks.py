@@ -25,6 +25,7 @@ from cad_skill_core.layout.annotations import (
 )
 from cad_skill_core.layout.material_binding import resolve_material_handles
 from cad_skill_core.layout.models import AnnotationLayout, Bounds, GeometryBounds, LayoutPlan
+from cad_skill_core.layout.plan import is_external_assembly_bom
 from cad_skill_core.schema.models import DrawingSpec
 from cad_skill_core.standards.profile import DrawingStandard
 
@@ -598,15 +599,25 @@ def _assembly_issues(
                 False,
             )
         ]
+    table_only = is_external_assembly_bom(spec)
+    expected_balloon_ids: set[str] = set()
     for item_no, item, quantity in expected_rows:
         expectations = {
             f"parts-{item_no}-item": ("TEXT", str(item_no)),
             f"parts-{item_no}-description": ("TEXT", item),
             f"parts-{item_no}-qty": ("TEXT", str(quantity)),
-            f"balloon-{item_no}-circle": ("CIRCLE", None),
-            f"balloon-{item_no}-text": ("TEXT", str(item_no)),
-            f"balloon-{item_no}-leader": ("LEADER", None),
         }
+        if table_only:
+            material = spec.parts_list[item_no - 1].material or ("—" if spec.sheet.title_block_language == "zh" else "-")
+            expectations[f"parts-{item_no}-material"] = ("TEXT", material)
+        else:
+            balloons = {
+                f"balloon-{item_no}-circle": ("CIRCLE", None),
+                f"balloon-{item_no}-text": ("TEXT", str(item_no)),
+                f"balloon-{item_no}-leader": ("LEADER", None),
+            }
+            expected_balloon_ids.update(balloons)
+            expectations.update(balloons)
         for annotation_id, (entity_type, text) in expectations.items():
             measured = annotation_entities.get(annotation_id)
             matches = measured is not None and measured.entity.dxftype() == entity_type
@@ -618,11 +629,6 @@ def _assembly_issues(
                     bad_handles.add(measured.handle)
                 else:
                     bad_handles.update(_annotation_handles(plan, annotation_id))
-    expected_balloon_ids = {
-        f"balloon-{item_no}-{suffix}"
-        for item_no, _, _ in expected_rows
-        for suffix in ("circle", "text", "leader")
-    }
     for annotation_id, measured in annotation_entities.items():
         if annotation_id.startswith("balloon-") and annotation_id not in expected_balloon_ids:
             inconsistent = True

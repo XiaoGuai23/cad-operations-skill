@@ -113,8 +113,10 @@ from .registry import (
     ValidateSpecArgs,
     VerifyRoundTripArgs,
     call_mcp_tool,
+    collect_projection_artifacts,
     list_mcp_tools,
     load_drawing_process,
+    validate_catia_step_options,
 )
 from .sandbox import MCPSandboxError, MCPWorkspaceSandbox, _SAFE_FILENAME_RE
 from .security import DXFBombError, install_security_middlewares
@@ -154,6 +156,7 @@ _MEDIA_TYPES = {
     ".glb": "model/gltf-binary",
     ".scr": "text/plain; charset=utf-8",
     ".json": "application/json",
+    ".csv": "text/csv; charset=utf-8",
     ".md": "text/markdown; charset=utf-8",
     ".yaml": "application/x-yaml",
     ".gif": "image/gif",
@@ -180,6 +183,8 @@ _ALLOWED_UPLOAD_EXTS = frozenset(
         ".ctb",
         ".step",
         ".stp",
+        ".catpart",
+        ".catproduct",
         ".iges",
         ".igs",
         ".stl",
@@ -187,7 +192,7 @@ _ALLOWED_UPLOAD_EXTS = frozenset(
         ".glb",
     }
 )
-_3D_UPLOAD_EXTS = frozenset({".step", ".stp", ".iges", ".igs", ".stl", ".obj", ".glb"})
+_3D_UPLOAD_EXTS = frozenset({".step", ".stp", ".catpart", ".catproduct", ".iges", ".igs", ".stl", ".obj", ".glb"})
 _MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 _MAX_MCP_BODY_BYTES = 16 * 1024 * 1024
 # Longest base64 text that can decode to <= _MAX_UPLOAD_BYTES (+4 slack for padding quirks).
@@ -474,7 +479,13 @@ class WebProject3DRequest(BaseModel):
 
     input_3d_path: str | None = None
     model_path: str | None = None
-    action: Literal["project_hlr", "read_xcaf_bom", "project_analytic_hlr"] = "project_hlr"
+    action: Literal["project_hlr", "read_xcaf_bom", "inspect_catpart", "project_analytic_hlr", "convert_step"] = "project_hlr"
+    companion_step_path: str | None = None
+    reference_step_path: str | None = None
+    include_planar_fills: bool = Field(default=False, strict=True)
+    component_paths: list[str] = Field(default_factory=list, max_length=256)
+    assembly_stl_mm_path: str | None = None
+    part_stl_mm_paths: list[str] = Field(default_factory=list, max_length=256)
     tool_step_path: str | None = None
     boolean_op: Literal["cut", "fuse", "common"] = "cut"
     views: list[Literal["front", "top", "left", "right", "iso"]] = Field(
@@ -483,6 +494,7 @@ class WebProject3DRequest(BaseModel):
     project_name: str | None = None
     drawing_number: str = "HLR-3D-01"
     section_mode: Literal["none", "full", "half"] = "none"
+    y_plane: float | None = Field(default=None, allow_inf_nan=False, strict=True)
     sheet_size: Literal["A0", "A1", "A2", "A3", "A4"] = "A3"
     scale: str = "auto"
 
@@ -494,6 +506,14 @@ class WebProject3DRequest(BaseModel):
         cleaned = str(chosen).strip()
         self.model_path = cleaned
         self.input_3d_path = cleaned
+        validate_catia_step_options(
+            Path(cleaned), self.action, companion_step_path=self.companion_step_path,
+            reference_step_path=self.reference_step_path,
+            include_planar_fills=self.include_planar_fills,
+            component_paths=self.component_paths, assembly_stl_mm_path=self.assembly_stl_mm_path,
+            part_stl_mm_paths=self.part_stl_mm_paths,
+            boolean_requested=self.tool_step_path is not None or "boolean_op" in self.model_fields_set,
+        )
         return self
 
 
@@ -563,7 +583,7 @@ class WebScoreRequest(BaseModel):
     editability_rules_path: str | None = None
     plot_layouts: list[str] | Literal["auto", "all"] = "auto"
     run_native_delivery: bool | None = None
-    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad"
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "opensource"
     ctb_path: str | None = None
     supersede_stale_acceptance: bool = False
 
@@ -585,7 +605,7 @@ class WebAcceptanceRequest(BaseModel):
     editability_rules_path: str | None = None
     plot_layouts: list[str] | Literal["auto", "all"] = "auto"
     run_native_delivery: bool | None = None
-    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "autocad"
+    driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "opensource"
     ctb_path: str | None = None
     supersede_stale_acceptance: bool = False
     visual_gate: bool = False
@@ -1488,7 +1508,10 @@ def create_mcp_http_app(
                 "status": "error",
                 "error": message,
                 "detail": message,
-                "errors": jsonable_encoder(exc.errors()),
+                # Numeric overflow in a rejected coordinate must not make the 422 response invalid JSON.
+                "errors": jsonable_encoder(
+                    exc.errors(), custom_encoder={float: lambda v: v if math.isfinite(v) else str(v)}
+                ),
             },
         )
 
@@ -1588,7 +1611,7 @@ def create_mcp_http_app(
     def get_dwg_converter_status() -> dict[str, Any]:
         from cad_skill_core.cad_drivers.native_ops import probe_dwg_converter_status
 
-        return probe_dwg_converter_status()
+        return probe_dwg_converter_status(libredwg_only=True)
 
     @app.post("/api/v1/drivers/setup-dwg")
     def setup_dwg_converter_endpoint(request: Request) -> JSONResponse:
@@ -1784,6 +1807,7 @@ def create_mcp_http_app(
                     sandbox.uploads_root,
                     output_stem=ascii_stem,
                     work_dir=conv_work,
+                    allow_dxf_passthrough=True,
                 )
             except ValueError as exc:
                 dest.unlink(missing_ok=True)
@@ -2249,27 +2273,18 @@ def create_mcp_http_app(
     @app.post("/api/v1/tasks/project-3d")
     def post_project_3d(req: WebProject3DRequest) -> JSONResponse:
         target_model_raw = str(req.model_path or req.input_3d_path or "")
-        if req.action in {"read_xcaf_bom", "project_analytic_hlr"}:
+        if req.action in {"read_xcaf_bom", "inspect_catpart", "project_analytic_hlr", "convert_step"}:
             try:
                 sandbox.enforce_http_policy(
                     "cad_project_external_3d",
-                    mutating=(req.action != "read_xcaf_bom"),
+                    mutating=(req.action not in {"read_xcaf_bom", "inspect_catpart"}),
                 )
             except MCPSandboxError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
-            mcp_proj_args: dict[str, Any] = {
-                "model_path": target_model_raw,
-                "action": req.action,
-                "boolean_op": req.boolean_op,
-                "views": req.views,
-                "project_name": req.project_name,
-                "drawing_number": req.drawing_number,
-                "section_mode": req.section_mode,
-                "sheet_size": req.sheet_size,
-                "scale": req.scale,
-            }
-            if req.tool_step_path is not None:
-                mcp_proj_args["tool_step_path"] = req.tool_step_path
+            # Preserve the distinction between an explicit boolean operation
+            # or sheet size and the defaults of the shared request model.
+            mcp_proj_args = req.model_dump(exclude={"input_3d_path"}, exclude_unset=True)
+            mcp_proj_args["model_path"] = target_model_raw
             res_3d = call_mcp_tool(
                 sandbox,
                 "cad_project_external_3d",
@@ -2286,10 +2301,14 @@ def create_mcp_http_app(
         except MCPSandboxError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         from cad_skill_core.modeling3d.hlr_projector import project_external_3d_file_to_2d
-        from cad_skill_core.revision.common import sha256_file
 
         try:
             src_3d = sandbox.resolve_readable_file(target_model_raw)
+            source_options = {}
+            if req.companion_step_path is not None:
+                source_options["companion_step_path"] = sandbox.resolve_readable_file(req.companion_step_path)
+            if req.reference_step_path is not None:
+                source_options["reference_step_path"] = sandbox.resolve_readable_file(req.reference_step_path)
             tool_3d = sandbox.resolve_readable_file(req.tool_step_path) if req.tool_step_path else None
         except MCPSandboxError as exc:
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
@@ -2301,7 +2320,9 @@ def create_mcp_http_app(
         try:
             if tool_3d is not None:
                 from cad_skill_core.modeling3d.step_brep import boolean_step
+                from cad_skill_core.modeling3d.step_hlr import validate_step_operands
 
+                validate_step_operands(src_3d, tool_3d)
                 bool_out = task_dir / "boolean_result.step"
                 bool_info = boolean_step(src_3d, tool_3d, req.boolean_op, bool_out)
                 active_src_3d = bool_out
@@ -2312,13 +2333,23 @@ def create_mcp_http_app(
                 drawing_number=req.drawing_number,
                 views=tuple(req.views),
                 section_mode=req.section_mode,
+                y_plane=req.y_plane,
                 sheet_size=req.sheet_size,
                 scale=req.scale,
+                **source_options,
             )
         except Exception as exc:
             shutil.rmtree(task_dir, ignore_errors=True)
             return JSONResponse(status_code=422, content={"status": "failed", "detail": str(exc)})
 
+        if (res.get("status") == "failed" or res.get("task_status") == "failed"
+                or not res.get("dxf_path") or not Path(res["dxf_path"]).is_file()):
+            detail = res.get("detail") or res.get("error") or "投影未生成有效的 DXF，请检查图幅、比例和模型。"
+            return JSONResponse(status_code=422, content={**res, "status": "failed", "detail": detail})
+        try:
+            arts = collect_projection_artifacts(sandbox, task_id, res, include_boolean=bool_info is not None)
+        except MCPSandboxError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         dxf_p = Path(res["dxf_path"])
         xref_roots = (sandbox.workspace_root, *sandbox.allowed_read_roots)
         scene = (
@@ -2330,14 +2361,6 @@ def create_mcp_http_app(
             if dxf_p.is_file()
             else None
         )
-        arts = []
-        for key_p in ("dxf_path", "svg_path", "png_path"):
-            fp = Path(res[key_p])
-            if fp.is_file():
-                arts.append({"name": fp.name, "path": str(fp), "size": fp.stat().st_size, "sha256": sha256_file(fp)})
-        if bool_info is not None and (task_dir / "boolean_result.step").is_file():
-            bfp = task_dir / "boolean_result.step"
-            arts.append({"name": bfp.name, "path": str(bfp), "size": bfp.stat().st_size, "sha256": sha256_file(bfp)})
         payload = _attach_download_urls(
             {**res, "task_id": task_id, "boolean_step": bool_info, "scene": scene, "artifacts": arts}
         )
@@ -2351,6 +2374,7 @@ def create_mcp_http_app(
         except MCPSandboxError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         from cad_skill_core.modeling3d.step_brep import boolean_step
+        from cad_skill_core.modeling3d.step_hlr import validate_step_operands
         from cad_skill_core.revision.common import sha256_file
 
         try:
@@ -2365,6 +2389,7 @@ def create_mcp_http_app(
         task_id, task_dir = sandbox.allocate_task_dir("bool3d")
         out_step = task_dir / "output" / safe_out
         try:
+            validate_step_operands(base_p, tool_p)
             res = boolean_step(base_p, tool_p, req.operation, out_step)
         except Exception as exc:
             shutil.rmtree(task_dir, ignore_errors=True)
@@ -3584,7 +3609,7 @@ def create_mcp_http_app(
 
     @app.post("/api/v1/tasks/score")
     def web_score_drawing(req: WebScoreRequest) -> JSONResponse:
-        res = call_mcp_tool(sandbox, "cad_score_drawing", req.model_dump())
+        res = call_mcp_tool(sandbox, "cad_score_drawing", req.model_dump(exclude_unset=True))
         structured = res["structuredContent"]
         if res["isError"] and "unified_acceptance" not in structured:
             return JSONResponse(
@@ -3598,6 +3623,7 @@ def create_mcp_http_app(
     @app.post("/api/v1/tasks/acceptance")
     def web_unified_acceptance(req: WebAcceptanceRequest) -> JSONResponse:
         eff_box = req.authorized_box if req.authorized_box is not None else req.authorized_region_box
+        driver_override = req.model_dump(include={"driver_preference"}, exclude_unset=True)
         if req.visual_gate or req.emit_redline_diag or req.merkle_manifest:
             res_acc = call_mcp_tool(
                 sandbox,
@@ -3617,7 +3643,7 @@ def create_mcp_http_app(
                     "editability_rules_path": req.editability_rules_path,
                     "plot_layouts": req.plot_layouts,
                     "run_native_delivery": req.run_native_delivery,
-                    "driver_preference": req.driver_preference,
+                    **driver_override,
                     "ctb_path": req.ctb_path,
                     "visual_gate": req.visual_gate,
                     "emit_redline_diag": req.emit_redline_diag,
@@ -3649,7 +3675,7 @@ def create_mcp_http_app(
                 "editability_rules_path": req.editability_rules_path,
                 "plot_layouts": req.plot_layouts,
                 "run_native_delivery": req.run_native_delivery,
-                "driver_preference": req.driver_preference,
+                **driver_override,
                 "ctb_path": req.ctb_path,
                 "supersede_stale_acceptance": req.supersede_stale_acceptance,
             },

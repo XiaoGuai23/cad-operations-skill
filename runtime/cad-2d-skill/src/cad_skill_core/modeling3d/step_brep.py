@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
 def read_step(source: Path):
+    from .step_integrity import validate_step_placement_axes
+
     try:
         from OCP.STEPControl import STEPControl_Reader
         from OCP.IFSelect import IFSelect_RetDone
@@ -16,6 +19,7 @@ def read_step(source: Path):
 
     if source.suffix.lower() not in {".step", ".stp"} or not source.is_file():
         raise ValueError(f"Expected a .step or .stp input file: {source}")
+    validate_step_placement_axes(source)
     reader = STEPControl_Reader()
     if reader.ReadFile(str(source)) != IFSelect_RetDone:
         raise ValueError(f"OpenCASCADE could not read {source.name}")
@@ -65,11 +69,13 @@ def boolean_step(base: Path, tool: Path, operation: str, output: Path) -> dict:
     """Operate on both STEP operands in their original model coordinates."""
     base = Path(base).expanduser().resolve(strict=True)
     tool = Path(tool).expanduser().resolve(strict=True)
-    output = Path(output).expanduser().resolve()
+    output = Path(output).expanduser().absolute()
     if output.suffix.lower() not in {".step", ".stp"}:
         raise ValueError("boolean-step output must use a .step or .stp extension")
     if output.exists() and (output.samefile(base) or output.samefile(tool)):
         raise ValueError("boolean-step output must be separate from both input files")
+    if os.path.lexists(output):
+        raise ValueError("boolean-step output already exists. Choose a new STEP path.")
     if operation not in {"cut", "fuse", "common"}:
         raise ValueError(f"unsupported boolean operation: {operation}")
 
@@ -106,7 +112,12 @@ def boolean_step(base: Path, tool: Path, operation: str, output: Path) -> dict:
             for before, after in zip(volumes, readback)
         ):
             raise ValueError("STEP readback changed the resulting solids or their volumes")
-        staged.replace(output)
+        # Publish only to the exact new name requested. Do not replace a
+        # previous drawing, including one created during kernel processing.
+        if os.name == "nt":
+            staged.rename(output)
+        else:
+            os.link(staged, output)
     return {
         "status": "passed",
         "backend": "OpenCASCADE",

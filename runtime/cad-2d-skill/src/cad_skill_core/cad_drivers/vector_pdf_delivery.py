@@ -6,7 +6,7 @@ Enables macOS / Linux / headless cloud hosts without commercial Windows AutoCAD 
 2. Render true vector PDFs from DXF (`Model` or multi-viewport `PaperSpace` layouts) via `reportlab`
    with physical millimetre lineweights, `HIDDEN`/`CENTER` dash patterns, and embedded CJK typography.
 3. Execute an honest, deterministic pure-server closed-loop verification (`driver_preference="opensource"`):
-   - DWG conversion & round-trip check when LibreDWG or ODA is installed (or explicit DXF+Vector-PDF scope),
+   - DWG conversion & round-trip check when both LibreDWG tools are installed (or explicit DXF+Vector-PDF scope),
    - Independent dual-engine PDF replot comparison (`reportlab` `.ctb` vector PDF vs `ezdxf` Matplotlib PDF)
      via `compare_pdf_pages_independent`.
 """
@@ -1291,7 +1291,8 @@ def _plot_bounds(scene: dict[str, Any], doc: Any, font_name: str) -> tuple[float
     from math import cos, radians, sin
 
     xmin, ymin, xmax, ymax = scene["bounds_mm"]
-    if scene.get("paper_setup") is not None:
+    setup = scene.get("paper_setup")
+    if setup is not None and "model_sheet_mm_v1" not in setup:
         return xmin, ymin, xmax, ymax
     scale = _reportlab_cap_scale(font_name)
     # ReportLab's built-in Helvetica exposes its cap height as ascent.
@@ -1329,6 +1330,14 @@ def _plot_bounds(scene: dict[str, Any], doc: Any, font_name: str) -> tuple[float
                 px, py = x + c * dx - s * dy, y + s * dx + c * dy
                 xmin, xmax = min(xmin, px), max(xmax, px)
                 ymin, ymax = min(ymin, py), max(ymax, py)
+    if setup is not None:
+        # Generated sheets have an explicit frame inset by 10 mm. Check all
+        # plotted content (including actual text advances) before fixing the page.
+        expected = (10, 10, setup["sheet_width_mm"] - 10, setup["sheet_height_mm"] - 10)
+        if scene.get("preview_truncated") or not all(
+            abs(value - edge) <= 0.1 for value, edge in zip((xmin, ymin, xmax, ymax), expected)
+        ):
+            raise ValueError("Drawing bounds conflict with the generated model sheet")
     return xmin, ymin, xmax, ymax
 
 
@@ -2132,7 +2141,7 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
     }
     scene_out = {
         "active_layout": "Model",
-        "paper_setup": None,
+        "paper_setup": resolve_layout_paper_setup_mm(doc_obj, "Model"),
         "layers": list(layer_defs.values()),
         "primitives": primitives,
         "bounds_mm": prim_b,
@@ -4069,7 +4078,18 @@ def _export_dxf_matplotlib_pdf(
                             if ln not in doc_obj.layouts:
                                 raise ValueError(f"Layout {ln!r} missing from DXF {dxf_path.name}")
                             target_layout = doc_obj.layouts.get(ln)
-                            ps_setup = resolve_layout_paper_setup_mm(doc_obj, ln)
+                            pm_hit = meta_by_layout.get(ln)
+                            source_setup = (pm_hit or {}).get("paper_setup") or {}
+                            ps_setup = resolve_layout_paper_setup_mm(
+                                doc_obj, ln, source_model_sheet=source_setup.get("model_sheet_mm_v1")
+                            )
+                            if ps_setup is not None and "model_sheet_mm_v1" in ps_setup:
+                                # Recheck the readback geometry even if conversion lost the marker.
+                                ind_sc = extract_dxf_vector_scene(
+                                    dxf_path, layout_name=ln, plot_only=True, doc=doc_obj, include_entity_meta=False
+                                )
+                                ind_sc = _supplement_scene_with_solid_hatches(doc_obj, ln, ind_sc)
+                                _plot_bounds({**ind_sc, "paper_setup": ps_setup}, doc_obj, _ensure_cjk_pdf_font())
                             eff_coord_to_mm = 1.0
                             if ps_setup is not None:
                                 span_w = float(ps_setup["sheet_width_mm"])
@@ -4081,7 +4101,6 @@ def _export_dxf_matplotlib_pdf(
                                 xlim = (x0_ps, x1_ps)
                                 ylim = (y0_ps, y1_ps)
                             else:
-                                pm_hit = meta_by_layout.get(ln)
                                 if pm_hit is not None and isinstance(pm_hit.get("bounds_mm"), (list, tuple)) and len(pm_hit["bounds_mm"]) == 4:
                                     xmin, ymin, xmax, ymax = [float(v) for v in pm_hit["bounds_mm"]]
                                 else:
@@ -4308,9 +4327,9 @@ def _run_opensource_vector_delivery_verification_impl(
         work_dir = Path(tempfile.mkdtemp(prefix="run-", dir=work_dir))
     layouts = _resolve_opensource_plot_layouts(src, plot_layouts, layout_name, doc=src_doc)
 
-    # 1. Open-source DWG round-trip (LibreDWG / ODA) first so independent PDF replot can render reopened DWG
-    dwg_status = probe_dwg_converter_status(prefer_libredwg=True)
-    dwg_attempted = bool(dwg_status.get("export_ready"))
+    # 1. Keep both sides of the DWG round trip on the same open-source toolchain.
+    dwg_status = probe_dwg_converter_status(libredwg_only=True)
+    dwg_attempted = bool(dwg_status.get("export_ready") and dwg_status.get("active_driver") == "libredwg")
     delivered_dwg: Path | None = None
     rb_dxf: Path | None = None
     dwg_sha: str | None = None
@@ -4326,7 +4345,7 @@ def _run_opensource_vector_delivery_verification_impl(
     dwg_reopen_error: str | None = None
     dxf_eq_error: str | None = None
     editability_error: str | None = None
-    dwg_driver_id = str(dwg_status.get("active_driver") or "vector-dxf-pdf")
+    dwg_driver_id = "libredwg" if dwg_attempted else "vector-dxf-pdf"
 
     delivered_pdf = work_dir / f"{stem}.pdf"
     replot_pdf = work_dir / f"{stem}.replot.pdf"
@@ -4728,7 +4747,7 @@ def _run_opensource_vector_delivery_verification_impl(
         dxf2dwg_exe = _native_ops_mod._find_libredwg_cli("dxf2dwg") if _is_default_dwg_conv else None
         dwg2dxf_exe = _native_ops_mod._find_libredwg_cli("dwg2dxf") if _is_default_dwg_conv else None
 
-        if _is_default_dwg_conv and dwg_driver_id == "libredwg" and dxf2dwg_exe is not None and dwg2dxf_exe is not None:
+        if _is_default_dwg_conv and dxf2dwg_exe is not None and dwg2dxf_exe is not None:
             dwg_stage_root = work_dir / "dwg"
             reopen_dir = work_dir / "reopen"
             dwg_stage_root.mkdir(parents=True, exist_ok=True)
@@ -5018,92 +5037,18 @@ def _run_opensource_vector_delivery_verification_impl(
                                 "_preverified_eq_rep": eq_rep,
                             }
         elif _is_default_dwg_conv:
-            # Single-pass DWG round-trip for non-LibreDWG drivers (ODA / native CAD)
-            try:
-                with readonly_dxf_parse_scope():
-                    _native_ops_mod._validate_dxf_file(src)
-            except Exception as exc_val:
-                conv_dwg = {
-                    "status": "failed",
-                    "error_code": "invalid-dxf",
-                    "message_zh": f"源 DXF 校验失败：{exc_val}",
-                }
-            else:
-                dwg_stage_root = work_dir / "dwg"
-                dwg_stage_root.mkdir(parents=True, exist_ok=True)
-                with readonly_dxf_parse_scope():
-                    cand_dwg_res = _native_ops_mod._write_dwg_candidate(
-                        src,
-                        dwg_stage_root,
-                        output_stem=stem,
-                        work_dir=dwg_stage_root / "write",
-                    )
-                if cand_dwg_res.get("status") != "succeeded":
-                    conv_dwg = dict(cand_dwg_res)
-                else:
-                    cand_dwg_path = Path(str(cand_dwg_res["dwg_path"])).resolve()
-                    dwg_sha = sha256_file(cand_dwg_path)
-                    with readonly_dxf_parse_scope():
-                        reopen = convert_dwg_to_dxf_verified(
-                            cand_dwg_path, work_dir / "reopen", output_stem="readback"
-                        )
-                    if reopen.get("status") != "succeeded":
-                        err_ro = str(
-                            reopen.get("message_zh")
-                            or reopen.get("error")
-                            or f"DWG->DXF reopen failed ({reopen.get('status')})"
-                        )
-                        conv_dwg = {
-                            "status": "failed",
-                            "error_code": "verification-failed",
-                            "message_zh": f"导出 DWG 的回读或图纸一致性校验失败：{err_ro}",
-                        }
-                    else:
-                        rb_dxf = Path(str(reopen["dxf_path"])).resolve()
-                        rb_sha = sha256_file(rb_dxf)
-                        rb_doc = _private_drawing(rb_dxf)
-                        with readonly_dxf_parse_scope():
-                            eq_rep = verify_dxf_structural_equivalence(
-                                src,
-                                rb_dxf,
-                                compare_edit_geometry=True,
-                                before_doc=src_doc,
-                                after_doc=rb_doc,
-                            )
-                        if eq_rep.status != "passed":
-                            layer_state_check = _rt_mod._layer_state_check(eq_rep)
-                            edit_geometry_check = _rt_mod._edit_geometry_check(eq_rep)
-                            err_details = [
-                                f"{issue.code} ({issue.message})"
-                                for issue in eq_rep.issues
-                                if issue.severity == "error"
-                            ]
-                            conv_dwg = {
-                                "status": "failed",
-                                "error_code": "verification-failed",
-                                "message_zh": f"导出 DWG 的回读或图纸一致性校验失败：{'; '.join(err_details)}",
-                            }
-                            rb_dxf = None
-                            rb_doc = None
-                        else:
-                            _check_delivery_file(cand_dwg_path, dwg_sha)
-                            _check_delivery_file(rb_dxf, rb_sha)
-                            _check_delivery_file(src, src_sha)
-                            published_dwg = _native_ops_mod._publish_output_safe(
-                                cand_dwg_path, out_root / f"{stem}.dwg", expected_sha256=dwg_sha
-                            )
-                            conv_dwg = {
-                                **cand_dwg_res,
-                                "dwg_path": str(published_dwg),
-                                "roundtrip_verified": True,
-                                "_preverified_rb_dxf": rb_dxf,
-                                "_preverified_rb_doc": rb_doc,
-                                "_preverified_eq_rep": eq_rep,
-                            }
+            # The pair disappeared after the probe. Keep the PDF, without trying
+            # a different writer or launching a CAD console to create a DWG.
+            dwg_attempted = False
+            editability_pending = True
+            dwg_driver_id = "vector-dxf-pdf"
+            conv_dwg = {"status": "unavailable", "error_code": "not-installed"}
         else:
             with readonly_dxf_parse_scope():
                 conv_dwg = dict(
-                    convert_dxf_to_dwg_verified(src, out_root, output_stem=stem, work_dir=work_dir / "dwg")
+                    convert_dxf_to_dwg_verified(
+                        src, out_root, output_stem=stem, work_dir=work_dir / "dwg", libredwg_only=True,
+                    )
                 )
 
         if conv_dwg.get("status") == "succeeded":
@@ -5117,7 +5062,7 @@ def _run_opensource_vector_delivery_verification_impl(
             else:
                 with readonly_dxf_parse_scope():
                     reopen = convert_dwg_to_dxf_verified(
-                        delivered_dwg, work_dir / "reopen", output_stem="readback"
+                        delivered_dwg, work_dir / "reopen", output_stem="readback", libredwg_only=True,
                     )
             if reopen.get("status") == "succeeded":
                 if "_preverified_eq_rep" not in conv_dwg:
@@ -5274,11 +5219,11 @@ def _run_opensource_vector_delivery_verification_impl(
             "readback_dxf_sha256": rb_sha if rb_dxf is not None else None,
             "status": "passed" if dwg_reopen_ok else ("failed" if dwg_attempted else "pending_confirmation"),
             "summary": (
-                "LibreDWG/ODA DWG reopened and passed DXF audit"
+                "LibreDWG reopened the DWG and the DXF audit passed"
                 if dwg_reopen_ok
                 else (dwg_reopen_error or "DWG reopen audit failed")
                 if dwg_attempted
-                else "No DWG binary converter installed; vector PDF verified"
+                else "LibreDWG reader and writer required for DWG verification"
             ),
             "missing_evidence": [] if dwg_reopen_ok else ["dwg_reopen_audit"],
         },

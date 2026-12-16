@@ -210,7 +210,7 @@ def run_3d_task(
         },
         "sheet_2d": sheet_2d_summary,
         "native_cad": native_cad_summary,
-        "capabilities": probe_3d_capabilities(),
+        "capabilities": probe_3d_capabilities(skip_native=not run_native_cad),
         "artifacts": artifacts,
         "iso_png_path": iso_png_path,
     }

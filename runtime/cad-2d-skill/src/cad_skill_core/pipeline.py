@@ -45,7 +45,7 @@ from cad_skill_core.fonts import (
 from cad_skill_core.inspection import GenerationContext, run_repair_loop
 from cad_skill_core.inspection.tolerance_and_dfm import audit_mechanical_dfm
 from cad_skill_core.layout.material_binding import resolve_material_handles
-from cad_skill_core.layout.plan import format_spec_dimension_label
+from cad_skill_core.layout.plan import format_spec_dimension_label, is_external_assembly_bom
 from cad_skill_core.schema.io import load_spec
 from cad_skill_core.schema.models import DrawingSpec
 from cad_skill_core.standards.profile import load_standard, resolve_standard_profile_path
@@ -102,6 +102,7 @@ class PipelineResult:
     outputs: tuple[Path, ...]
     audit_path: Path
     enterprise_compliance_report: Mapping[str, object] | None = None
+    published_sheet_scale: str | None = None
 
     @property
     def passed(self) -> bool:
@@ -679,6 +680,16 @@ def _run_staged_pipeline(
             view_by_handle=view_by_handle or None,
             ignore_concentric_steps=ignore_conc,
         )
+        # Co-projected outlines may belong to different faces or depths.
+        # Keep every DFM finding, but scope what a 2D measurement can prove.
+        dfm_prefix = ""
+        if repair.spec.geometry.parameters.get("projected_from_3d_file"):
+            dfm_prefix = "二维投影待复核。"
+            dfm_audit["basis"] = "projected_2d_screening"
+            dfm_audit["geometry_3d_verified"] = False
+            dfm_audit["scope_note"] = (
+                "以下为二维投影筛查。不同深度的轮廓可能重合，孔边距和壁厚须在三维实体中复核。"
+            )
         for d_issue in dfm_audit.get("issues", []):  # type: ignore[union-attr]
             if isinstance(d_issue, Mapping):
                 issues.append(
@@ -686,7 +697,7 @@ def _run_staged_pipeline(
                         "code": str(d_issue.get("code", "DFM_WARNING")),
                         "severity": "warning",
                         "category": "dfm",
-                        "message": str(d_issue.get("message_zh") or d_issue.get("code", "DFM warning")),
+                        "message": dfm_prefix + str(d_issue.get("message_zh") or d_issue.get("code", "DFM warning")),
                         "entity_handles": [str(h) for h in (d_issue.get("handles") or [])],
                         "repairable": False,
                     }
@@ -806,6 +817,7 @@ def _run_staged_pipeline(
         published,
         destinations["audit.json"],
         enterprise_compliance_report=enterprise_compliance_report,
+        published_sheet_scale=repair.spec.sheet.scale if core_passed else None,
     )
 
 
@@ -912,15 +924,16 @@ def _resolve_fonts(
     *,
     extra_text: str = "",
 ) -> Mapping[str, ResolvedFont]:
-    from .cad_drivers.registry import discover_installed_cad_font_roots
-
     autocad_roots: list[Path] = []
     if options.autocad_path is not None:
         root = options.autocad_path.parent if options.autocad_path.suffix else options.autocad_path
         autocad_roots.append(root / "Fonts")
-    for extra_fonts in discover_installed_cad_font_roots():
-        if extra_fonts not in autocad_roots:
-            autocad_roots.append(extra_fonts)
+    if options.run_autocad:
+        from .cad_drivers.registry import discover_installed_cad_font_roots
+
+        for extra_fonts in discover_installed_cad_font_roots():
+            if extra_fonts not in autocad_roots:
+                autocad_roots.append(extra_fonts)
     windows_root = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
     system_font_roots: list[Path] = [windows_root]
     if os.name != "nt" and "WINDIR" not in os.environ:
@@ -1775,11 +1788,12 @@ def _semantic_inventory(spec: DrawingSpec, plan, dxf_path: Path) -> list[dict[st
             annotation_id=annotation_id,
             source_id=dimension.source_id,
         )
+    table_only = is_external_assembly_bom(spec)
+    columns = [("part_description", "description"), ("part_quantity", "qty")]
+    if table_only:
+        columns.extend([("part_number_on_sheet", "item"), ("part_material", "material")])
     for item_no, part in enumerate(spec.parts_list, start=1):
-        for semantic_kind, suffix in (
-            ("part_description", "description"),
-            ("part_quantity", "qty"),
-        ):
+        for semantic_kind, suffix in columns:
             annotation_id = f"parts-{item_no}-{suffix}"
             annotation = annotations[annotation_id]
             add(
@@ -1790,6 +1804,8 @@ def _semantic_inventory(spec: DrawingSpec, plan, dxf_path: Path) -> list[dict[st
                 source_id=part.source_id,
                 item_no=item_no,
             )
+        if table_only:
+            continue
         balloon_id = f"balloon-{item_no}-text"
         balloon = annotations[balloon_id]
         add(
@@ -2031,6 +2047,8 @@ def _chinese_report(status: str, audit: dict[str, object]) -> str:
     dfm_block = audit.get("dfm_audit")
     if isinstance(dfm_block, Mapping) and dfm_block.get("issues"):
         lines.extend(["", "## 可制造性（DFM）审查", ""])
+        if dfm_block.get("scope_note"):
+            lines.extend([str(dfm_block["scope_note"]), ""])
         for d_item in dfm_block.get("issues", []):
             if isinstance(d_item, Mapping):
                 lines.append(f"- `{d_item.get('code')}`: {d_item.get('message_zh') or d_item.get('code')}")

@@ -1280,6 +1280,54 @@ def _trsf_to_mat4(trsf: Any) -> np.ndarray:
     return mat
 
 
+def _label_entry_key(label: Any) -> str:
+    from OCP.TCollection import TCollection_AsciiString
+    from OCP.TDF import TDF_Tool
+
+    entry = TCollection_AsciiString()
+    TDF_Tool.Entry_s(label, entry)
+    return entry.ToCString()
+
+
+def _ocp_instance_names(reader: Any, shape_tool: Any) -> dict[str, str]:
+    """Map declared STEP occurrence names to their transferred XCAF labels.
+
+    XCAF can replace an all-CJK name with the relationship ID. The actual
+    occurrence still has its decoded name. Neither the ID nor the model's
+    entity index is a unique label key, especially for complex STEP records.
+    """
+    try:
+        from OCP.STEPConstruct import STEPConstruct_Tool
+        from OCP.StepRepr import StepRepr_NextAssemblyUsageOccurrence
+
+        source = reader.Reader()
+        model = source.StepModel()
+        tool = STEPConstruct_Tool(source.WS())
+        labels = reader.GetShapeLabelMap()
+        find = reader.FindInstance_s
+    except (ImportError, AttributeError):
+        return {}
+    names: dict[str, str] = {}
+    for idx in range(1, model.NbEntities() + 1):
+        entity = model.Value(idx)
+        if not isinstance(entity, StepRepr_NextAssemblyUsageOccurrence):
+            continue
+        try:
+            if entity.RelatedProductDefinition() is None or entity.RelatingProductDefinition() is None:
+                continue
+            label = find(entity, shape_tool, tool, labels)
+            if label.IsNull() or not shape_tool.IsComponent_s(label):
+                continue
+            key = _label_entry_key(label)
+            raw = entity.Name()
+            name = raw.ToCString().strip() if raw is not None else ""
+        except (ValueError, RuntimeError, TypeError):
+            continue
+        # If several relationships collapse onto one label, do not pick one.
+        names[key] = name if key not in names else ""
+    return {key: name for key, name in names.items() if key and name}
+
+
 def _read_step_with_ocp_xcaf(
     step_path: Path,
     *,
@@ -1298,7 +1346,7 @@ def _read_step_with_ocp_xcaf(
     from OCP.STEPCAFControl import STEPCAFControl_Reader
     from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
     from OCP.TDataStd import TDataStd_Name
-    from OCP.TDF import TDF_Label, TDF_LabelSequence, TDF_Tool
+    from OCP.TDF import TDF_Label, TDF_LabelSequence
     from OCP.TDocStd import TDocStd_Document
     from OCP.TopLoc import TopLoc_Location
     from OCP.XCAFDoc import (
@@ -1448,11 +1496,11 @@ def _read_step_with_ocp_xcaf(
     occurrences: list[dict[str, Any]] = []
     assembly_tree: list[dict[str, Any]] = []
     expanded_ocp_nodes = [0]
+    leaf_solid_counts: dict[str, int] = {}
 
-    def _label_entry_key(lbl: TDF_Label) -> str:
-        asc = TCollection_AsciiString()
-        TDF_Tool.Entry_s(lbl, asc)
-        return asc.ToCString()
+    instance_names = _ocp_instance_names(reader, shape_tool) if any(
+        shape_tool.IsAssembly_s(roots.Value(i)) for i in range(1, roots.Length() + 1)
+    ) else {}
 
     def _walk_label(
         lbl: TDF_Label,
@@ -1505,7 +1553,7 @@ def _read_step_with_ocp_xcaf(
             shape_tool.GetComponents_s(target_lbl, comps, False)
             for idx_c in range(1, comps.Length() + 1):
                 c_lbl = comps.Value(idx_c)
-                c_inst_nm = _label_name(c_lbl)
+                c_inst_nm = instance_names.get(_label_entry_key(c_lbl)) or _label_name(c_lbl)
                 children_nodes.append(
                     _walk_label(
                         c_lbl,
@@ -1598,10 +1646,23 @@ def _read_step_with_ocp_xcaf(
                         )
 
             if not is_asm:
+                # Count definition-local solids once, including two or more
+                # physical regions belonging to a single part occurrence.
+                if entry_key not in leaf_solid_counts:
+                    from OCP.TopAbs import TopAbs_SOLID
+                    from OCP.TopExp import TopExp_Explorer
+
+                    explorer = TopExp_Explorer(shape_tool.GetShape_s(target_lbl), TopAbs_SOLID)
+                    count = 0
+                    while explorer.More():
+                        count += 1
+                        explorer.Next()
+                    leaf_solid_counts[entry_key] = count
                 occurrences.append(
                     {
                         "instance_name": inst_nm,
                         "part_name": part_nm,
+                        "solid_count": leaf_solid_counts[entry_key],
                         "path": "/".join(cur_path),
                         "color_rgb": eff_col,
                         "material": mat_nm,
@@ -1647,6 +1708,10 @@ def _read_step_with_ocp_xcaf(
 def read_step_xcaf_assembly(step_path: Path | str) -> dict[str, Any]:
     """Read a multi-level AP214/AP203 STEP assembly into `cad-xcaf-bom/v1` with UTF-8 names, colors, materials & BOM."""
     p = Path(step_path).expanduser().resolve(strict=True)
+    if p.suffix.lower() == ".catproduct":
+        from .catia_product import inspect_catia_product
+
+        return inspect_catia_product(p)
     if p.suffix.lower() not in {".step", ".stp"}:
         raise ValueError(f"read_step_xcaf_assembly requires a .step/.stp file, got: {p.name}")
 
@@ -1655,6 +1720,9 @@ def read_step_xcaf_assembly(step_path: Path | str) -> dict[str, Any]:
     if not ents:
         raise ValueError(f"STEP file '{p.name}' contains no ISO 10303-21 DATA entities")
     _validate_step_assembly_dag_and_budget(ents, MAX_XCAF_EXPANDED_INSTANCES)
+    from .step_integrity import validate_step_placement_axes
+
+    validate_step_placement_axes(ents)
 
     if _is_xcaf_ocp_available():
         return _read_step_with_ocp_xcaf(p, ents=ents)

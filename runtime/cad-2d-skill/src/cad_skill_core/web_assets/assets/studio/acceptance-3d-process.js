@@ -96,10 +96,11 @@
       }
       if (!dxfPath && !taskId) { setAlert("请先生成或上传一份 2D DXF 图纸再执行统一分级验收", "warn"); return; }
       const tier = tierOverride || document.getElementById("selAcceptanceTier")?.value || "light";
-      const driverPref = document.getElementById("selAcceptanceDriver")?.value || "auto";
+      const driverPref = document.getElementById("selAcceptanceDriver")?.value || "opensource";
       const ctbPath = document.getElementById("selAcceptanceCtb")?.value || null;
       const baselinePath = (versionStack2D.length > 1 && versionCursor2D > 0) ? versionStack2D[0].dxfPath : null;
-      const runNative = (tier === "delivery" && driverPref === "opensource") ? true : null;
+      // A previously selected delivery driver must never promote a light check.
+      const runNative = tier === "light" ? false : (driverPref === "opensource" ? true : null);
       const reqToken = typeof nextStudioReqToken === "function" ? nextStudioReqToken("acceptance") : 0;
       const r = await fetch("/api/v1/tasks/acceptance", {
         method: "POST", headers: authHeaders(),
@@ -160,10 +161,9 @@
     document.getElementById("selAcceptanceTier").onchange = e => runStudioUnifiedAcceptance(e.target.value);
     const selAccDrv = document.getElementById("selAcceptanceDriver");
     if (selAccDrv) selAccDrv.onchange = () => {
-      if (selAccDrv.value === "opensource" && document.getElementById("selAcceptanceTier")) {
-        document.getElementById("selAcceptanceTier").value = "delivery";
+      if (document.getElementById("selAcceptanceTier")?.value === "delivery") {
+        return runStudioUnifiedAcceptance("delivery");
       }
-      runStudioUnifiedAcceptance();
     };
     const selAccCtb = document.getElementById("selAcceptanceCtb");
     if (selAccCtb) selAccCtb.onchange = () => {
@@ -1194,8 +1194,9 @@
       const badges = document.getElementById("auditBadges");
       badges.innerHTML = "";
       const bMain = document.createElement("span");
-      bMain.className = "badge " + (["passed","complete","partial"].includes(data.status) ? "ok" : "warn");
-      bMain.textContent = `状态: ${data.status} · ${data.task_id || ""}`;
+      const projectionReview = data.status === "partial" || data.source_import?.review_required;
+      bMain.className = "badge " + (!projectionReview && ["passed","complete"].includes(data.status) ? "ok" : "warn");
+      bMain.textContent = `状态: ${data.status}${projectionReview ? "（待复核）" : ""} · ${data.task_id || ""}`;
       badges.appendChild(bMain);
 
       if (data.drawing_readiness === "schematic_only") {

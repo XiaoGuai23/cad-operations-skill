@@ -13,7 +13,7 @@ from collections import defaultdict
 from math import acos, ceil, cos, hypot, isclose, pi, radians
 from pathlib import Path
 import struct
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import ezdxf
 import numpy as np
@@ -160,42 +160,26 @@ def load_3d_mesh_from_file(path: Path | str) -> SolidMesh3D:
     p = Path(path).expanduser().resolve(strict=True)
     ext = p.suffix.lower()
 
-    # Optional OpenCASCADE analytic STEP reader when `build123d` is installed
     if ext in {".step", ".stp"}:
+        from .step_integrity import StepIntegrityError, validate_step_source
+
+        validate_step_source(p)
+        parts = read_assembly_step_parts(p)
+        if parts:
+            if any(t.shape[0] == 0 for t, _ in parts.values()):
+                raise StepIntegrityError("STEP contains a component without geometry")
+            return _weld_triangles_to_mesh(np.vstack([t for t, _ in parts.values()]))
+        from .step_hlr import _extract_analytic_step_fallback_mesh
+
         try:
-            import build123d as bd  # type: ignore[import-not-found]
-            import tempfile
-
-            shape = bd.import_step(str(p))
-            with tempfile.TemporaryDirectory() as td:
-                stl_tmp = Path(td) / "tess.stl"
-                bd.export_stl(shape, str(stl_tmp), tolerance=0.05, angular_tolerance=0.1)
-                return _load_stl_file(stl_tmp)
-        except Exception:
-            parts = read_assembly_step_parts(p)
-            if not parts:
-                try:
-                    from .step_hlr import _extract_analytic_step_fallback_mesh
-
-                    return _extract_analytic_step_fallback_mesh(p)
-                except Exception:
-                    raise ValueError(
-                        f"STEP file '{p.name}' contains empty geometry or analytic B-Rep surfaces without faceted meshes; "
-                        "install OpenCASCADE backend via `pip install 'cad-2d-skill[brep]'` to project analytic STEP files"
-                    ) from None
-            tri_arrays = [t for t, _ in parts.values() if t.shape[0] > 0]
-            if not tri_arrays:
-                try:
-                    from .step_hlr import _extract_analytic_step_fallback_mesh
-
-                    return _extract_analytic_step_fallback_mesh(p)
-                except Exception:
-                    raise ValueError(
-                        f"STEP file '{p.name}' contains empty geometry (0 triangles); "
-                        "install `cad-2d-skill[brep]` if this is an analytic B-Rep STEP file"
-                    ) from None
-            all_tris = np.vstack(tri_arrays)
-            return _weld_triangles_to_mesh(all_tris)
+            return _extract_analytic_step_fallback_mesh(p)
+        except StepIntegrityError:
+            raise
+        except ValueError as exc:
+            raise ValueError(
+                f"STEP file '{p.name}' contains empty or unsupported geometry. "
+                "Install the step-hlr extra to project analytic STEP files."
+            ) from exc
 
     if ext == ".stl":
         return _load_stl_file(p)
@@ -320,6 +304,243 @@ def _view_basis(view_name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     raise ValueError(f"unsupported HLR view: {view_name!r}")
 
 
+def _has_only_analytic_step_faces(path: Path) -> bool:
+    """Reject faceted data even if a STEP token straddles a read boundary."""
+    overlap = max(map(len, (b"ADVANCED_FACE", b"POLY_LOOP", b"FACETED_BREP"))) - 1
+    tail = b""
+    analytic = False
+    with path.open("rb") as stream:
+        while chunk := stream.read(64 * 1024):
+            data = tail + chunk.upper()
+            if b"POLY_LOOP" in data or b"FACETED_BREP" in data:
+                return False
+            analytic = analytic or b"ADVANCED_FACE" in data
+            tail = data[-overlap:]
+    return analytic
+
+
+_XYZ = tuple[float, float, float]
+_StepCircleArc = tuple[_XYZ, float, _XYZ, _XYZ, float]
+_MAX_STEP_CIRCLE_ARCS = 8192
+
+
+def _step_circle_arc(curve: Any) -> _StepCircleArc:
+    """Use increasing curve parameters, independent of topological orientation."""
+    circle = curve.Circle()
+    position = circle.Position()
+    # gp_Ax2 has no Direct(). X cross Y gives the right-handed sweep axis
+    # even for a reversed normal or an indirect coordinate frame.
+    axis = position.XDirection().Crossed(position.YDirection()).Coord()
+    center, radius = circle.Location().Coord(), circle.Radius()
+    first, last = curve.FirstParameter(), curve.LastParameter()
+    sweep = last - first
+    if not (radius > 0 and 0 < sweep <= 2 * pi + 1e-12):
+        raise ValueError("Invalid STEP circular edge radius or parameter range")
+    start, end = curve.Value(first).Coord(), curve.Value(last).Coord()
+    if not np.isfinite((*center, radius, *axis, *start, *end, first, last)).all():
+        raise ValueError("Non-finite STEP circular edge")
+    return center, radius, axis, start, min(sweep, 2 * pi)
+
+
+class _StepEdgeHints(NamedTuple):
+    folds: frozenset[tuple[int, int]] = frozenset()
+    # Exact apex vertex, unit axis and cosine of the cone half-angle.
+    cones: tuple[tuple[int, tuple[float, float, float], float], ...] = ()
+    # None means unavailable/incomplete. An empty tuple means no circular edges.
+    circle_arcs: tuple[_StepCircleArc, ...] | None = None
+    solid_bounds_mm: tuple[float, ...] | None = None
+
+
+def _solid_step_bounds(shape) -> tuple[float, ...] | None:
+    """Measure solids in their world frame without tessellation or construction axes."""
+    try:
+        from OCP.Bnd import Bnd_Box
+        from OCP.BRepBndLib import BRepBndLib
+        from OCP.TopAbs import TopAbs_FACE, TopAbs_SOLID
+        from OCP.TopExp import TopExp_Explorer
+
+        if TopExp_Explorer(shape, TopAbs_FACE, TopAbs_SOLID).More():
+            return None
+        box = Bnd_Box()
+        solids = TopExp_Explorer(shape, TopAbs_SOLID)
+        while solids.More():
+            BRepBndLib.AddOptimal_s(solids.Current(), box, False, False)
+            solids.Next()
+        if not box.IsVoid() and not box.IsOpen():
+            return tuple(box.Get())
+    except Exception:
+        # Some optional OCP builds do not provide optimal bounds.
+        return None
+    return None
+
+
+def _dimension_envelope(mesh: SolidMesh3D, hints: _StepEdgeHints) -> tuple[tuple[float, ...], dict]:
+    """Corroborate all six world coordinates before using the solid for overall dimensions."""
+    bounds = tuple(map(float, mesh.actual_bbox_mm()))
+    evidence = {"source": "projected_mesh", "mesh_bounds_mm": list(bounds)}
+    if hints.solid_bounds_mm is None:
+        return bounds, evidence
+    exact = np.asarray(hints.solid_bounds_mm, dtype=float)
+    if exact.shape != (6,) or not np.isfinite(exact).all() or (exact[3:] <= exact[:3]).any():
+        return bounds, {**evidence, "step_bounds_status": "invalid"}
+    # A chord can miss an extremum but must not materially exceed the solid.
+    # Limit the difference by the absolute tessellation deflection budget.
+    inward = np.asarray(bounds) - exact
+    inward[3:] *= -1.
+    limit = max(1e-3, min(0.1, float(np.linalg.norm(exact[3:] - exact[:3])) * 1e-3))
+    evidence.update(step_bounds_mm=exact.tolist(), max_boundary_delta_mm=float(np.max(np.abs(inward))),
+                    tessellation_budget_mm=limit)
+    if np.min(inward) < -1e-5 or np.max(inward) > limit + 1e-5:
+        return bounds, {**evidence, "step_bounds_status": "mesh_mismatch"}
+    return tuple(exact.tolist()), {**evidence, "source": "step_solid_bounds", "step_bounds_status": "corroborated"}
+
+
+def _step_edge_hints(path: Path, mesh: SolidMesh3D) -> _StepEdgeHints:
+    """Identify STEP folds and cone apices with exact mesh counterparts."""
+    if path.suffix.lower() not in {".step", ".stp"}:
+        return _StepEdgeHints()
+    try:
+        from OCP.BRep import BRep_Tool
+        from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+        from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Cone, GeomAbs_Line, GeomAbs_Plane
+        from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+        from OCP.TopExp import TopExp, TopExp_Explorer
+        from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+        from OCP.TopoDS import TopoDS
+    except ImportError:
+        return _StepEdgeHints()
+    from .step_brep import read_step
+
+    # A faceted export represents curvature with flat polygons too. Do not promote
+    # those polygon boundaries to design features.
+    if not _has_only_analytic_step_faces(path):
+        return _StepEdgeHints()
+    try:
+        shape = read_step(path)
+        cones = set()
+        explorer = TopExp_Explorer(shape, TopAbs_FACE)
+        while explorer.More():
+            surface = BRepAdaptor_Surface(TopoDS.Face_s(explorer.Current()))
+            if surface.GetType() == GeomAbs_Cone:
+                cone = surface.Cone()
+                cones.add((cone.Apex().Coord(), cone.Axis().Direction().Coord(), cos(cone.SemiAngle())))
+            explorer.Next()
+        adjacent = TopTools_IndexedDataMapOfShapeListOfShape()
+        TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, adjacent)
+        segments = []
+        arcs: list[_StepCircleArc] | None = []
+        for index in range(1, adjacent.Extent() + 1):
+            faces = adjacent.FindFromIndex(index)
+            if faces.Size() != 2:
+                continue
+            edge = TopoDS.Edge_s(adjacent.FindKey(index))
+            if BRep_Tool.Degenerated_s(edge):
+                continue
+            curve = BRepAdaptor_Curve(edge)
+            kind = curve.GetType()
+            if kind == GeomAbs_Circle and arcs is not None:
+                # The indexed map visits a shared edge only once. Never expose
+                # partial coverage if one arc fails or the budget is exceeded.
+                if len(arcs) >= _MAX_STEP_CIRCLE_ARCS:
+                    arcs = None
+                else:
+                    try:
+                        arcs.append(_step_circle_arc(curve))
+                    except Exception:
+                        # OCP's Standard_* errors derive directly from Exception.
+                        # This optional extraction cannot invalidate plane/cone hints.
+                        arcs = None
+            if kind != GeomAbs_Line:
+                continue
+            a, b = (BRepAdaptor_Surface(TopoDS.Face_s(face)) for face in faces)
+            if a.GetType() != GeomAbs_Plane or b.GetType() != GeomAbs_Plane:
+                continue
+            if a.Plane().Axis().Direction().IsParallel(b.Plane().Axis().Direction(), 1e-7):
+                continue
+            segments.append((
+                BRep_Tool.Pnt_s(TopExp.FirstVertex_s(edge)).Coord(),
+                BRep_Tool.Pnt_s(TopExp.LastVertex_s(edge)).Coord(),
+            ))
+    except (ValueError, RuntimeError):
+        # Optional enrichment only: alternate STEP readers can handle files
+        # without transferable OCP roots. Keep the validated mesh in that case.
+        return _StepEdgeHints()
+
+    # Require exact endpoints in the same world frame. Never snap to a nearby
+    # vertex, extend a line or insert a segment absent from mesh adjacency.
+    endpoints = {p for segment in segments for p in segment}
+    endpoints.update(apex for apex, _, _ in cones)
+    ids = {p: i for i, v in enumerate(mesh.vertices) if (p := tuple(v)) in endpoints}
+    folds = frozenset(
+        (min(ids[a], ids[b]), max(ids[a], ids[b])) for a, b in segments if a in ids and b in ids
+    )
+    return _StepEdgeHints(
+        folds,
+        tuple((ids[p], axis, c) for p, axis, c in sorted(cones) if p in ids),
+        tuple(arcs) if arcs is not None else None,
+        _solid_step_bounds(shape),
+    )
+
+
+def _pair_split_cone_edges(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    edge_faces: dict[tuple[int, int], list[int]],
+    hints: _StepEdgeHints,
+) -> None:
+    """Resolve a long triangle side opposite a chain on the same cone generator."""
+    adjacent: dict[int, list[int]] = defaultdict(list)
+    for (a, b), owners in edge_faces.items():
+        if len(owners) == 1:
+            adjacent[a].append(b)
+            adjacent[b].append(a)
+    for apex, axis, cosine in hints.cones:
+        for start in adjacent.get(apex, ()):
+            # Only an unbranched closed walk back to this exact apex qualifies.
+            path = [apex, start]
+            while len(adjacent[path[-1]]) == 2 and len(path) <= 64:
+                a, b = adjacent[path[-1]]
+                nxt = b if a == path[-2] else a
+                if nxt == apex:
+                    break
+                path.append(nxt)
+            else:
+                continue
+            if len(path) < 3:
+                continue
+            delta = verts[path] - verts[apex]
+            length = np.linalg.norm(delta[-1])
+            if length == 0:
+                continue
+            direction = delta[-1] / length
+            t = delta @ direction
+            if np.any(np.diff(t) <= 0) or np.max(np.abs(delta - t[:, None] * direction)) > 1e-8:
+                continue
+            pairs = list(zip(path, path[1:] + [apex]))
+            keys = [(min(a, b), max(a, b)) for a, b in pairs]
+            if any(len(edge_faces.get(key, ())) != 1 or key in hints.folds for key in keys):
+                continue
+            owners = [edge_faces[key][0] for key in keys]
+            # Require consistent winding around the walk (opposite along the
+            # long edge) and all supporting triangles on the same cone.
+            winding = {
+                int(faces[i, (list(faces[i]).index(a) + 1) % 3]) == b
+                for (a, b), i in zip(pairs, owners)
+            }
+            offsets = verts[faces[owners].ravel()] - verts[apex]
+            height = offsets @ axis
+            if direction @ axis < 0:
+                height = -height
+            error = np.abs(height - cosine * np.linalg.norm(offsets, axis=1))
+            if len(winding) != 1 or np.max(error) > 1e-6:
+                continue
+            # The shorter edges now have both owners. Apply the usual crease
+            # and view-dependent silhouette tests to each one independently.
+            del edge_faces[keys[-1]]
+            for key in keys[:-1]:
+                edge_faces[key].append(owners[-1])
+
+
 def _extract_feature_and_silhouette_edges(
     verts: np.ndarray,
     faces: np.ndarray,
@@ -327,6 +548,7 @@ def _extract_feature_and_silhouette_edges(
     view_ray_toward_viewer: np.ndarray,
     *,
     crease_deg: float = 24.0,
+    step_hints: _StepEdgeHints = _StepEdgeHints(),
 ) -> list[tuple[int, int]]:
     """Return undirected vertex pairs `(u, v)` that are boundary, sharp crease, or silhouette edges."""
     cos_thr = cos(radians(crease_deg))
@@ -337,10 +559,12 @@ def _extract_feature_and_silhouette_edges(
             key = (u, v) if u < v else (v, u)
             edge_faces[key].append(f_idx)
 
+    if step_hints.cones:
+        _pair_split_cone_edges(verts, faces, edge_faces, step_hints)
     facing = face_normals @ view_ray_toward_viewer
     selected: list[tuple[int, int]] = []
     for key, f_list in edge_faces.items():
-        if len(f_list) == 1:
+        if len(f_list) == 1 or (len(f_list) == 2 and key in step_hints.folds):
             selected.append(key)
             continue
         f0, f1 = f_list[0], f_list[1]
@@ -357,8 +581,11 @@ def _extract_feature_and_silhouette_edges(
     return selected
 
 
+_PROJECTION_RESOLUTION_MM = 1e-4  # DrawingEntity coordinates are rounded to four decimal places.
+
+
 def _coalesce_collinear_2d(
-    segs: list[tuple[float, float, float, float]], *, angle_tol_deg: float = 1.5, dist_tol: float = 0.15
+    segs: list[tuple[float, float, float, float]], *, angle_tol_deg: float = 0.1, dist_tol: float = _PROJECTION_RESOLUTION_MM
 ) -> list[tuple[float, float, float, float]]:
     """Merge collinear touching/overlapping 2D segments into clean continuous CAD lines."""
     if not segs:
@@ -367,41 +594,47 @@ def _coalesce_collinear_2d(
     buckets: list[tuple[float, float, float, float, list[tuple[float, float]]]] = []
     for x1, y1, x2, y2 in segs:
         ln = hypot(x2 - x1, y2 - y1)
-        if ln <= 0.08:
+        if ln <= _PROJECTION_RESOLUTION_MM:
             continue
         dx, dy = (x2 - x1) / ln, (y2 - y1) / ln
         if dx < -1e-6 or (abs(dx) <= 1e-6 and dy < 0.0):
             dx, dy = -dx, -dy
-        t1 = x1 * dx + y1 * dy
-        t2 = x2 * dx + y2 * dy
-        lo, hi = (t1, t2) if t1 <= t2 else (t2, t1)
         matched = False
         for ox, oy, odx, ody, intervals in buckets:
             if odx * dx + ody * dy >= cos_tol:
-                perp = abs((x1 - ox) * (-ody) + (y1 - oy) * odx)
+                # A shared start alone cannot identify a support line (e.g. adjacent arc chords).
+                perp = max(abs((x1 - ox) * ody - (y1 - oy) * odx),
+                           abs((x2 - ox) * ody - (y2 - oy) * odx))
+                if perp > 1e-3:
+                    continue
+                a0 = (x1 - ox) * odx + (y1 - oy) * ody
+                a1 = (x2 - ox) * odx + (y2 - oy) * ody
+                lo, hi = min(a0, a1), max(a0, a1)
                 if perp <= dist_tol:
-                    t_shift = ox * odx + oy * ody
-                    a0 = x1 * odx + y1 * ody - t_shift
-                    a1 = x2 * odx + y2 * ody - t_shift
-                    intervals.append((min(a0, a1), max(a0, a1)))
+                    intervals.append((lo, hi))
+                    matched = True
+                    break
+                # Suppress only a fully coincident projected span at the mesh's
+                # sub-micron precision. Never extend a span across a positive gap.
+                if any(abs(lo - s) <= 1e-9 and abs(hi - e) <= 1e-9 for s, e in intervals):
                     matched = True
                     break
         if not matched:
-            t0 = x1 * dx + y1 * dy
-            buckets.append((x1, y1, dx, dy, [(lo - t0, hi - t0)]))
+            t = (x2 - x1) * dx + (y2 - y1) * dy
+            buckets.append((x1, y1, dx, dy, [(min(0.0, t), max(0.0, t))]))
 
     merged: list[tuple[float, float, float, float]] = []
     for ox, oy, odx, ody, intervals in buckets:
         intervals.sort(key=lambda item: item[0])
         cur_s, cur_e = intervals[0]
         for ns, ne in intervals[1:]:
-            if ns <= cur_e + dist_tol:
+            if ns <= cur_e + 1e-9:
                 cur_e = max(cur_e, ne)
             else:
-                if cur_e - cur_s > 0.12:
+                if cur_e - cur_s > _PROJECTION_RESOLUTION_MM:
                     merged.append((ox + cur_s * odx, oy + cur_s * ody, ox + cur_e * odx, oy + cur_e * ody))
                 cur_s, cur_e = ns, ne
-        if cur_e - cur_s > 0.12:
+        if cur_e - cur_s > _PROJECTION_RESOLUTION_MM:
             merged.append((ox + cur_s * odx, oy + cur_s * ody, ox + cur_e * odx, oy + cur_e * ody))
     return merged
 
@@ -495,6 +728,7 @@ def project_mesh_view_hlr(
     include_hidden: bool = True,
     origin_uv: tuple[float, float] | None = None,
     exact_span_uv: tuple[float, float] | None = None,
+    step_hints: _StepEdgeHints = _StepEdgeHints(),
 ) -> list[DrawingEntity]:
     """Project `mesh` onto `view_name` using accelerated ray-triangle Hidden-Line Removal."""
     u_ax, v_ax, w_ax = _view_basis(view_name)
@@ -560,7 +794,7 @@ def project_mesh_view_hlr(
     w_span = float(proj_w.max() - proj_w.min())
     depth_eps = min(0.15, max(min(0.05, 1e-2 * w_span), 1e-4 * w_span))
 
-    edges = _extract_feature_and_silhouette_edges(verts, faces, fnorms, w_ax)
+    edges = _extract_feature_and_silhouette_edges(verts, faces, fnorms, w_ax, step_hints=step_hints)
     vis_segs: list[tuple[float, float, float, float]] = []
     hid_segs: list[tuple[float, float, float, float]] = []
 
@@ -577,7 +811,8 @@ def project_mesh_view_hlr(
         ua, va_2d, wa = float(pu[va]), float(pv[va]), float(proj_w[va])
         ub, vb_2d, wb = float(pu[vb]), float(pv[vb]), float(proj_w[vb])
         len_2d = hypot(ub - ua, vb_2d - va_2d)
-        if len_2d <= 0.12:
+        # Short chords at a silhouette extremum can complete a long physical edge.
+        if len_2d <= _PROJECTION_RESOLUTION_MM:
             continue
         n_sub = 1 if len_2d <= 1.0 else min(256, max(4, int(ceil(len_2d / 1.0))))
         tm = (np.arange(n_sub, dtype=np.float64) + 0.5) / n_sub
@@ -732,7 +967,7 @@ def project_mesh_view_hlr(
             out_entities.append(LineEntity(kind="line", layer="OUTLINE", start=p_s, end=p_e, source_id=source_id))
     for x1, y1, x2, y2 in merged_hid:
         hlen = hypot(x2 - x1, y2 - y1)
-        if hlen <= 0.12:
+        if hlen <= _PROJECTION_RESOLUTION_MM:
             continue
         mx_h, my_h = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
         if any(
@@ -748,18 +983,20 @@ def project_mesh_view_hlr(
         rem_iv: list[tuple[float, float]] = [(0.0, hlen)]
         for vx1, vy1, vx2, vy2 in merged_vis:
             vlen = hypot(vx2 - vx1, vy2 - vy1)
-            if vlen <= 0.08:
+            if vlen <= _PROJECTION_RESOLUTION_MM:
                 continue
             vdx, vdy = (vx2 - vx1) / vlen, (vy2 - vy1) / vlen
             if abs(hdx * vdx + hdy * vdy) < 0.9995:
                 continue
-            perp_d = abs((vx1 - x1) * (-hdy) + (vy1 - y1) * hdx)
-            if perp_d > 0.22:
+            perp_d = max(abs((vx1 - x1) * hdy - (vy1 - y1) * hdx),
+                         abs((vx2 - x1) * hdy - (vy2 - y1) * hdx))
+            if perp_d > _PROJECTION_RESOLUTION_MM:
                 continue
             tv1 = (vx1 - x1) * hdx + (vy1 - y1) * hdy
             tv2 = (vx2 - x1) * hdx + (vy2 - y1) * hdy
-            cut_lo = min(tv1, tv2) - 0.15
-            cut_hi = max(tv1, tv2) + 0.15
+            # Shared endpoints are intentional. Subtract only the actual visible interval.
+            cut_lo = min(tv1, tv2)
+            cut_hi = max(tv1, tv2)
             if cut_hi <= 0.0 or cut_lo >= hlen:
                 continue
             next_iv: list[tuple[float, float]] = []
@@ -767,9 +1004,9 @@ def project_mesh_view_hlr(
                 if cut_hi <= a0 or cut_lo >= a1:
                     next_iv.append((a0, a1))
                 else:
-                    if cut_lo > a0 + 0.20:
+                    if cut_lo > a0 + _PROJECTION_RESOLUTION_MM:
                         next_iv.append((a0, cut_lo))
-                    if cut_hi < a1 - 0.20:
+                    if cut_hi < a1 - _PROJECTION_RESOLUTION_MM:
                         next_iv.append((cut_hi, a1))
             rem_iv = next_iv
             if not rem_iv:
@@ -778,7 +1015,7 @@ def project_mesh_view_hlr(
         for a0, a1 in rem_iv:
             p_hs = _clamp_uv(x1 + a0 * hdx, y1 + a0 * hdy)
             p_he = _clamp_uv(x1 + a1 * hdx, y1 + a1 * hdy)
-            if hypot(p_he[0] - p_hs[0], p_he[1] - p_hs[1]) > 0.20:
+            if hypot(p_he[0] - p_hs[0], p_he[1] - p_hs[1]) > _PROJECTION_RESOLUTION_MM:
                 out_entities.append(LineEntity(kind="line", layer="HIDDEN", start=p_hs, end=p_he, source_id=source_id))
 
     # Guarantee exact silhouette extremum alignment across Front / Top / Left (`长对正、高平齐、宽相等`)
@@ -1106,9 +1343,6 @@ def slice_mesh_section_front(
     y_cut = yc + 1.3e-5 if plane_within_bbox else yc
     if plane_within_bbox and np.any(np.abs(verts[:, 1] - y_cut) < 1e-6):
         y_cut += 2.7e-5
-    x_cut_world = xc + 1.3e-5
-    if np.any(np.abs(verts[:, 0] - x_cut_world) < 1e-6):
-        x_cut_world += 2.7e-5
 
     # Extract FULL cross-section segments across entire Y cut plane first (clip to x >= xc AFTER loop reconstruction)
     raw_cut_segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
@@ -1184,17 +1418,17 @@ def slice_mesh_section_front(
     # Partition solid regions so interior voids are NEVER hatched solid
     hatch_polys = _partition_solid_regions_no_holes(section_loops)
 
-    # Clip 3D mesh to the retained solid half BEFORE background HLR projection:
-    # - full section: retain y >= y_cut
-    # - half section: retain x <= x_cut_world (uncut left) + (x >= x_cut_world AND y >= y_cut) (cut right)
+    # Only loop tracing needs the offset above. Clip the retained mesh on the actual
+    # planes: a sub-weld offset can collapse one end of a thin clipped triangle but
+    # leave the other end distinct, exposing a face diagonal as a boundary edge.
     all_tris = verts[faces]  # (F, 3, 3)
     if half_section:
-        left_tris = _clip_triangles_halfspace(all_tris, 0, x_cut_world, keep_ge=False)
-        right_raw = _clip_triangles_halfspace(all_tris, 0, x_cut_world, keep_ge=True)
-        right_tris = _clip_triangles_halfspace(right_raw, 1, y_cut, keep_ge=True)
+        left_tris = _clip_triangles_halfspace(all_tris, 0, xc, keep_ge=False)
+        right_raw = _clip_triangles_halfspace(all_tris, 0, xc, keep_ge=True)
+        right_tris = _clip_triangles_halfspace(right_raw, 1, yc, keep_ge=True)
         retained_blocks = [t for t in (left_tris, right_tris) if t.shape[0] > 0]
     else:
-        back_tris = _clip_triangles_halfspace(all_tris, 1, y_cut, keep_ge=True)
+        back_tris = _clip_triangles_halfspace(all_tris, 1, yc, keep_ge=True)
         retained_blocks = [back_tris] if back_tris.shape[0] > 0 else []
 
     # Add solid cut-plane cap triangles facing -Y (toward camera) so features behind solid cut metal stay occluded
@@ -1205,9 +1439,9 @@ def slice_mesh_section_front(
         except ValueError:
             continue
         for i0, i1, i2 in tri_idxs:
-            p0 = (poly[i0][0] + bmin_x, y_cut, poly[i0][1] + bmin_z)
-            p1 = (poly[i1][0] + bmin_x, y_cut, poly[i1][1] + bmin_z)
-            p2 = (poly[i2][0] + bmin_x, y_cut, poly[i2][1] + bmin_z)
+            p0 = (poly[i0][0] + bmin_x, yc, poly[i0][1] + bmin_z)
+            p1 = (poly[i1][0] + bmin_x, yc, poly[i1][1] + bmin_z)
+            p2 = (poly[i2][0] + bmin_x, yc, poly[i2][1] + bmin_z)
             cap_tris_list.append((p0, p1, p2))
     if cap_tris_list:
         retained_blocks.append(np.asarray(cap_tris_list, dtype=np.float64))
@@ -1311,8 +1545,14 @@ def build_hlr_multi_view_entities(
     section_mode: Literal["none", "full", "half"] = "none",
     y_plane: float | None = None,
     section_report: dict[str, Any] | None = None,
+    dimension_report: dict[str, Any] | None = None,
+    is_assembly: bool = False,
+    step_hints: _StepEdgeHints = _StepEdgeHints(),
 ) -> tuple[list[str], list[DrawingEntity], dict[str, list[int]], list[dict[str, Any]]]:
-    """Project `mesh` into 2D `entities`, `view_entity_indices`, and overall bounding-box `dimensions`."""
+    """Project visible edges and bind measured dimensions to the projected views."""
+    from .step_hlr import normalize_projection_options
+
+    views, section_mode, y_plane = normalize_projection_options(views, section_mode, y_plane)
     all_entities: list[DrawingEntity] = []
     view_indices: dict[str, list[int]] = {}
     dims: list[dict[str, Any]] = []
@@ -1334,7 +1574,9 @@ def build_hlr_multi_view_entities(
                 sec_meta["fallback_unsectioned_projection"] = True
                 sec_meta.setdefault("warnings", []).append("剖切保留半空间无实体，主视图已诚实退回未剖切外轮廓投影（无剖面线）。")
         else:
-            vw_ents = project_mesh_view_hlr(mesh, vw, source_id=source_id, include_hidden=True)  # type: ignore[arg-type]
+            vw_ents = project_mesh_view_hlr(
+                mesh, vw, source_id=source_id, include_hidden=True, step_hints=step_hints  # type: ignore[arg-type]
+            )
         idxs: list[int] = []
         for e in vw_ents:
             idxs.append(len(all_entities))
@@ -1359,7 +1601,8 @@ def build_hlr_multi_view_entities(
             )
 
     # Attach overall bounding dimensions (width, height, depth, plus largest circular diameter if present)
-    bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z = mesh.actual_bbox_mm()
+    bounds, envelope = _dimension_envelope(mesh, step_hints)
+    bmin_x, bmin_y, bmin_z, bmax_x, bmax_y, bmax_z = bounds
     span_x = round(bmax_x - bmin_x, 2)
     span_y = round(bmax_y - bmin_y, 2)
     span_z = round(bmax_z - bmin_z, 2)
@@ -1396,22 +1639,80 @@ def build_hlr_multi_view_entities(
             }
         )
 
-    for idx, ent in enumerate(all_entities):
-        if isinstance(ent, CircularEntity):
-            owner_vw = next((vw for vw, idxs in view_indices.items() if idx in idxs), "front")
-            dims.append(
-                {
-                    "kind": "diameter",
-                    "value": round(2.0 * ent.radius, 2),
-                    "source_id": source_id,
-                    "owner_view": owner_vw,
-                    "target_entity_index": idx,
-                    "orientation": "diameter",
-                }
+    if is_assembly:
+        # A visible pattern can span unrelated parts. Only dimension the envelope.
+        evidence = {"status": "assembly_envelope_only", "source": "projected_mesh"}
+    else:
+        from .projected_dimensions import build_projected_diameters
+
+        diameters, evidence = build_projected_diameters(mesh, all_entities, view_indices, source_id)
+        if diameters:
+            # A diameter replaces a linear extent only when they measure the
+            # same axis and length. Keep any genuinely larger body dimension.
+            axes = {
+                "top": {("front", "horizontal"), ("left", "horizontal")},
+                "front": {("front", "horizontal"), ("front", "vertical")},
+                "left": {("left", "horizontal"), ("front", "vertical")},
+                "right": {("left", "horizontal"), ("front", "vertical")},
+            }.get(evidence["owner_view"], set())
+            dims = [
+                d for d in dims
+                if (d["owner_view"], d["orientation"]) not in axes
+                or abs(d["value"] - evidence["outer_diameter_mm"]) > 0.0051
+            ]
+            dims.extend(diameters)
+        else:
+            # An unclassified diameter identifies only a visible circle. It
+            # makes no claim about a hole, thread, tolerance or machining intent.
+            circles = (
+                (all_entities[i].radius, view, i)
+                for view, indices in view_indices.items() if view != "iso" for i in indices
+                if isinstance(all_entities[i], CircularEntity) and all_entities[i].is_full_circle
+                and all_entities[i].layer == "OUTLINE"
             )
-            break
+            visible = max(circles, key=lambda item: item[0], default=None)
+            if visible is not None:
+                radius, view, idx = visible
+                dims.append({
+                    "kind": "diameter", "value": round(2 * radius, 4), "source_id": source_id,
+                    "owner_view": view, "target_entity_index": idx, "orientation": "diameter",
+                    "origin": "derived",
+                })
+    if dimension_report is not None:
+        dimension_report.update(evidence, dimension_count=len(dims), envelope=envelope)
+        if step_hints.circle_arcs is not None:
+            from .projected_circles import check_projected_circles
+
+            dimension_report["circle_edge_check"] = check_projected_circles(
+                mesh, all_entities, view_indices, step_hints.circle_arcs, section_mode=section_mode,
+            )
 
     return list(views), all_entities, view_indices, dims
+
+
+def _auto_projection_scale(spec: DrawingSpec, standard) -> str:
+    """Leave room for fixed-size view labels and legible small assembly features."""
+    lengths = [d.value for d in spec.dimensions if d.kind == "linear" and d.value is not None and d.value > 0]
+    text_height = standard.text_styles["normal"].height_mm
+    # On small projections a label and a perpendicular dimension compete for
+    # the same space. Shrinking the views cannot resolve that collision.
+    if not lengths:
+        return "1:1"
+    sheet = standard.sheets[spec.sheet.size]
+    if spec.project.drawing_type == "assembly":
+        if max(lengths) > 10 * text_height:
+            return "1:1"
+        target = .4 * sheet.width_mm
+    else:
+        if min(lengths) >= 4 * text_height or max(lengths) > 8 * text_height:
+            return "1:1"
+        target = .4 * sheet.height_mm
+    # Two rows of views plus clearances. The ordinary layout solver retains
+    # the final decision on all views, notes, dimensions and protected zones.
+    for factor in (10, 5, 2):
+        if factor * max(lengths) <= target:
+            return f"{factor}:1"
+    return "1:1"
 
 
 def project_external_3d_file_to_2d(
@@ -1425,18 +1726,67 @@ def project_external_3d_file_to_2d(
     y_plane: float | None = None,
     sheet_size: Literal["A0", "A1", "A2", "A3", "A4"] = "A3",
     scale: str = "auto",
+    companion_step_path: Path | str | None = None,
+    reference_step_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Load an arbitrary `.step`/`.stl`/`.glb`/`.dxf` 3D model, run HLR + optional sectioning, and emit GB/T 2D DXF/SVG/PNG."""
+    """Read an external model and create a separate dimensioned sheet without opening desktop CAD."""
+    from contextlib import nullcontext
+    from cad_skill_core.revision.common import sha256_file
+    from .projected_assembly import inspect_projected_assembly, load_projected_assembly_mesh
+    from .step_hlr import normalize_projection_options
+
+    views, section_mode, y_plane = normalize_projection_options(views, section_mode, y_plane)
+    src_p = Path(input_3d_path).expanduser().resolve(strict=True)
+    source_hash = sha256_file(src_p)
+    if src_p.suffix.lower() in {".catpart", ".catproduct"}:
+        from .catia_input import resolve_catia_source
+
+        source = resolve_catia_source(
+            src_p, companion_step_path=companion_step_path,
+            reference_step_path=reference_step_path, stage_parent=output_dir,
+        )
+    else:
+        if reference_step_path is not None:
+            raise ValueError("reference_step_path requires a native CATPart")
+        if companion_step_path is not None:
+            raise ValueError("companion_step_path requires CATPart or CATProduct input")
+        source = nullcontext((src_p, {"format": src_p.suffix[1:].lower(), "source_sha256": source_hash}))
+    with source as (geometry_path, source_info):
+        assembly = inspect_projected_assembly(geometry_path)
+        if assembly is not None:
+            from .step_integrity import validate_step_source
+
+            validate_step_source(geometry_path)
+            if src_p.suffix.lower() == ".catpart":
+                raise ValueError("CATPart 的配套文件包含装配关系，请使用与单件匹配的 STEP。")
+            if src_p.suffix.lower() == ".catproduct":
+                from .catia_pair import check_product_structure
+
+                check_product_structure(source_info, assembly)
+                # Keep the full byte-level token evidence in the preflight command only.
+                preflight = source_info["product_preflight"]
+                source_info["product_preflight"] = {k: preflight[k] for k in (
+                    "schema", "assembly_name", "instance_count", "reference_count",
+                    "transform_candidate_count", "resolved_transform_count", "assembly_ready",
+                )}
+            mesh = load_projected_assembly_mesh(geometry_path, assembly)
+            if geometry_path != src_p:
+                assembly["source_step_path"] = None
+                assembly["source_import"] = source_info
+        else:
+            if src_p.suffix.lower() == ".catproduct":
+                raise ValueError("CATProduct 缺少可核对的装配层级和实例关系，已停止生成装配图。")
+            mesh = load_3d_mesh_from_file(geometry_path)
+        step_hints = _step_edge_hints(geometry_path, mesh)
+    if sha256_file(src_p) != source_hash:
+        raise ValueError("3D source changed during import. Retry on a stable copy.")
+
     from cad_skill_core.pipeline import PipelineOptions, run_task
     from cad_skill_core.web_assets import resolve_knowledge_dir
 
-    src_p = Path(input_3d_path).expanduser().resolve(strict=True)
-    out_p = Path(output_dir).expanduser().resolve()
-    out_p.mkdir(parents=True, exist_ok=True)
-
-    mesh = load_3d_mesh_from_file(src_p)
     sid = "hlr-3d-src"
     section_meta: dict[str, Any] = {}
+    dimension_meta: dict[str, Any] = {}
     vw_list, entities, view_indices, dims = build_hlr_multi_view_entities(
         mesh,
         source_id=sid,
@@ -1444,9 +1794,28 @@ def project_external_3d_file_to_2d(
         section_mode=section_mode,
         y_plane=y_plane,
         section_report=section_meta,
+        dimension_report=dimension_meta,
+        is_assembly=assembly is not None,
+        step_hints=step_hints,
     )
     sec_warnings = list(section_meta.get("warnings") or [])
-    tech_notes = [{"text": f"由三维模型 {src_p.name} 自动消隐投影生成", "source_id": sid}]
+    sec_warnings.extend(source_info.get("warnings", []))
+    if dimension_meta.get("envelope", {}).get("step_bounds_status") in {"invalid", "mesh_mismatch"}:
+        sec_warnings.append("STEP 实体边界与投影网格未能相互核实。当前外形尺寸取自网格，请对照原模型复测。")
+    table = []
+    if assembly is not None:
+        from .projected_assembly import build_assembly_table
+
+        table = build_assembly_table(assembly)
+        sec_warnings.extend(assembly["warnings"])
+        tech_notes = [{
+            "text": f"装配共 {assembly['unique_part_count']} 种零件，合计 {assembly['total_leaf_instances']} 件。详见配套明细表。",
+            "source_id": sid,
+        }]
+    else:
+        tech_notes = [{"text": f"由三维模型 {src_p.name} 自动消隐投影生成", "source_id": sid}]
+    if source_info.get("review_required"):
+        tech_notes.append({"text": "原生格式转换待复核，仅供审图。尺寸、公差以原始设计为准。", "source_id": sid})
     if section_meta.get("empty_section"):
         yp_disp = section_meta.get("y_plane_mm", 0.0)
         if section_meta.get("plane_within_bbox") is False:
@@ -1460,7 +1829,7 @@ def project_external_3d_file_to_2d(
             "project": {
                 "name": project_name or src_p.stem,
                 "drawing_number": drawing_number,
-                "drawing_type": "part",
+                "drawing_type": "assembly" if assembly is not None else "part",
             },
             "standard": {"family": "GB/T", "units": "mm", "projection": "first-angle"},
             "sheet": {
@@ -1477,15 +1846,18 @@ def project_external_3d_file_to_2d(
             "geometry": {
                 "parameters": {
                     "projected_from_3d_file": src_p.name,
+                    "source_import": source_info,
+                    "external_assembly_bom": assembly is not None,
                     "section_mode": section_mode,
                     "section_metadata": section_meta,
+                    "dimension_metadata": dimension_meta,
                 },
                 "entities": [e.model_dump(mode="json") for e in entities],
                 "view_entity_indices": view_indices,
             },
             "dimensions": dims,
             "annotations": [],
-            "parts_list": [],
+            "parts_list": table,
             "provenance": [{"id": sid, "file": src_p.name, "locator": "3D-BRep/Mesh", "confidence": 1.0}],
             "validation": {
                 "missing": [],
@@ -1497,60 +1869,69 @@ def project_external_3d_file_to_2d(
 
     standard = load_standard(resolve_knowledge_dir() / "standards" / "gb-mechanical.yaml")
     if scale == "auto":
+        spec_2d.sheet.scale = _auto_projection_scale(spec_2d, standard)
         try:
             plan_layout(spec_2d, standard)
         except LayoutOverflowError as err:
             if ":" in err.suggested_scale:
                 spec_2d.sheet.scale = err.suggested_scale
 
-    task_dir = out_p / "hlr_task"
-    (task_dir / "input").mkdir(parents=True, exist_ok=True)
-    (task_dir / "work").mkdir(parents=True, exist_ok=True)
-    spec_json = task_dir / "work" / "drawing-spec.json"
-    spec_json.write_text(spec_2d.model_dump_json(indent=2), encoding="utf-8")
+    from cad_skill_core.cad_drivers.native_ops import _publish_output_safe
+    from cad_skill_core.task import prepare_task, require_task_file, validate_work_identity
+    from ._projection_output import reserve_sheet_task
 
-    dxf_out = out_p / "projected_2d.dxf"
-    svg_out = out_p / "projected_2d.svg"
-    png_out = out_p / "projected_2d.png"
-    for stale_art in (
-        dxf_out,
-        svg_out,
-        png_out,
-        task_dir / "output" / "drawing.dxf",
-        task_dir / "output" / "drawing.svg",
-        task_dir / "output" / "drawing.png",
-    ):
-        if stale_art.is_file():
-            stale_art.unlink()
+    task_dir = reserve_sheet_task(output_dir)
+    out_p = task_dir.parent
+    paths = prepare_task(task_dir)
+    validate_work_identity(paths)
+    with (paths.work / "drawing-spec.json").open("x", encoding="utf-8") as spec_file:
+        spec_file.write(spec_2d.model_dump_json(indent=2))
 
     task_res = run_task(task_dir, PipelineOptions(run_autocad=False))
-    if task_res.status in {"passed", "partial"}:
-        for src_art, dst_art in (
-            (task_dir / "output" / "drawing.dxf", dxf_out),
-            (task_dir / "output" / "drawing.svg", svg_out),
-            (task_dir / "output" / "drawing.png", png_out),
-        ):
-            if src_art.is_file():
-                dst_art.write_bytes(src_art.read_bytes())
+    published = {}
+    if task_res.status in {"passed", "complete", "partial"}:
+        for ext in ("svg", "png", "dxf"):
+            source = paths.output / f"drawing.{ext}"
+            if source in task_res.outputs:
+                source = require_task_file(source, task_dir, source.name)
+                published[ext] = str(_publish_output_safe(source, out_p / f"projected_2d.{ext}"))
 
-    passed = task_res.status in {"passed", "partial"} and dxf_out.is_file()
+    passed = "dxf" in published
+    bom_files = {}
+    if assembly is not None:
+        from .projected_assembly import publish_projected_assembly
+
+        bom_files = publish_projected_assembly(assembly, out_p)
+    needs_review = bool(source_info.get("review_required") or (assembly and assembly["status"] != "passed"))
     return {
-        "status": "passed" if passed else "failed",
+        "status": ("partial" if needs_review else "passed") if passed else "failed",
         "task_status": task_res.status,
         "source_3d_path": str(src_p),
+        "source_import": source_info,
+        "drawing_type": spec_2d.project.drawing_type,
+        "on_sheet_bom_count": len(table),
+        "assembly": ({k: assembly[k] for k in (
+            "status", "geometry_status", "geometry_engine", "root_name", "unique_part_count", "total_leaf_instances",
+        )} if assembly is not None else None),
+        **bom_files,
         "section_mode": section_mode,
         "section_metadata": section_meta,
         "empty_section": bool(section_meta.get("empty_section", False)),
         "warnings": sec_warnings,
         "views": vw_list,
-        "scale": spec_2d.sheet.scale,
+        "view_order": vw_list,
+        "sheet_size": spec_2d.sheet.size,
+        "dimension_metadata": dimension_meta,
+        "scale": getattr(task_res, "published_sheet_scale", None) or spec_2d.sheet.scale,
         "entity_count": len(entities),
         "visible_outline_count": sum(1 for e in entities if getattr(e, "layer", "") == "OUTLINE"),
         "hidden_edge_count": sum(1 for e in entities if getattr(e, "layer", "") == "HIDDEN"),
         "hatch_count": sum(1 for e in entities if getattr(e, "layer", "") == "HATCH"),
-        "dxf_path": str(dxf_out),
-        "svg_path": str(svg_out),
-        "png_path": str(png_out),
+        "dxf_path": published.get("dxf"),
+        "svg_path": published.get("svg"),
+        "png_path": published.get("png"),
+        "task_dir": str(task_dir),
+        "audit_path": str(task_res.audit_path),
     }
 
 

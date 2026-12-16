@@ -29,7 +29,9 @@ inputs for the original nine operations. Run `python -m cad_skill_core operation
 for the complete current operation list. Put generated examples in the active task's
 output directory. Its values are test fixtures, not manufacturing dimensions.
 
-This backend executes deterministic revisions on DXF modelspace, paired with an automated `DWG ↔ DXF` (`AC1015`–`AC1032`) conversion closed-loop in Web Studio (`/studio`), `/api/v1/uploads`, `cad-skill setup-dwg` (portable LibreDWG), ODA File Converter, or signature-verified AutoCAD/ZWCAD/GstarCAD (`convert_dwg_to_dxf` + `convert_dxf_to_dwg_verified`). Keep native DIMENSION/MULTILEADER. A passed structural DXF report does not establish interactive grip behavior or full native associativity; formal DWG/PDF sign-off uses `cad-skill acceptance --tier delivery` (native CAD console or `--driver opensource` `.ctb` dual-engine vector PDF + round-trip audit).
+Work from a read-only source and revise a separate DXF in code. Studio and `/api/v1/uploads` use LibreDWG for binary DWG import. Verified export needs both `dxf2dwg` and `dwg2dxf`. Check availability with `cad-skill setup-dwg --check-only --json`. When a tool is missing, keep the DXF and report the unavailable DWG step.
+
+Keep native DIMENSION and MULTILEADER objects. Run `cad-skill acceptance drawing.dxf --tier delivery` for file readback and independent PDF comparison. Interactive grips, font substitution and native associativity require separate checks in the requested desktop CAD application on a copy of the final file. Return any defects to the code that made the drawing.
 
 After local edits, use [neighbor review and environment checks](review-and-environment.md).
 

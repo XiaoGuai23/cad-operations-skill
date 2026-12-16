@@ -1302,9 +1302,6 @@ def compute_dxf_entity_graph_digest(
     return result_dict
 
 
-_DWG_CONV_STATUS_CACHE: dict[tuple[int, str, str, str, str], dict[str, Any]] = {}
-
-
 def compute_dwg_structure_digest(
     dwg_path: Path | str | None = None,
     *,
@@ -1312,26 +1309,16 @@ def compute_dwg_structure_digest(
 ) -> dict[str, Any]:
     """Compute a structural `AC10xx` header/section-map/CRC digest for a `.dwg` artifact.
 
-    When `dwg_path` is None and no DWG export converter (`dxf2dwg` / ODA / AutoCAD) is ready,
+    When `dwg_path` is None and the LibreDWG writer and reader are not both ready,
     records `status="converter_unavailable"` honestly without spoofing a fake DWG digest.
     """
     if dwg_path is None:
         if converter_status is None:
             from cad_skill_core.cad_drivers.native_ops import probe_dwg_converter_status
 
-            env_key = (
-                id(probe_dwg_converter_status),
-                os.environ.get("PATH", ""),
-                os.environ.get("ODA_FILE_CONVERTER_BIN", ""),
-                os.environ.get("LIBREDWG_DXF2DWG_BIN", ""),
-                os.environ.get("LIBREDWG_DWG2DXF_BIN", ""),
-            )
-            conv = _DWG_CONV_STATUS_CACHE.get(env_key)
-            if conv is None:
-                conv = dict(probe_dwg_converter_status())
-                if len(_DWG_CONV_STATUS_CACHE) >= 16:
-                    _DWG_CONV_STATUS_CACHE.clear()
-                _DWG_CONV_STATUS_CACHE[env_key] = conv
+            # File availability can change without a PATH or directory change.
+            # Only an explicitly supplied, request-scoped snapshot may be reused.
+            conv = probe_dwg_converter_status(libredwg_only=True)
         else:
             conv = dict(converter_status)
         export_ready = bool(conv.get("export_ready"))

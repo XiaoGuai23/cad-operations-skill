@@ -209,6 +209,196 @@ def test_studio_modular_asset_bundle_checks_individually_with_node() -> None:
             assert chk.returncode == 0, f"{name} failed node --check: {chk.stderr}"
 
 
+def test_studio_driver_checks_are_explicit_and_dwg_failure_offers_dxf(tmp_path: Path) -> None:
+    html = render_studio_html()
+    assert 'id="btnProbeDrivers"' in html
+    script = "\n".join([
+        CORE_UTILS_JS,
+        _section(html, "let pendingDwgUploadFile", "function renderReviseSidebar()"),
+        _section(html, "async function initStudio()", "    initStudio();"),
+        _section(html, "async function exportCurrentDrawingAsDwg", "async function createStudioCheckpoint"),
+        _section(html, "const MAX_STUDIO_UPLOAD_BYTES", 'document.getElementById("btnRunSync").onclick'),
+    ])
+    res = _run_node(tmp_path, script + r"""
+const calls = [], badges = [], alerts = [], activeTab = "revise", activeZone = "all";
+const elements = {btnProbeDrivers: {}, driverResults: {appendChild: b => badges.push(b.textContent)}, healthBadge: {}};
+global.document = {getElementById: id => elements[id], createElement: () => ({})};
+global.window = {location: {search: ""}};
+function bindStudioDelegatedEvents() {}
+function loadBuiltinStandardsStudio() {}
+function filterStudioZone() {}
+function bindProcessControls() {}
+function resizeCanvases() {}
+function refreshJobsDrawer2D() {}
+function renderReviseSidebar() {}
+function authHeaders() { return {}; }
+function setAlert(message) { alerts.push(message); }
+function getActiveVersionBinding2D() { return {dxfPath: "/part.dxf"}; }
+global.fetch = async url => {
+  calls.push(url);
+  const fail = url.includes("/uploads/") || url.endsWith("export-dwg");
+  return {ok: !fail, json: async () => fail ? {status: "dwg_converter_unavailable"}
+    : {drivers: {autocad: {status: "available"}}, ready: true, active_driver: "LibreDWG"}};
+};
+(async () => {
+  await initStudio();
+  await loadStudioFile({name: "part.dwg", size: 128});
+  await exportCurrentDrawingAsDwg();
+  const normal = calls.splice(0);
+  await elements.btnProbeDrivers.onclick();
+  console.log(JSON.stringify({normal, diagnostics: calls, badges, alerts}));
+})();
+""")
+    assert res["normal"] == ["/api/v1/health", "/api/v1/uploads/raw?filename=part.dwg", "/api/v1/tasks/export-dwg"]
+    assert res["diagnostics"] == ["/api/v1/drivers", "/api/v1/drivers/dwg-status"]
+    assert "AUTOCAD" in res["badges"][0] and "LibreDWG" in res["badges"][1]
+    assert sum("DXF" in msg and "不可用" in msg for msg in res["alerts"]) == 2
+
+
+def test_studio_generation_and_light_checks_disable_native_cad(tmp_path: Path) -> None:
+    html = render_studio_html()
+    drivers = _section(html, '<select id="selAcceptanceDriver"', "</select>")
+    assert re.findall(r'<option value="([^"]+)" selected', drivers) == ["opensource"]
+    assert all(f'value="{driver}"' in drivers for driver in ("auto", "autocad", "zwcad", "gstarcad"))
+    script = "\n".join([
+        CORE_UTILS_JS,
+        _section(html, "function buildGeneratePayload()", "function applyBridgePreset("),
+        _section(html, "async function runStudioUnifiedAcceptance", "function toggleOrRunActiveAcceptance2D"),
+    ])
+    change_driver = _section(html, 'const selAccDrv = document.getElementById("selAcceptanceDriver")', 'const selAccCtb =')
+    res = _run_node(tmp_path, script + r"""
+const activeTab = "model3d", versionStack2D = [], requests = [];
+const mode = {value: "brief_3d"}, driver = {value: "opensource"};
+const fields = {m3dMode: mode, chk3DWith2D: {checked: true}, m3dBriefTxt: {value: "part"}, selAcceptanceTier: {value: "light"}, selAcceptanceDriver: driver};
+global.document = {getElementById: id => fields[id]};
+function numField() { return 10; }
+function getActiveVersionBinding2D() { return {dxfPath: "/part.dxf"}; }
+function authHeaders() { return {}; }
+function setAlert() {}
+global.fetch = async (url, options) => {
+  requests.push(JSON.parse(options.body));
+  return {ok: false, status: 400, json: async () => ({})};
+};
+""" + change_driver + r"""
+(async () => {
+  const brief = buildGeneratePayload();
+  mode.value = "flange_3d";
+  const parametric = buildGeneratePayload();
+  await driver.onchange();
+  await runStudioUnifiedAcceptance();
+  delete fields.selAcceptanceDriver;
+  await runStudioUnifiedAcceptance("delivery");
+  fields.selAcceptanceDriver = driver;
+  fields.selAcceptanceTier.value = "delivery";
+  driver.value = "autocad";
+  await driver.onchange();
+  console.log(JSON.stringify({brief, parametric, requests}));
+})();
+""")
+    assert res["brief"]["run_native_cad"] is res["parametric"]["run_native_cad"] is False
+    light, default_delivery, delivery = res["requests"]
+    assert light["tier"] == "light" and light["run_native_delivery"] is False
+    assert default_delivery["driver_preference"] == "opensource" and default_delivery["run_native_delivery"] is True
+    assert delivery["driver_preference"] == "autocad" and delivery["run_native_delivery"] is None
+
+
+def test_projection_reports_catia_read_errors_and_passes_section_coordinates(tmp_path: Path) -> None:
+    html = render_studio_html()
+    assert ".catpart,.catproduct" in html.lower()
+    script = _section(html, "function syncProjectionFields()", "async function runStepBooleanStudio()")
+    res = _run_node(tmp_path, CORE_UTILS_JS + "\n" + script + r"""
+const external3DState = {primaryPath: "/part.CATPart", primaryName: "part.CATPart"};
+const fields = {ext3dAction: {value: "project_analytic_hlr"}, ext3dSection: {value: "half"},
+                ext3dY: {value: "0"}, ext3dScale: {value: "1:2"}, ext3dSheet: {value: "A2"}};
+global.document = {getElementById: id => fields[id]};
+const alerts = [], calls = [];
+function authHeaders() { return {}; }
+function setAlert(message, kind) { alerts.push({message, kind}); }
+function displayTaskResult() { throw new Error("unexpected success"); }
+global.fetch = async (url, options) => {
+  calls.push(JSON.parse(options.body));
+  return {ok: calls.length === 1, json: async () => ({status: "failed", detail: "CATIA reader unavailable"})};
+};
+(async () => {
+  syncProjectionFields();
+  await runExternal3DProjectStudio();
+  fields.ext3dAction.value = "project_hlr";
+  fields.ext3dSection.value = "none";
+  syncProjectionFields();
+  await runExternal3DProjectStudio();
+  console.log(JSON.stringify({alerts, calls}));
+})();
+""")
+    analytic, sheet = res["calls"]
+    assert analytic["action"] == "project_analytic_hlr" and analytic["y_plane"] == 0
+    assert "scale" not in analytic and "sheet_size" not in analytic
+    assert sheet["y_plane"] is None and sheet["scale"] == "1:2" and sheet["sheet_size"] == "A2"
+    assert sum(a.get("kind") == "error" and "reader unavailable" in a["message"] for a in res["alerts"]) == 2
+
+
+def test_studio_companion_and_read_only_preflight_keep_partial_status(tmp_path: Path) -> None:
+    html = render_studio_html()
+    assert 'id="ext3dCompanion" type="file" accept=".step,.stp"' in html
+    script = _section(html, "function syncProjectionFields()", "async function runStepBooleanStudio()")
+    result = _run_node(tmp_path, CORE_UTILS_JS + "\n" + script + r"""
+const external3DState = {primaryPath: "/part.CATProduct", primaryName: "part.CATProduct"};
+const MAX_STUDIO_UPLOAD_BYTES = 32 * 1024 * 1024;
+const fields = {ext3dAction: {value: "project_hlr"}, ext3dSection: {value: "none"}, ext3dY: {},
+                ext3dCompanion: {files: [{name: "frame.StP", size: 32}]}, ext3dCompanionGroup: {},
+                ext3dPreflightResult: {}, ext3dPreflight: {}, ext3dBooleanGroup: {}, ext3dAnalyticOption: {},
+                ext3dScale: {value: "auto"}, ext3dSheet: {value: "A3"}};
+global.document = {getElementById: id => fields[id]};
+const alerts = [], calls = [], shown = [];
+function authHeaders() { return {}; }
+function setAlert(message, kind) { alerts.push({message, kind}); }
+function displayTaskResult(d) { shown.push(d.status); }
+global.fetch = async (url, options) => {
+  if (url.startsWith("/api/v1/uploads/raw?")) {
+    calls.push(options.body.name);
+    return {ok: true, json: async () => ({uploaded_path: "/uploads/assembly.StP"})};
+  }
+  const args = JSON.parse(options.body);
+  calls.push(args);
+  const payload = args.action === "read_xcaf_bom"
+    ? {status: "partial", assembly_name: "frame", instance_count: 7, reference_count: 2}
+    : args.action === "inspect_catpart" ? {status: "partial", conversion_status: "blocked",
+                                           entity_counts: {faces: 17, bodies: 1}}
+    : {status: "partial", task_status: "passed", artifacts: [{name: "sheet.dxf"}], scale: "1:1"};
+  return {ok: true, json: async () => payload};
+};
+(async () => {
+  syncProjectionFields();
+  const before = [fields.ext3dCompanionGroup.hidden, fields.ext3dBooleanGroup.hidden, fields.ext3dPreflight.hidden];
+  await inspectCatiaProduct();
+  const report = fields.ext3dPreflightResult.textContent;
+  const disabled = fields.ext3dAnalyticOption.disabled;
+  await runExternal3DProjectStudio();
+  fields.ext3dCompanion.files = [];
+  await runExternal3DProjectStudio();
+  external3DState.primaryPath = "/piece.CATPart";
+  fields.ext3dAction.value = "project_analytic_hlr";
+  syncProjectionFields();
+  await inspectCatiaProduct();
+  await runExternal3DProjectStudio();
+  console.log(JSON.stringify({calls, alerts, shown, before, report, after: fields.ext3dCompanionGroup.hidden,
+                              options: [disabled, fields.ext3dAnalyticOption.disabled, fields.ext3dPreflight.hidden],
+                              partReport: fields.ext3dPreflightResult.textContent}));
+})();
+""")
+    assert result["before"] == [False, True, False] and result["after"] is True
+    preflight, upload, sheet, part, analytic = result["calls"]
+    assert result["options"] == [True, False, False]
+    assert part == {"input_3d_path": "/piece.CATPart", "action": "inspect_catpart"}
+    assert "17 个面" in result["partReport"] and "请提供同版 STEP" in result["partReport"]
+    assert any("选择同版本的装配 STEP" in a["message"] for a in result["alerts"])
+    assert preflight == {"input_3d_path": "/part.CATProduct", "action": "read_xcaf_bom"}
+    assert "partial" in result["report"] and "7 个实例名称" in result["report"]
+    assert upload == "frame.StP" and sheet["companion_step_path"] == "/uploads/assembly.StP"
+    assert "companion_step_path" not in analytic
+    assert result["shown"] == ["partial", "partial"]
+    assert sum(a.get("kind") == "warn" and "待复核" in a["message"] for a in result["alerts"]) == 2
+
+
 def test_raw_binary_upload_and_size_precheck_in_studio_js(tmp_path: Path) -> None:
     html = render_studio_html()
     upload_fn = _section(html, "const MAX_STUDIO_UPLOAD_BYTES", 'document.getElementById("btnRunSync").onclick')

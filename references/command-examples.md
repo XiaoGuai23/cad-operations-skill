@@ -2,12 +2,14 @@
 
 All commands below work from **any working directory** once `cad-2d-skill` (`2.16.0`) is installed (via `pip install` wheel or editable install).
 
+Keep source files read-only and use separate working and output directories. Use code for drafting, projection, revisions, annotations, previews and delivery. For DWG input or export, use LibreDWG by default. If a required converter is missing, request DXF input or deliver the available DXF and report the unverified DWG step.
+
 ## Quick domain commands
 
 HVAC heating drawing set & Tianzheng T20/TArch binary proxy reconstruction (`GB/T 50114-2010`, available via both `cad-skill` CLI and MCP tools `cad_reconstruct_tianzheng` / `cad_generate_hvac` / `cad_audit_hvac`):
 
 ```powershell
-cad-skill reconstruct-tianzheng arch_base.dwg --out output/hvac/arch_clean.dxf --json
+cad-skill reconstruct-tianzheng arch_base.dxf --out output/hvac/arch_clean.dxf --json
 cad-skill generate-hvac --model heating_network_model.json --base-dxf output/hvac/arch_clean.dxf --out output/hvac/dxf --json
 cad-skill audit-hvac heating_network_model.json --dxf-dir output/hvac/dxf --json
 ```
@@ -54,19 +56,6 @@ cad-skill generate-civil full_set --spec path/to/bridge_3x30m_spec.json --out ou
 cad-skill bridge-suite --preset custom --params path/to/bridge_3x30m_spec.json --out output/bridge_suite --with-thesis --json
 ```
 
-Open a generated CAD file in AutoCAD when configured:
-
-```powershell
-& $env:AUTOCAD_EXE "output\pavement\pavement_structure.dxf"
-```
-
-Start a local SolidWorks MCP server for diagnostics when installed:
-
-```powershell
-Set-Location -LiteralPath $env:SOLIDWORKS_MCP_HOME
-& ".\.venv\Scripts\python.exe" -m solidworks_mcp.server
-```
-
 ## Unified `cad-skill` commands (2D, 3D, Revision, Acceptance, Drivers, MCP & Web Studio)
 
 Compile an engineering brief / table into a validated `DrawingSpec` and learn standards from a sample DXF:
@@ -86,6 +75,24 @@ cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --js
 
 ### External STEP models
 
+For [CATIA V5 files](catia-v5-and-step.md), run a preflight before conversion. Keep the returned review status with the STEP, assembly BOM and projected sheet.
+
+```powershell
+cad-skill project-3d part.CATPart --action inspect-catpart --json
+cad-skill project-3d product.CATProduct --action read-xcaf-bom --json
+cad-skill project-3d part.CATPart --action convert-step --reference-step independent.stp --out output/checked --json
+cad-skill project-3d part.CATPart --action convert-step --include-planar-fills --out output/mixed-review --json
+cad-skill project-3d product.CATProduct --companion-step verified-assembly.step --out output/assembly-sheet --json
+```
+
+Check `source_import.conversion.repairs` and `native_fill_inventory` for recovery evidence. A result with `unresolved_native_fills=true` covers solid geometry only. For separate review of supported triangles, rectangles, discs or annuli, use `--include-planar-fills` on a single native part without a reference or companion STEP. Keep a result marked `solid_only=false` separate from solid projections and assembly inputs. Visibility and suppression remain unverified.
+
+For a projected sheet with previews, use the code-based projection path. Check the section metadata and verify hole diameters, locations and key dimensions against the model before release. A generated `.scr` is a static file and should not be executed for this workflow.
+
+```powershell
+cad-skill project-3d part.step --views front top left --section half --out output/projected --json
+```
+
 Install the optional backend in the environment that provides `cad-skill`. From a repository checkout:
 
 ```sh
@@ -98,17 +105,18 @@ Use `boolean-step` for two solid models in the same coordinate system. Choose `c
 
 The front view looks from −Y, with +Z up. The top view sits below the front view and the left view to its right. Each view has separate visible and hidden layers. Lines, circles and circular arcs remain native DXF entities. Other projected curves use polylines with a requested deflection in millimetres. The output is an undimensioned three-view drawing.
 
-Probe local AutoCAD (2021–2026), domestic CAD drivers (中望 ZWCAD / 浩辰 GstarCAD / CAXA / ODA), and portable LibreDWG, score drawings on the 100-point rubric, archive regressions, or run tiered acceptance:
+### Code-based checks and delivery
+
+Choose the commands needed for the task. Use `--driver opensource` explicitly for formal delivery. Open-source checks establish file-level results only. Report commercial CAD compatibility separately.
 
 ```powershell
-cad-skill drivers --json
-cad-skill setup-dwg --check-only --json
-cad-skill setup-dwg --json
+cad-skill doctor --skip-native --json
 cad-skill verify-roundtrip before.dxf after.dxf --json
 cad-skill score-drawing output/drawing.dxf --json
 cad-skill benchmark-cad1k --out output/cad1k-eval --json
 cad-skill record-regression output/revised/drawing.dxf --case-id REG-001 --title "Flange hole resize" --prompt "把孔径改为 Ø16" --json
 cad-skill acceptance output/drawing.dxf --tier light --json
+cad-skill acceptance output/drawing.dxf --tier delivery --driver opensource --delivery-dir output/products --out output/acceptance.json --json
 ```
 
 Start the MCP Server (`stdio`) or Web Auto-Drafting Studio (`http://127.0.0.1:8765/studio`):
@@ -117,3 +125,11 @@ Start the MCP Server (`stdio`) or Web Auto-Drafting Studio (`http://127.0.0.1:87
 cad-skill mcp-stdio --workspace output/mcp_workspace
 cad-skill mcp-http --host 127.0.0.1 --port 8765 --workspace output/mcp_workspace
 ```
+
+### Optional diagnostics and legacy interfaces
+
+Use `cad-skill setup-dwg --check-only --json` to check converter readiness separately. The installation command `cad-skill setup-dwg --json` downloads and configures LibreDWG. Neither is a required drafting step.
+
+Only when the user requests desktop CAD verification, follow the [finished-copy checks](review-and-environment.md#用户要求桌面-cad-验收时). For explicit environment diagnostics, `cad-skill drivers --json` probes AutoCAD (2021–2026), ZWCAD, GstarCAD, CAXA and ODA. Correct defects in code and regenerate the files before repeating the checks.
+
+Legacy installations may use `$env:AUTOCAD_EXE` or run the Python module `solidworks_mcp.server` from `$env:SOLIDWORKS_MCP_HOME`. These are compatibility references only. Do not attach to an active session or use it to generate deliverables.
