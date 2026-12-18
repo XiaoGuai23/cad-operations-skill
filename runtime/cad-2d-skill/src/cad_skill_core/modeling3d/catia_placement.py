@@ -123,6 +123,7 @@ def crosscheck_catia_placements(
     units: str,
     document_labels: dict[str, str] | None = None,
     _native_step_for: Callable[[str], Path] | None = None,
+    _identity_display=None,
 ) -> dict:
     """Correlate positions by ordered mesh topology and transformed coordinates.
 
@@ -281,6 +282,11 @@ def crosscheck_catia_placements(
 
     unresolved = sum(row["instance_name"] is None for row in rows)
     conflicts = sum(row["conflict"] is not None for row in rows)
+    if _identity_display is not None and not (unresolved or conflicts or aliases) and len(native) == len(matched):
+        for row in rows:
+            detail = _identity_display.compare(row, local_parts, segments, sources, assembly_source)
+            if detail:
+                row["display_mesh_check"] = detail
     warnings = ["STL units are caller-confirmed. Native constraints, component links and parent frames require review."]
     if aliases:
         warnings.append("STL filename aliases require document, geometry and native position checks before export.")

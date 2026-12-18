@@ -129,6 +129,11 @@ class AnnotationLayout:
     allowed_contact: tuple[str, ...] = ()
     entity_handles: tuple[str, ...] = ()
     dim_kind: str = "aligned"
+    # Source-view coordinates at each end of a projected overall dimension,
+    # ordered as low/high extension choices on the two sides of the view.
+    projection_extrema: tuple[tuple[float, float], ...] = ()
+    shaft_diameter: bool = False
+    shaft_station: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

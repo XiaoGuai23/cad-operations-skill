@@ -17,12 +17,14 @@ Supported Geometric Feature Primitives (beyond delete/move/resize/text):
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
 import json
 from math import acos, atan2, cos, degrees, hypot, isclose, isfinite, pi, radians, sin, tan
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 from typing import Annotated, Any, Literal, Union
 import urllib.request
@@ -30,7 +32,7 @@ import urllib.request
 import ezdxf
 from ezdxf import bbox
 from ezdxf.math import Matrix44
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
 
 from cad_skill_core.dxf_safety import read_dxf_private
 
@@ -270,12 +272,22 @@ RevisionIROperation = Annotated[
 ]
 
 
+class _ReplayContext(_StrictIRBase):
+    """Selection inputs and expected resolutions, never a grant of edit rights."""
+
+    region_box: tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat] | None
+    candidate_handles: list[str] | None
+    selected_handles: list[str]
+    hole_centers: list[tuple[FiniteFloat, FiniteFloat]]
+
+
 class StructuredRevisionIR(_StrictIRBase):
     schema_version: Literal["cad-revision-ir/v2", "cad-revision-ir/v2.3"] = "cad-revision-ir/v2"
     baseline_sha256: str | None = None
     operations: list[RevisionIROperation] = Field(min_length=1)
     post_conditions: list[PostConditionSpec] = Field(default_factory=list)
     rationale_zh: str = ""
+    replay_context: _ReplayContext | None = None
 
 
 # ======================================================================
@@ -515,37 +527,28 @@ def _apply_corner_to_lwpolyline(
         raise RevisionError(f"开放多段线 #{poly.dxf.handle} 无内部拐角顶点。")
 
     wcs_pts = [ocs_to_wcs_2d(poly, (pt[0], pt[1])) for pt in raw_pts]
-    target_indices: list[int] = []
-    if region_box is not None and len(region_box) == 4:
+    if region_box is not None:
         rx0, ry0, rx1, ry1 = (
             min(region_box[0], region_box[2]),
             min(region_box[1], region_box[3]),
             max(region_box[0], region_box[2]),
             max(region_box[1], region_box[3]),
         )
-        in_box = [idx for idx in valid_indices if rx0 <= wcs_pts[idx][0] <= rx1 and ry0 <= wcs_pts[idx][1] <= ry1]
-        if all_in_region and in_box:
-            target_indices = in_box
-        elif in_box and corner_hint is None:
-            if len(in_box) == 1:
-                target_indices = in_box
-            else:
-                cx, cy = 0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1)
-                target_indices = [min(in_box, key=lambda idx: hypot(wcs_pts[idx][0] - cx, wcs_pts[idx][1] - cy))]
+        valid_indices = [
+            idx for idx in valid_indices if rx0 <= wcs_pts[idx][0] <= rx1 and ry0 <= wcs_pts[idx][1] <= ry1
+        ]
+        if not valid_indices:
+            raise RevisionError(f"多段线 #{poly.dxf.handle} 在 region_box 内没有可编辑拐角。")
+        if corner_hint is None:
+            corner_hint = (0.5 * (rx0 + rx1), 0.5 * (ry0 + ry1))
 
-    if not target_indices:
-        if all_in_region and region_box is None:
-            target_indices = valid_indices
-        elif corner_hint is not None:
-            hx, hy = corner_hint
-            target_indices = [min(valid_indices, key=lambda idx: hypot(wcs_pts[idx][0] - hx, wcs_pts[idx][1] - hy))]
-        elif region_box is not None and len(region_box) == 4:
-            cx, cy = 0.5 * (region_box[0] + region_box[2]), 0.5 * (region_box[1] + region_box[3])
-            target_indices = [min(valid_indices, key=lambda idx: hypot(wcs_pts[idx][0] - cx, wcs_pts[idx][1] - cy))]
-        else:
-            target_indices = [valid_indices[0]]
-
-    target_set = set(target_indices)
+    if all_in_region:
+        target_set = set(valid_indices)
+    elif corner_hint is not None:
+        hx, hy = corner_hint
+        target_set = {min(valid_indices, key=lambda idx: hypot(wcs_pts[idx][0] - hx, wcs_pts[idx][1] - hy))}
+    else:
+        target_set = {valid_indices[0]}
     new_pts: list[tuple[float, float, float, float, float]] = []
     beveled_any = False
 
@@ -720,7 +723,7 @@ def _point_on_wcs_circular(point_wcs, curve, center_wcs, radius: float, tol: flo
     return True
 
 
-def _sync_circle_dimensions(msp, curves, diameter, translation=(0.0, 0.0), moved_handles=()):
+def _sync_circle_dimensions(msp, curves, diameter, translation=(0.0, 0.0), moved_handles=(), *, authorize):
     """Resize the original definition points of dimensions attached to the selected curves."""
     from ezdxf.math import Vec3
     from .edits import _radial
@@ -750,6 +753,8 @@ def _sync_circle_dimensions(msp, curves, diameter, translation=(0.0, 0.0), moved
             old_nominal = radius if kind == 4 else 2 * radius
             if not isclose(float(dim.get_measurement()), old_nominal, rel_tol=1e-4, abs_tol=tol):
                 continue
+            handle = dim.dxf.handle.upper()
+            authorize([handle])
             new_nominal = diameter / 2 if kind == 4 else diameter
             if kind != 4:
                 setattr(dim.dxf, first, _radial(a, center_3d, diameter / 2))
@@ -763,7 +768,6 @@ def _sync_circle_dimensions(msp, curves, diameter, translation=(0.0, 0.0), moved
                 if updated == text:
                     raise RevisionError(f"无法同步标注 #{dim.dxf.handle} 的自定义文字 {text!r}。")
                 dim.dxf.text = updated
-            handle = dim.dxf.handle.upper()
             if any(translation) and handle not in moved_handles:
                 dim.translate(*translation, 0.0)
             dim.dxf.actual_measurement = new_nominal
@@ -773,6 +777,46 @@ def _sync_circle_dimensions(msp, curves, diameter, translation=(0.0, 0.0), moved
     return synced
 
 
+def _publish_new_revision(staged: Path, target: Path) -> None:
+    """Publish a complete candidate in one filesystem operation that cannot replace a peer."""
+    try:
+        if os.name == "nt":
+            # On Windows os.rename fails if the destination exists. POSIX rename overwrites.
+            os.rename(staged, target)
+        else:
+            os.link(staged, target)
+    except FileExistsError as exc:
+        raise RevisionError(f"修订目标已存在，请改用新的输出目录或文件名：{target}") from exc
+    except OSError as exc:
+        raise RevisionError(f"无法安全发布修订副本 {target}：{exc}") from exc
+
+
+def _verify_staged_scope(
+    before: ezdxf.document.Drawing,
+    before_snap: dict,
+    baseline: Path,
+    staged: Path,
+    planned_handles: set[str],
+    additions: list[dict[str, Any]],
+    created_handles: set[str],
+) -> None:
+    """Check the serialized file against the pre-edit plan independently of operation logs."""
+    from cad_skill_core.inspection.revision_scope import match_planned_additions, structural_changes
+
+    after = read_dxf_private(staged)
+    added, differences = match_planned_additions(before, after, additions)
+    if differences or added != created_handles:
+        raise RevisionError(f"重读后新增图元类型、图层、数量或句柄不符：{differences}")
+    unexpected = compare_untouched(before_snap, snapshot_modelspace(after), planned_handles | added, 1e-4)
+    if unexpected:
+        raise RevisionError(f"重读后检测到未经授权的模型空间变更：{unexpected}")
+    changes = structural_changes(
+        before, after, baseline, staged, tolerance=1e-4, permitted_additions=added, permitted_changes=planned_handles
+    )
+    if changes:
+        raise RevisionError(f"重读后检测到图纸结构异常或未经授权的变更：{changes}")
+
+
 def execute_revision_ir(
     dxf_path: Path | str,
     output_dir: Path | str,
@@ -780,18 +824,69 @@ def execute_revision_ir(
     *,
     region_box: Sequence[float] | None = None,
     candidate_handles: Sequence[str] | None = None,
+    authorized_handles: Sequence[str] | None = None,
     expected_sha256: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Validate and atomically execute a `StructuredRevisionIR` against a DXF drawing."""
-    src_path = Path(dxf_path).expanduser().resolve(strict=True)
+    """Execute against a pinned snapshot and publish only to a new destination.
+
+    Candidates constrain selection. An explicit authorization limits changes to original
+    handles, including synchronized dimensions. Without either version parameter, legacy
+    callers bind to the current snapshot. A preview returns a versioned IR for replay.
+    """
+    src_path = Path(dxf_path).expanduser().absolute()
     current_sha = sha256_file(src_path)
+    parsed_ir = (
+        ir.model_copy(deep=True) if isinstance(ir, StructuredRevisionIR) else StructuredRevisionIR.model_validate(ir)
+    )
+    versions = (expected_sha256, parsed_ir.baseline_sha256)
+    if parsed_ir.replay_context is not None and not parsed_ir.baseline_sha256:
+        raise RevisionError("回放选区必须保留预演时的 baseline_sha256。")
+    if any(v is not None and (not isinstance(v, str) or v.lower() != current_sha) for v in versions):
+        raise RevisionError("expected_sha256、baseline_sha256 和当前图纸版本不一致，请重新获取基线。")
+    parsed_ir.baseline_sha256 = current_sha
 
-    parsed_ir = ir if isinstance(ir, StructuredRevisionIR) else StructuredRevisionIR.model_validate(ir)
-    check_sha = expected_sha256 or parsed_ir.baseline_sha256
-    if check_sha and check_sha.lower() != current_sha.lower():
-        raise RevisionError("图纸哈希已变化（baseline_sha256 不匹配），请刷新最新图纸后重试。")
+    # Resolve the directory, never the final filename (which may be a dangling symlink).
+    output = Path(output_dir).expanduser()
+    target = output if output.suffix.lower() == ".dxf" and not output.is_dir() else output / "revised.dxf"
+    target = target.parent.resolve() / target.name
+    if not dry_run:
+        if os.path.lexists(target):
+            raise RevisionError(f"修订目标已存在，请改用新的输出目录或文件名：{target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
 
+    with tempfile.TemporaryDirectory(prefix=".revision-", dir=None if dry_run else target.parent) as folder:
+        baseline = Path(folder) / "baseline.dxf"
+        staged = Path(folder) / "candidate.dxf"
+        shutil.copyfile(src_path, baseline)
+        if sha256_file(baseline) != current_sha:
+            raise RevisionError("读取图纸期间 baseline_sha256 发生变化，请重新获取基线。")
+        result = _revise_snapshot(
+            baseline, staged, parsed_ir, current_sha, region_box, candidate_handles, authorized_handles, dry_run
+        )
+        result["baseline_source"] = "snapshot" if versions == (None, None) else "provided"
+        result["output_path"] = None if dry_run else str(target)
+        try:
+            source_sha = sha256_file(src_path)
+        except OSError as exc:
+            raise RevisionError("发布前无法重新核对源图 baseline_sha256。") from exc
+        if source_sha != current_sha:
+            raise RevisionError("发布前源图 baseline_sha256 已变化，请重新获取基线。")
+        if not dry_run:
+            _publish_new_revision(staged, target)
+        return result
+
+
+def _revise_snapshot(
+    src_path: Path,
+    staged: Path,
+    parsed_ir: StructuredRevisionIR,
+    current_sha: str,
+    region_box: Sequence[float] | None,
+    candidate_handles: Sequence[str] | None,
+    authorized_handles: Sequence[str] | None,
+    dry_run: bool,
+) -> dict[str, Any]:
     doc = read_dxf_private(src_path)
     doc_units = int(getattr(doc, "units", 4) or 0)
     from .post_verify import resolve_document_dimlfac
@@ -823,25 +918,73 @@ def execute_revision_ir(
         for e in msp
         if e.is_alive and (e.dxftype() == "ACAD_PROXY_ENTITY" or is_xref_insert(doc, e)[0])
     }
-    cand_upper = [str(h).upper() for h in (candidate_handles or []) if h]
-    all_additive_ops = bool(parsed_ir.operations) and all(
-        isinstance(_st, (AddCircleHoleOp, AddBoltCircleOp)) for _st in parsed_ir.operations
-    )
-    op_handles_upper = [] if all_additive_ops else list(cand_upper)
-    for _st in parsed_ir.operations:
-        for _attr in ("handles", "target_handles"):
-            for _hv in getattr(_st, _attr, ()) or ():
-                if _hv:
-                    op_handles_upper.append(str(_hv).upper())
-        _ref_h = getattr(_st, "reference_handle", None)
-        if _ref_h and not isinstance(_st, (AddCircleHoleOp, AddBoltCircleOp)):
-            op_handles_upper.append(str(_ref_h).upper())
-    if op_handles_upper:
-        guard_protected_ecosystem_handles(doc, op_handles_upper)
+    if region_box is not None:
+        if len(region_box) != 4 or not all(isfinite(v) for v in region_box):
+            raise RevisionError("region_box 须包含四个有限坐标。")
+        region_box = tuple(region_box)
+    if isinstance(candidate_handles, (str, bytes)) or isinstance(authorized_handles, (str, bytes)):
+        raise RevisionError("candidate_handles 和 authorized_handles 必须是句柄列表。")
+    cand_upper = list(dict.fromkeys(str(h).strip().upper() for h in (candidate_handles or []) if h))
+    replay = parsed_ir.replay_context
+    if replay is not None:
+        if region_box is not None and region_box != replay.region_box:
+            raise RevisionError("region_box 与预演选区不一致，请重新预演。")
+        region_box = replay.region_box
+        if replay.candidate_handles is not None:
+            # Keep the original ordering for implicit references and tie breaks.
+            # An outer selector can never be widened by the supplied IR.
+            if candidate_handles is not None and not set(replay.candidate_handles).issubset(cand_upper):
+                raise RevisionError("candidate_handles 不包含预演候选，请重新预演。")
+            candidate_handles = replay.candidate_handles
+            cand_upper = list(dict.fromkeys(h.strip().upper() for h in candidate_handles if h))
+    candidates = set(cand_upper) if candidate_handles is not None else None
+    permission = None if authorized_handles is None else {str(h).strip().upper() for h in authorized_handles}
+    originals = {str(e.dxf.handle).upper(): e for e in msp if e.is_alive}
+    planned_handles: set[str] = set()
+    planned_additions: Counter[tuple[str, str]] = Counter()
+    hole_centers: list[tuple[float, float]] = []
+
+    def check_permission(handles: set[str]) -> None:
+        if permission is not None and (denied := handles - permission):
+            raise RevisionError(f"图元未获 authorized_handles 授权：{sorted(denied)}")
+
+    def authorize(handles: Iterable[str]) -> None:
+        # Resolve each operation's concrete targets before its first write. A filtered
+        # candidate that was never selected must remain protected by the readback check.
+        selected = {h for h in handles if h in originals}
+        check_permission(selected)
+        planned_handles.update(selected)
+
+    for step in parsed_ir.operations:
+        if isinstance(step, (AddCircleHoleOp, AddBoltCircleOp)):
+            explicit = {step.reference_handle.upper()} if step.reference_handle else set()
+        else:
+            explicit = {h.upper() for h in getattr(step, "handles", ())}
+        if candidates is not None and (conflict := explicit - candidates):
+            raise RevisionError(f"操作目标超出 candidate_handles 候选范围：{sorted(conflict)}")
+        if missing := explicit - originals.keys():
+            raise RevisionError(f"基线模型空间中不存在指定图元：{sorted(missing)}")
+        if isinstance(step, (AddCircleHoleOp, AddBoltCircleOp)):
+            continue
+        if not (isinstance(step, MirrorEntitiesOp) and step.keep_original):
+            check_permission(explicit)
+        if isinstance(step, ModifyWhereOp):
+            continue  # The batch filter intersects candidates with both boxes below.
+        pool = explicit or set(cand_upper)
+        guard_protected_ecosystem_handles(doc, sorted(pool))
+        if region_box is not None and not isinstance(step, (ChamferCornerOp, FilletCornerOp)):
+            # Corners have their own vertex/intersection selection, as edges can extend
+            # beyond the marquee. Whole-entity edits require full enclosure at baseline.
+            for handle in pool:
+                if handle in originals and not _inside_batch_boxes(originals[handle], [region_box]):
+                    raise RevisionError(f"图元 #{handle} 超出 region_box 选区。")
 
     try:
         for step in parsed_ir.operations:
             by_handle = {str(e.dxf.handle).upper(): e for e in msp if e.is_alive}
+            if isinstance(step, (AddCircleHoleOp, AddBoltCircleOp)) and step.reference_handle:
+                if step.reference_handle.upper() not in by_handle:
+                    raise RevisionError(f"参考图元 #{step.reference_handle} 已被前序操作删除，无法定位新孔。")
 
             if isinstance(step, AddCircleHoleOp):
                 d_unit = step.diameter_unit if step.diameter_unit is not None else step.unit
@@ -865,6 +1008,10 @@ def execute_revision_ir(
                 else:
                     raise RevisionError("新增圆孔需要指定圆心坐标、参考图元或框选位置。")
 
+                hole_centers.append((cx, cy))
+                planned_additions["CIRCLE", step.layer] += 1
+                if step.with_centerlines:
+                    planned_additions["LINE", "CENTER"] += 2
                 _ensure_layer(doc, step.layer)
                 cir = msp.add_circle((cx, cy), dia / 2.0, dxfattribs={"layer": step.layer})
                 added_handles.append(str(cir.dxf.handle).upper())
@@ -912,6 +1059,10 @@ def execute_revision_ir(
                     else:
                         cx, cy = 0.0, 0.0
 
+                hole_centers.append((cx, cy))
+                planned_additions["CIRCLE", step.layer] += step.count
+                if step.with_pitch_circle:
+                    planned_additions["CIRCLE", "CENTER"] += 1
                 _ensure_layer(doc, step.layer)
                 r_pcd = pcd / 2.0
                 for k in range(step.count):
@@ -980,12 +1131,19 @@ def execute_revision_ir(
                             )
                             if ip is None:
                                 continue
+                            if region_box is not None:
+                                x0, y0, x1, y1 = region_box
+                                if not (min(x0, x1) <= ip[0] <= max(x0, x1) and min(y0, y1) <= ip[1] <= max(y0, y1)):
+                                    continue
                             d_score = hypot(ip[0] - ref_pt[0], ip[1] - ref_pt[1]) if ref_pt else 0.0
                             if d_score < best_dist:
                                 best_dist = d_score
                                 best_pair = (la, lb)
                     if best_pair is None:
-                        raise RevisionError("选中的两条直线平行，无法倒角/倒圆角。")
+                        raise RevisionError("选中的两条直线平行或交点在选区外，无法倒角/倒圆角。")
+                    authorize(e.dxf.handle.upper() for e in best_pair)
+                    layer = str(best_pair[0].dxf.get("layer", "OUTLINE"))
+                    planned_additions["LINE" if is_chamfer else "ARC", layer] += 1
                     mod_h, add_h = _apply_corner_to_two_lines(
                         msp,
                         best_pair[0],
@@ -999,6 +1157,7 @@ def execute_revision_ir(
                     added_handles.extend(add_h)
                 elif poly_ents:
                     target_poly = poly_ents[0]
+                    authorize([target_poly.dxf.handle.upper()])
                     _apply_corner_to_lwpolyline(
                         target_poly,
                         mode="chamfer" if is_chamfer else "fillet",
@@ -1065,6 +1224,11 @@ def execute_revision_ir(
                     )
                     p0, ux, uy = (ax, 0.0), 0.0, 1.0
 
+                src_ents = [e for e in src_ents if e.dxftype() in {"LINE", "CIRCLE", "ARC", "LWPOLYLINE", "TEXT"}]
+                if not step.keep_original:
+                    authorize(e.dxf.handle.upper() for e in src_ents)
+                for ent in src_ents:
+                    planned_additions[ent.dxftype(), str(ent.dxf.get("layer", "OUTLINE"))] += 1
                 step_added: list[str] = []
                 for ent in src_ents:
                     cloned = _mirror_single_entity(msp, ent, p0, ux, uy)
@@ -1107,6 +1271,7 @@ def execute_revision_ir(
                     del_targets.append(h)
                 if not del_targets:
                     raise RevisionError("删除操作未命中匹配条件的可删除图元。")
+                authorize(del_targets)
                 for h in del_targets:
                     msp.delete_entity(by_handle[h])
                     deleted_handles.append(h)
@@ -1125,6 +1290,7 @@ def execute_revision_ir(
                 dx_doc = _scale_ir_to_doc(step.dx, ux_tok)
                 dy_doc = _scale_ir_to_doc(step.dy, uy_tok)
                 mat = Matrix44.translate(dx_doc, dy_doc, 0.0)
+                authorize(mv_targets)
                 for h in mv_targets:
                     by_handle[h].transform(mat)
                     modified_handles.append(h)
@@ -1158,8 +1324,9 @@ def execute_revision_ir(
                 nu = step.new_diameter_unit if step.new_diameter_unit is not None else step.unit
                 new_d_doc = _scale_ir_to_doc(step.new_diameter, nu)
                 new_r_doc = new_d_doc / 2.0
+                authorize(cir_cands)
                 dimensions = _sync_circle_dimensions(
-                    msp, [by_handle[h] for h in cir_cands], new_d_doc
+                    msp, [by_handle[h] for h in cir_cands], new_d_doc, authorize=authorize
                 ) if step.sync_dimensions else {}
                 modified_handles.extend(dimensions)
                 final_dim_measurements.update(dimensions)
@@ -1190,6 +1357,7 @@ def execute_revision_ir(
                     and str(by_handle[h].dxf.get("layer", "")).upper() not in {"FRAME", "CENTER", "DIM"}
                 ]
                 if poly_h:
+                    authorize(poly_h[:1])
                     p_ent = by_handle[poly_h[0]]
                     pts = list(p_ent.get_points("xyseb"))
                     wcs_xy = [ocs_to_wcs_2d(p_ent, (float(p[0]), float(p[1]))) for p in pts]
@@ -1264,6 +1432,7 @@ def execute_revision_ir(
                     final_linear_span_doc[poly_h[0]] = (new_len_doc, ax_mode)
                     summaries.append(f"已将轮廓 #{poly_h[0]} 跨度调整为 {new_len_doc:g}")
                 elif line_h:
+                    authorize(line_h[:1])
                     l_ent = by_handle[line_h[0]]
                     sx, sy, sz = float(l_ent.dxf.start.x), float(l_ent.dxf.start.y), float(l_ent.dxf.start.z)
                     ex, ey, ez = float(l_ent.dxf.end.x), float(l_ent.dxf.end.y), float(l_ent.dxf.end.z)
@@ -1295,6 +1464,7 @@ def execute_revision_ir(
                     ]
                 if not txt_h:
                     raise RevisionError("文字修改操作未命中匹配的文字图元。")
+                authorize(txt_h)
                 for h in txt_h:
                     ent = by_handle[h]
                     if ent.dxftype() == "DIMENSION":
@@ -1383,6 +1553,7 @@ def execute_revision_ir(
                     raise RevisionError("modify_where 条件筛选未命中任何匹配的图元。")
 
                 guard_protected_ecosystem_handles(doc, matched_h)
+                authorize(matched_h)
 
                 if step.delete:
                     for h in matched_h:
@@ -1398,7 +1569,9 @@ def execute_revision_ir(
                     mat_mw = Matrix44.translate(dx_mw, dy_mw, 0.0) if (abs(dx_mw) > 1e-9 or abs(dy_mw) > 1e-9) else None
                     if new_d_mw is not None and step.sync_dimensions:
                         curves = [by_handle[h] for h in matched_h if by_handle[h].dxftype() in {"CIRCLE", "ARC"}]
-                        synced = _sync_circle_dimensions(msp, curves, new_d_mw, (dx_mw, dy_mw), set(matched_h))
+                        synced = _sync_circle_dimensions(
+                            msp, curves, new_d_mw, (dx_mw, dy_mw), set(matched_h), authorize=authorize
+                        )
                         modified_handles.extend(synced)
                         final_dim_measurements.update(synced)
                     for h in matched_h:
@@ -1453,6 +1626,17 @@ def execute_revision_ir(
                         )
                     summaries.append(f"modify_where 已按条件批量更新 {len(matched_h)} 个图元")
 
+        if replay is not None or (dry_run and (region_box is not None or candidate_handles is not None)):
+            resolved = _ReplayContext(
+                region_box=region_box,
+                candidate_handles=cand_upper if candidate_handles is not None else None,
+                selected_handles=sorted(planned_handles),
+                hole_centers=hole_centers,
+            )
+            if replay is not None and resolved != replay:
+                raise RevisionError("回放解析出的选区、目标图元或孔心与预演不一致，请重新预演。")
+            parsed_ir.replay_context = resolved
+
         del_set = set(deleted_handles)
         if del_set:
             auto_checks.append(HandlesAbsentCheck(handles=sorted(del_set), label="已删除句柄缺席核验"))
@@ -1487,7 +1671,9 @@ def execute_revision_ir(
             guard_protected_ecosystem_handles(doc, modified_handles)
 
         after_snap = snapshot_modelspace(doc)
-        allowed_set = set(modified_handles) | set(added_handles) | set(deleted_handles)
+        if set(added_handles) & originals.keys():
+            raise RevisionError("新增图元复用了基线句柄，无法独立核验修订范围。")
+        allowed_set = planned_handles | set(added_handles)
         if any(isinstance(step, ModifyWhereOp) for step in parsed_ir.operations):
             auto_checks.append(UntouchedEntitiesCheck(allowed_handles=sorted(allowed_set)))
         unexpected = compare_untouched(before_snap, after_snap, allowed_set, 1e-4)
@@ -1496,10 +1682,23 @@ def execute_revision_ir(
             raise RevisionError(f"安全护栏拦截到未授权的选区外图元变动，已回滚: {unexpected}")
 
         _sanitize_dangling_dimstyle_arrows(doc)
+        # ezdxf.audit() mutates layers whose linetype definition was omitted by
+        # the original writer. A local edit must not convert those layers to
+        # continuous lines or invent an unapproved dash pattern.
+        unresolved = {
+            layer.dxf.name: layer.dxf.linetype
+            for layer in checkpoint.snapshot.layers
+            if layer.dxf.linetype not in checkpoint.snapshot.linetypes
+            and layer.dxf.name in doc.layers
+            and doc.layers.get(layer.dxf.name).dxf.linetype == layer.dxf.linetype
+            and layer.dxf.linetype not in doc.linetypes
+        }
         dxf_audit = doc.audit()
         if dxf_audit.has_errors:
             checkpoint.restore()
             raise RevisionError(f"IR 改图后 DXF 审计未通过 ({len(dxf_audit.errors)} 处错误)，已回滚。")
+        for layer_name, linetype in unresolved.items():
+            doc.layers.get(layer_name).dxf.linetype = linetype
 
         intent_ast = compile_feature_ir_intent(
             parsed_ir,
@@ -1510,45 +1709,23 @@ def execute_revision_ir(
         )
         intent_ast.derived_post_checks = [c.model_dump(mode="json") for c in auto_checks]
         all_post_checks: list[PostConditionSpec] = [*auto_checks, *parsed_ir.post_conditions]
-        raw_out = Path(output_dir).expanduser().resolve()
-        if raw_out.suffix.lower() == ".dxf" and not raw_out.is_dir():
-            out_dir = raw_out.parent
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_dxf = raw_out
-        else:
-            out_dir = raw_out
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_dxf = out_dir / "revised.dxf"
-        if not dry_run:
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=out_dir,
-                prefix=f".{out_dxf.stem}-",
-                suffix=".dxf",
-                delete=False,
-            ) as tf:
-                tmp_out = Path(tf.name)
-            try:
-                save_revision_candidate(doc, tmp_out)
-                ver_report = verify_revision_post_conditions(src_path, tmp_out, all_post_checks)
-                if not ver_report["passed"]:
-                    checkpoint.restore()
-                    failed_msgs = [it["detail"] for it in ver_report["items"] if not it["passed"]]
-                    raise RevisionError(f"事后重读 DXF 物理核验未通过，已拦截输出: {'；'.join(failed_msgs)}")
-                os.replace(tmp_out, out_dxf)
-            finally:
-                tmp_out.unlink(missing_ok=True)
-            new_sha = sha256_file(out_dxf)
-        else:
-            with tempfile.TemporaryDirectory() as tmp_d:
-                sim_dxf = Path(tmp_d) / "simulated.dxf"
-                save_revision_candidate(doc, sim_dxf)
-                ver_report = verify_revision_post_conditions(src_path, sim_dxf, all_post_checks)
+        save_revision_candidate(doc, staged)
+        staged_sha = sha256_file(staged)
+        ver_report = verify_revision_post_conditions(src_path, staged, all_post_checks)
+        if not ver_report["passed"]:
+            failed_msgs = [it["detail"] for it in ver_report["items"] if not it["passed"]]
+            raise RevisionError(f"事后重读 DXF 物理核验未通过，已拦截输出: {'；'.join(failed_msgs)}")
+        additions = [
+            {"dxftype": kind, "layer": layer, "count": count}
+            for (kind, layer), count in sorted(planned_additions.items())
+        ]
+        _verify_staged_scope(
+            checkpoint.snapshot, before_snap, src_path, staged, planned_handles, additions, set(added_handles)
+        )
+        if sha256_file(staged) != staged_sha:
+            raise RevisionError("候选副本在核验期间发生变化，已拦截输出。")
+        if dry_run:
             checkpoint.restore()
-            if not ver_report["passed"]:
-                failed_msgs = [it["detail"] for it in ver_report["items"] if not it["passed"]]
-                raise RevisionError(f"Dry-Run 事后重读 DXF 核验未通过: {'；'.join(failed_msgs)}")
-            new_sha = current_sha
 
         dedup_mod = list(dict.fromkeys(modified_handles))
         dedup_add = list(dict.fromkeys(added_handles))
@@ -1558,16 +1735,18 @@ def execute_revision_ir(
             "action": parsed_ir.operations[0].op if len(parsed_ir.operations) == 1 else "multi_op_ir",
             "status": "simulated" if dry_run else "applied",
             "dry_run": dry_run,
-            "ir": parsed_ir.model_dump(mode="json"),
+            "ir": parsed_ir.model_dump(mode="json", exclude={"replay_context"} if parsed_ir.replay_context is None else set()),
             "intent_ast": intent_ast.model_dump(mode="json"),
             "verification": ver_report,
             "post_verification": ver_report,
             "baseline_sha256": current_sha,
-            "new_sha256": new_sha,
+            "new_sha256": current_sha if dry_run else staged_sha,
+            "authorized_handles": sorted(planned_handles),
+            "planned_additions": additions,
+            "unresolved_layer_linetypes": unresolved,
             "modified_handles": dedup_mod,
             "added_handles": dedup_add,
             "deleted_handles": dedup_del,
-            "output_path": None if dry_run else str(out_dxf),
             "summary_zh": "；".join(summaries),
         }
     except RevisionError:

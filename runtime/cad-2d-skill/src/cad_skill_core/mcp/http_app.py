@@ -33,7 +33,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, PrivateAttr, ValidationInfo, field_validator, model_validator
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipMiddleware, GZipResponder
@@ -89,6 +89,7 @@ from cad_skill_core.dxf_safety import (
 )
 from cad_skill_core.environmental.workflows import ANALYSIS_MODES, WWTPMode
 from cad_skill_core.modeling3d import Part3DFamily
+from cad_skill_core.modeling3d.catia_options import Project3DAction, review_bundle_artifact, validate_catia_step_options
 from cad_skill_core.process.progress import progress_emitter, stage_event_sink
 from cad_skill_core.rendering.vector_scene import (
     compute_inverse_scene_patch,
@@ -100,6 +101,7 @@ from cad_skill_core.standards.profile import list_builtin_standards
 
 from .protocol import MCPDispatcher, SERVER_INFO, SUPPORTED_PROTOCOL_VERSIONS
 from .registry import (
+    CATPART_REVIEW_TASK_PREFIX,
     AuditHVACArgs,
     DoctorArgs,
     Generate3DArgs,
@@ -111,12 +113,12 @@ from .registry import (
     OpenViewerArgs,
     Project3DTo2DArgs,
     ValidateSpecArgs,
+    VectorDiffArgs,
     VerifyRoundTripArgs,
     call_mcp_tool,
     collect_projection_artifacts,
     list_mcp_tools,
     load_drawing_process,
-    validate_catia_step_options,
 )
 from .sandbox import MCPSandboxError, MCPWorkspaceSandbox, _SAFE_FILENAME_RE
 from .security import DXFBombError, install_security_middlewares
@@ -330,6 +332,7 @@ class WebRevisionIRRequest(BaseModel):
     ir: dict[str, Any] | None = None
     region_box: list[float] | None = None
     candidate_handles: list[str] | None = None
+    authorized_handles: list[str] | None = None
     expected_sha256: str | None = None
     dry_run: bool = False
     auto_checkpoint: bool = True
@@ -430,12 +433,8 @@ class WebLegacyAuditRequest(BaseModel):
     close_micro_gaps_tol: float = 0.8
 
 
-class WebVectorDiffRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    before_dxf_path: str
-    after_dxf_path: str
-    tolerance: float = 1e-4
+class WebVectorDiffRequest(VectorDiffArgs):
+    """Use the same numeric input compatibility and validation on both transports."""
 
 
 class WebInventoryRequest(BaseModel):
@@ -446,7 +445,7 @@ class WebInventoryRequest(BaseModel):
     artifact_name: str = "drawing.dxf"
     layers: list[str] | None = None
     entity_types: list[str] | None = None
-    region_box: list[float] | None = None
+    region_box: list[FiniteFloat] | None = Field(default=None, min_length=4, max_length=4)
     include_vertices: bool = True
     limit: int | None = None
     cursor: int = 0
@@ -479,10 +478,11 @@ class WebProject3DRequest(BaseModel):
 
     input_3d_path: str | None = None
     model_path: str | None = None
-    action: Literal["project_hlr", "read_xcaf_bom", "inspect_catpart", "project_analytic_hlr", "convert_step"] = "project_hlr"
+    action: Project3DAction = "project_hlr"
     companion_step_path: str | None = None
     reference_step_path: str | None = None
     include_planar_fills: bool = Field(default=False, strict=True)
+    review_shaft_diameter: bool = Field(default=False, strict=True)
     component_paths: list[str] = Field(default_factory=list, max_length=256)
     assembly_stl_mm_path: str | None = None
     part_stl_mm_paths: list[str] = Field(default_factory=list, max_length=256)
@@ -504,6 +504,9 @@ class WebProject3DRequest(BaseModel):
         if chosen is None or not str(chosen).strip():
             raise ValueError("Either 'model_path' or 'input_3d_path' must be a non-empty path.")
         cleaned = str(chosen).strip()
+        if (self.action == "review_solid_and_fills" and self.input_3d_path is not None
+                and self.input_3d_path.strip() != cleaned):
+            raise ValueError("review_solid_and_fills requires a single CATPart path.")
         self.model_path = cleaned
         self.input_3d_path = cleaned
         validate_catia_step_options(
@@ -513,6 +516,8 @@ class WebProject3DRequest(BaseModel):
             component_paths=self.component_paths, assembly_stl_mm_path=self.assembly_stl_mm_path,
             part_stl_mm_paths=self.part_stl_mm_paths,
             boolean_requested=self.tool_step_path is not None or "boolean_op" in self.model_fields_set,
+            section_mode=self.section_mode, y_plane=self.y_plane, views=self.views,
+            review_shaft_diameter=self.review_shaft_diameter,
         )
         return self
 
@@ -581,6 +586,7 @@ class WebScoreRequest(BaseModel):
     comment_ledger_path: str | None = None
     prior_acceptance_report_path: str | None = None
     editability_rules_path: str | None = None
+    quality_rules_path: str | None = None
     plot_layouts: list[str] | Literal["auto", "all"] = "auto"
     run_native_delivery: bool | None = None
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "opensource"
@@ -603,6 +609,7 @@ class WebAcceptanceRequest(BaseModel):
     comment_ledger_path: str | None = None
     prior_acceptance_report_path: str | None = None
     editability_rules_path: str | None = None
+    quality_rules_path: str | None = None
     plot_layouts: list[str] | Literal["auto", "all"] = "auto"
     run_native_delivery: bool | None = None
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = "opensource"
@@ -681,6 +688,8 @@ class WebRegressionsRequest(BaseModel):
     drawing_set_manifest_path: str | None = None
     comment_ledger_path: str | None = None
     prior_acceptance_report_path: str | None = None
+    authorized_handles: list[str] | None = None
+    quality_rules_path: str | None = None
     acceptance_tier: Literal["light", "delivery"] = "light"
     task_id: str | None = None
     artifact_name: str = "drawing.dxf"
@@ -2273,7 +2282,7 @@ def create_mcp_http_app(
     @app.post("/api/v1/tasks/project-3d")
     def post_project_3d(req: WebProject3DRequest) -> JSONResponse:
         target_model_raw = str(req.model_path or req.input_3d_path or "")
-        if req.action in {"read_xcaf_bom", "inspect_catpart", "project_analytic_hlr", "convert_step"}:
+        if req.action in {"read_xcaf_bom", "inspect_catpart", "project_analytic_hlr", "convert_step", "review_solid_and_fills"}:
             try:
                 sandbox.enforce_http_policy(
                     "cad_project_external_3d",
@@ -2305,6 +2314,8 @@ def create_mcp_http_app(
         try:
             src_3d = sandbox.resolve_readable_file(target_model_raw)
             source_options = {}
+            if req.review_shaft_diameter:
+                source_options["review_shaft_diameter"] = True
             if req.companion_step_path is not None:
                 source_options["companion_step_path"] = sandbox.resolve_readable_file(req.companion_step_path)
             if req.reference_step_path is not None:
@@ -3623,15 +3634,22 @@ def create_mcp_http_app(
     @app.post("/api/v1/tasks/acceptance")
     def web_unified_acceptance(req: WebAcceptanceRequest) -> JSONResponse:
         eff_box = req.authorized_box if req.authorized_box is not None else req.authorized_region_box
-        driver_override = req.model_dump(include={"driver_preference"}, exclude_unset=True)
-        if req.visual_gate or req.emit_redline_diag or req.merkle_manifest:
+        driver_override = req.model_dump(include={"driver_preference", "artifact_name"}, exclude_unset=True)
+        # Keep the existing task-scoped scoring route where available. A
+        # workspace limited to acceptance can use its own mapped operation.
+        # Choose once, before dispatch. Never retry a denied or failed call.
+        acceptance_only = (
+            sandbox.allowed_tools is not None
+            and "cad_run_acceptance" in sandbox.allowed_tools
+            and "cad_score_drawing" not in sandbox.allowed_tools
+        )
+        if acceptance_only or req.visual_gate or req.emit_redline_diag or req.merkle_manifest:
             res_acc = call_mcp_tool(
                 sandbox,
                 "cad_run_acceptance",
                 {
                     "dxf_path": req.dxf_path,
                     "task_id": req.task_id,
-                    "artifact_name": req.artifact_name,
                     "tier": req.tier,
                     "baseline_dxf_path": req.baseline_dxf_path,
                     "authorized_handles": req.authorized_handles,
@@ -3641,6 +3659,7 @@ def create_mcp_http_app(
                     "prior_acceptance_report_path": req.prior_acceptance_report_path,
                     "supersede_stale_acceptance": req.supersede_stale_acceptance,
                     "editability_rules_path": req.editability_rules_path,
+                    "quality_rules_path": req.quality_rules_path,
                     "plot_layouts": req.plot_layouts,
                     "run_native_delivery": req.run_native_delivery,
                     **driver_override,
@@ -3663,7 +3682,6 @@ def create_mcp_http_app(
             {
                 "dxf_path": req.dxf_path,
                 "task_id": req.task_id,
-                "artifact_name": req.artifact_name,
                 "include_unified_acceptance": True,
                 "acceptance_tier": req.tier,
                 "baseline_dxf_path": req.baseline_dxf_path,
@@ -3673,6 +3691,7 @@ def create_mcp_http_app(
                 "comment_ledger_path": req.comment_ledger_path,
                 "prior_acceptance_report_path": req.prior_acceptance_report_path,
                 "editability_rules_path": req.editability_rules_path,
+                "quality_rules_path": req.quality_rules_path,
                 "plot_layouts": req.plot_layouts,
                 "run_native_delivery": req.run_native_delivery,
                 **driver_override,
@@ -4871,7 +4890,25 @@ def create_mcp_http_app(
     @app.get("/api/v1/tasks/{task_id}/artifacts/{filename}")
     def download_artifact(task_id: str, filename: str) -> FileResponse:
         try:
-            artifact_path = sandbox.resolve_task_artifact(task_id, filename)
+            if task_id.casefold().startswith(CATPART_REVIEW_TASK_PREFIX + "-"):
+                # A failed or incomplete review must never expose a staging file by name.
+                sandbox.enforce_http_policy("cad_project_external_3d")
+                meta = sandbox.read_task_metadata(task_id)
+                if (meta.get("action") != "review_solid_and_fills"
+                        or Path(meta.get("output_bundle_path") or "").name != filename):
+                    raise HTTPException(status_code=404, detail="No published review ZIP with this name.")
+                try:
+                    bundle = review_bundle_artifact(
+                        meta, sandbox.resolve_task_dir(task_id) / "output",
+                        resolve_artifact=lambda name: sandbox.resolve_task_artifact(task_id, name),
+                    )
+                except MCPSandboxError:
+                    raise
+                except ValueError as exc:
+                    raise HTTPException(status_code=409, detail="The published review ZIP has changed.") from exc
+                artifact_path = Path(bundle["path"])
+            else:
+                artifact_path = sandbox.resolve_task_artifact(task_id, filename)
         except MCPSandboxError as exc:
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         media_type = _MEDIA_TYPES.get(artifact_path.suffix.lower(), "application/octet-stream")

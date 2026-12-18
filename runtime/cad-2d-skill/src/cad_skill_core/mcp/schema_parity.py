@@ -276,6 +276,7 @@ SURFACE_BINDINGS: tuple[SurfaceBindingSpec, ...] = (
         http_model=_http_app.WebVectorDiffRequest,
         http_enum_field=None,
         http_route="/api/v1/tasks/vector-diff",
+        cli_command="vector-diff",
     ),
     SurfaceBindingSpec(
         mcp_tool="cad_app_load_scene",
@@ -777,7 +778,7 @@ def audit_surface_schema_parity(
     acc_mcp_fields = set(TOOL_BY_NAME["cad_run_acceptance"].input_model.model_fields.keys())
     acc_http_fields = set(_http_app.WebAcceptanceRequest.model_fields.keys())
     for req_flag in ("visual_gate", "emit_redline_diag", "merkle_manifest", "authorized_box",
-                     "editability_rules_path", "plot_layouts", "drawing_set_manifest_path",
+                     "editability_rules_path", "quality_rules_path", "plot_layouts", "drawing_set_manifest_path",
                      "prior_acceptance_report_path", "supersede_stale_acceptance"):
         if req_flag not in acc_mcp_fields or req_flag not in acc_http_fields:
             issues.append(

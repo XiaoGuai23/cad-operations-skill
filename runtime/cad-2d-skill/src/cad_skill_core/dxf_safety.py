@@ -496,9 +496,13 @@ def read_xref_bytes(path: Path) -> bytes:
     return data
 
 
-def inspect_xref_bytes(path: Path, data: bytes, *, max_entities: int = DEFAULT_MAX_DXF_ENTITIES) -> None:
+def inspect_dxf_bytes(path: Path, data: bytes, *, max_entities: int = DEFAULT_MAX_DXF_ENTITIES) -> None:
+    """Run the file pre-scan on exactly the bytes a reader is about to parse."""
     with io.BytesIO(data) as stream:
         _inspect_dxf_stream(path, stream, max_entities=max_entities)
+
+
+inspect_xref_bytes = inspect_dxf_bytes
 
 
 def _inspect_dxf_stream(

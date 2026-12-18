@@ -201,3 +201,154 @@ def test_font_glyph_metrics_distinguish_narrow_latin_from_fullwidth_cjk_and_vali
         measure_text_width_mm("abc", 0.0)
     with pytest.raises(ValueError, match="width_factor"):
         measure_text_width_mm("abc", 3.5, width_factor=-1.0)
+
+
+def _render_projected_profile(tmp_path, scale, shape, *, width=100, external=True):
+    common = {"layer": "OUTLINE", "source_id": "src"}
+    if shape == "circles":
+        entities = [dict(common, kind="circle", radius=10, center=p) for p in [[15, 8], [95, 48]]]
+    else:
+        vertices = ([(10, 0), (85, 0), (100, 15), (100, 45), (85, 60), (5, 60), (0, 55), (0, 10)]
+                    if shape == "bevels" else
+                    [(0, 0), (100, 0), (100, 52), (85, 52), (85, 60), (65, 60), (65, 52), (0, 52)])
+        if shape == "roundoff":
+            vertices = [(100.003 if x == 100 else x, y) for x, y in vertices]
+        entities = [dict(common, kind="line", start=list(a), end=list(b))
+                    for a, b in zip(vertices, vertices[1:] + vertices[:1])]
+    # Hidden features at fictitious corners must not override visible extrema.
+    if shape == "bevels":
+        entities.append(dict(kind="line", layer="HIDDEN", source_id="src", start=[0, 0], end=[100, 0]))
+    spec = DrawingSpec.model_validate({
+        "schema_version": "1.0",
+        "project": {"name": "Projected profile", "drawing_number": "EXT-01", "drawing_type": "part"},
+        "standard": {"family": "GB/T", "units": "mm", "projection": "first-angle"},
+        "sheet": {"size": "A2" if scale == "2:1" else "A3", "orientation": "landscape", "scale": scale},
+        "requirements": {"views": ["front"]},
+        "geometry": {"view_entity_indices": {"front": list(range(len(entities)))}, "entities": entities,
+                     "parameters": {"projected_from_3d_file": "example.step"} if external else {}},
+        "dimensions": [dict(kind="linear", source_id="src", owner_view="front", orientation=axis, value=value)
+                       for axis, value in [("horizontal", width), ("vertical", 60)]],
+        "provenance": [{"id": "src", "file": "example.step", "locator": "test", "confidence": 1.0}],
+    })
+    standard = load_standard(PROFILE_PATH)
+    fonts = _fonts()
+    doc = ezdxf.readfile(write_dxf(spec, standard, fonts, tmp_path / "raw.dxf").path)
+    plan = apply_annotations(doc, plan_layout(spec, standard), spec, standard, fonts)
+    file = tmp_path / "sheet.dxf"
+    doc.saveas(file)
+    return file, plan, spec
+
+
+@pytest.mark.parametrize("scale", ["1:2", "1:1", "2:1"])
+@pytest.mark.parametrize("shape", ["bevels", "boss", "circles"])
+def test_projected_extents_start_at_the_drawn_features_after_centering(tmp_path, scale, shape):
+    """The box corners of a bevelled plate or raised boss can lie in empty space."""
+    from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
+
+    file, plan, _ = _render_projected_profile(tmp_path, scale, shape)
+    reopened = ezdxf.readfile(file)
+    view, = plan.views
+    dims = list(reopened.modelspace().query("DIMENSION"))
+    assert len(dims) == 2
+    expected = {
+        "bevels": [((0, 10), (100, 15)), ((85, 0), (85, 60))],
+        "boss": [((0, 0), (100, 0)), ((100, 0), (85, 60))],
+        "circles": [((5, 8), (105, 48)), ((15, -2), (95, 58))],
+    }[shape]
+    for dim, nominal, pair in zip(dims, [100, 60], expected):
+        assert dim.dxf.text == "<>"
+        assert dim.get_measurement() / view.scale == pytest.approx(nominal)
+        for actual, (x, y) in zip((dim.dxf.defpoint2, dim.dxf.defpoint3), pair):
+            assert tuple(actual)[:2] == pytest.approx((view.translation[0] + view.scale * x,
+                                                     view.translation[1] + view.scale * y), abs=1e-7)
+    rules = tmp_path / "quality.json"
+    rules.write_text('{"schema":"cad-drawing-quality/v1","dimensions":{"absolute_mm":0.01,'
+                     '"relative":0,"minimum_count":2}}', encoding="utf8")
+    report = run_unified_acceptance(file, quality_rules=rules, run_native_delivery=False)
+    quality = report["checks_by_id"]["drawing_quality"]
+    assert quality["status"] == "passed", quality["evidence"]
+    assert all(row["local_feature_support"] == [True, True] for row in quality["evidence"]["observations"]["dimensions"])
+
+
+@pytest.mark.parametrize("external,width", [(False, 100), (True, 98)])
+def test_exterior_points_are_not_inferred_for_other_linear_dimensions(tmp_path, external, width):
+    file, plan, _ = _render_projected_profile(tmp_path, "1:1", "boss", width=width, external=external)
+    first = next(a for a in plan.annotations if a.kind == "dimension")
+    assert not first.projection_extrema
+    dim = ezdxf.readfile(file).modelspace().query("DIMENSION").first
+    assert dim.get_measurement() == pytest.approx(width)
+
+
+@pytest.mark.parametrize("hit", ["text", "arrow", "dimension_line"])
+def test_projected_extensions_cannot_cross_protected_dimension_ink(tmp_path, hit):
+    from cad_skill_core.layout.annotations import allowed_annotation_pair
+
+    file, plan, _ = _render_projected_profile(tmp_path, "1:1", "bevels")
+    first, second = [a for a in plan.annotations if a.kind == "dimension"]
+    assert first.projection_extrema and second.projection_extrema
+    doc = ezdxf.readfile(file)
+    horizontal, vertical = list(doc.modelspace().query("DIMENSION"))
+    block = doc.blocks.get(vertical.dxf.geometry)
+    if hit == "text":
+        point = block.query("MTEXT").first.dxf.insert
+    elif hit == "arrow":
+        point = block.query("INSERT").first.dxf.insert
+    else:
+        line = next(e for e in block.query("LINE") if abs(e.dxf.start.x - e.dxf.end.x) < 1e-6)
+        point = (line.dxf.start + line.dxf.end) * .5
+    # Only the extension is added. Text and the two dimension line bodies
+    # remain disjoint, so a bounding-box exception alone would miss it.
+    doc.blocks.get(horizontal.dxf.geometry).add_line((point.x, point.y - 4), (point.x, point.y + 4))
+    assert not allowed_annotation_pair(first, second, first_entity=horizontal, second_entity=vertical)
+
+
+def test_nominal_rounding_keeps_exact_projected_measurement_and_detects_sub_decimal_edit(tmp_path):
+    file, plan, spec = _render_projected_profile(tmp_path, "1:2", "roundoff")
+    doc = ezdxf.readfile(file)
+    dimension = doc.modelspace().query("DIMENSION").first
+    assert dimension.dxf.text == "<>"
+    scale = plan.views[0].scale
+    assert dimension.get_measurement() / scale == pytest.approx(100.003, abs=1e-8)
+
+    def dimension_errors(path):
+        audit = inspect_drawing(spec, path, plan, load_standard(PROFILE_PATH), _fonts())
+        return [issue for issue in audit.issues if issue.code == "SEMANTIC_DIMENSION_VALUE"]
+
+    assert not dimension_errors(file)
+    # Both values display as 100.00. A 0.001 mm change in the geometric
+    # measurement must still be detected using the unrounded reference.
+    dimension.dxf.defpoint3 += (0.001 * scale, 0, 0)
+    altered = tmp_path / "altered.dxf"
+    doc.saveas(altered)
+    assert dimension_errors(altered)
+
+
+@pytest.mark.parametrize("edit", ["off_feature", "translated", "off_plane", "multiplier", "mirrored_z"])
+def test_projected_extrema_reject_equal_readings_detached_from_the_plan(tmp_path, edit):
+    file, plan, spec = _render_projected_profile(tmp_path, "1:2", "bevels")
+    doc = ezdxf.readfile(file)
+    dim = doc.modelspace().query("DIMENSION").first
+    initial = dim.get_measurement()
+
+    def dimension_errors(path):
+        audit = inspect_drawing(spec, path, plan, load_standard(PROFILE_PATH), _fonts())
+        return [issue for issue in audit.issues if issue.code == "SEMANTIC_DIMENSION_VALUE"]
+
+    assert not dimension_errors(file)
+    if edit == "off_feature":
+        dim.dxf.defpoint2 += (0., 0.123, 0.)
+    elif edit == "translated":
+        dim.dxf.defpoint2 += (1., 0., 0.)
+        dim.dxf.defpoint3 += (1., 0., 0.)
+    elif edit == "off_plane":
+        dim.dxf.defpoint3 += (0., 0., 1.)
+    elif edit == "mirrored_z":
+        dim.dxf.extrusion = (0., 0., -1.)
+    else:
+        override = dim.override()
+        override["dimlfac"] = 1.5
+        override.commit()
+    assert abs(dim.get_measurement()) == pytest.approx(initial)
+    altered = tmp_path / "detached.dxf"
+    doc.saveas(altered)
+    assert dimension_errors(altered)

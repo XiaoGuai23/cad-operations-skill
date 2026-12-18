@@ -47,10 +47,11 @@ def _parser() -> argparse.ArgumentParser:
     review.add_argument("before", type=Path)
     review.add_argument("after", type=Path)
     review.add_argument("--out", type=Path, required=True, dest="output_dir")
-    review.add_argument("--box", nargs=4, type=float, dest="bounds")
+    review.add_argument("--box", nargs=4, type=float, action="append", dest="bounds")
     review.add_argument("--padding", type=float, default=5.)
     review.add_argument("--tolerance", type=float, default=1e-6)
     review.add_argument("--font-map", type=Path)
+    review.add_argument("--pdf", action="store_true", help="include a numbered side-by-side vector comparison PDF")
     review.add_argument("--json", action="store_true", dest="as_json")
 
     doctor = commands.add_parser("doctor", help="report CAD capabilities and reuse unchanged native failure evidence")
@@ -78,6 +79,14 @@ def _parser() -> argparse.ArgumentParser:
     reference.add_argument('mapping', type=Path)
     reference.add_argument('--out', type=Path, required=True, dest='output_dir')
     reference.add_argument('--json', action='store_true', dest='as_json')
+
+    diff = commands.add_parser('vector-diff', help='compare two DXFs without modifying the drawings')
+    diff.add_argument('before_dxf_path', type=Path)
+    diff.add_argument('after_dxf_path', type=Path)
+    diff.add_argument('--tolerance', type=float, default=1e-4)
+    diff.add_argument('--include-registration', action='store_true',
+                      help='also estimate a transform for review, preserving the original coordinate changes')
+    diff.add_argument('--json', action='store_true', dest='as_json')
 
     preview = commands.add_parser('preview', help='render DXF review images and an optional independent vector PDF')
     preview.add_argument('source', type=Path)
@@ -250,18 +259,21 @@ def _parser() -> argparse.ArgumentParser:
                         help='Assembly STL exported in mm. Supply together with --part-stl-mm.')
     proj3d.add_argument('--part-stl-mm', type=Path, dest='part_stl_mm_paths', action='append', default=[],
                         help='Local part STL exported in mm. Repeat for each part (maximum 256).')
-    proj3d.add_argument('--action', choices=('project-hlr', 'read-xcaf-bom', 'inspect-catpart', 'project-analytic-hlr', 'convert-step'), default='project-hlr',
+    proj3d.add_argument('--action', choices=('project-hlr', 'read-xcaf-bom', 'inspect-catpart', 'project-analytic-hlr', 'convert-step', 'review-solid-and-fills'), default='project-hlr',
                         help='Preflight CATPart with inspect-catpart or CATProduct with read-xcaf-bom. '
+                             'review-solid-and-fills publishes a review ZIP from one native CATPart. '
                              'convert-step publishes a separate STEP for review. CATProduct conversion requires '
                              '--component, --assembly-stl-mm and --part-stl-mm.')
     proj3d.add_argument('--views', nargs='+', choices=('front', 'top', 'left', 'right', 'iso'), default=None, dest='views')
     proj3d.add_argument('--out', type=Path, default=None, dest='output_dir')
     proj3d.add_argument('--section', choices=('none', 'full', 'half'), default='none', dest='section_mode')
     proj3d.add_argument('--y-plane', type=float, help='Front section Y in model coordinates (mm). Defaults to the bounding box midpoint.')
-    proj3d.add_argument('--sheet-size', choices=('A0', 'A1', 'A2', 'A3', 'A4'), help='Sheet size for project-hlr (default A3).')
+    proj3d.add_argument('--sheet-size', choices=('A0', 'A1', 'A2', 'A3', 'A4'), help='Sheet size for projection or CATPart review (default A3).')
     proj3d.add_argument('--scale', default='auto', dest='scale', help='Sheet scale. Analytic DXF is full-size (auto or 1:1).')
     proj3d.add_argument('--title', default=None, dest='title')
     proj3d.add_argument('--drawing-number', default='HLR-3D-01', dest='drawing_number')
+    proj3d.add_argument('--review-shaft-diameter', action='store_true',
+                        help='Try one local solid-section diameter on a STEP or CATPart with only length and rim. Review only.')
     proj3d.add_argument('--json', action='store_true', dest='as_json')
 
     drivers_cmd = commands.add_parser('drivers', help='probe multi-version AutoCAD (2021-2026) and domestic CAD (ZWCAD/GstarCAD/CAXA/ODA) drivers')
@@ -352,7 +364,10 @@ def _parser() -> argparse.ArgumentParser:
     acc_cmd.add_argument('target', type=Path, help='Target .dxf file or task directory.')
     acc_cmd.add_argument('--tier', choices=('light', 'delivery'), default='light')
     acc_cmd.add_argument('--baseline', type=Path, default=None, dest='baseline_dxf')
-    acc_cmd.add_argument('--authorized-handle', action='append', default=None, dest='authorized_handles')
+    scope = acc_cmd.add_mutually_exclusive_group()
+    scope.add_argument('--authorized-handle', action='append', default=None, dest='authorized_handles')
+    scope.add_argument('--no-authorized-handles', action='store_const', const=[], dest='authorized_handles',
+                       help='Allow no changes to existing entities.')
     acc_cmd.add_argument('--authorized-box', nargs=4, type=float, default=None, dest='authorized_box')
     acc_cmd.add_argument('--manifest', type=Path, default=None, dest='drawing_set_manifest')
     acc_cmd.add_argument('--ledger', type=Path, default=None, dest='comment_ledger')
@@ -369,6 +384,7 @@ def _parser() -> argparse.ArgumentParser:
     acc_cmd.add_argument('--allow-pending', action='store_true', dest='allow_pending')
     acc_cmd.add_argument('--delivery-dir', type=Path, default=None, dest='delivery_output_dir', help='Persistent directory for formal DWG/PDF delivery artifacts.')
     acc_cmd.add_argument('--editability-rules', type=Path, help='Project editability rules JSON for the saved delivery DWG (--tier delivery).')
+    acc_cmd.add_argument('--quality-rules', type=Path, help='Drawing quality JSON (cad-drawing-quality/v1) for light or delivery acceptance.')
     acc_cmd.add_argument('--record-regression-dir', type=Path, default=None, dest='record_regression_dir')
     acc_cmd.add_argument('--case-id', default=None, dest='regression_case_id')
     acc_cmd.add_argument('--visual-gate', action='store_true', dest='visual_gate')
@@ -582,7 +598,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _diagnostic_command(arguments)
     if arguments.command in {"inventory", "revise"}:
         return _revision_command(arguments)
-    if arguments.command in {'check-drawing-set', 'compare-reference', 'preview', 'xref-preview', 'operations'}:
+    if arguments.command in {'check-drawing-set', 'compare-reference', 'vector-diff', 'preview', 'xref-preview', 'operations'}:
         return _upgrade_command(arguments)
     if arguments.command in {'compile-spec', 'learn-standard'}:
         return _phase2_command(arguments)
@@ -659,6 +675,14 @@ def _upgrade_command(arguments):
         elif arguments.command == 'compare-reference':
             from .revision.reference import compare_reference
             result = compare_reference(arguments.current, arguments.reference, arguments.mapping, arguments.output_dir)
+        elif arguments.command == 'vector-diff':
+            from .rendering.vector_scene import compute_dxf_vector_diff
+            if not 0 < arguments.tolerance <= 1:
+                raise ValueError('tolerance must be greater than 0 and at most 1')
+            result = compute_dxf_vector_diff(
+                arguments.before_dxf_path, arguments.after_dxf_path, tolerance=arguments.tolerance,
+                include_registration=arguments.include_registration,
+            )
         elif arguments.command == 'xref-preview':
             from .inspection.xref_preview import create_xref_preview
             result = create_xref_preview(arguments.source, arguments.block, arguments.reference, arguments.out)
@@ -679,6 +703,8 @@ def _upgrade_command(arguments):
         return 1
     print(_stable_json({'command': arguments.command, **result}) if arguments.as_json
           else json.dumps(result, ensure_ascii=False, indent=2))
+    if arguments.command == 'vector-diff':
+        return 1 if result['geometry_comparison']['status'] == 'unverified' else 0
     return 0 if result['status'] in {'checked', 'rendered', 'available'} else 1
 
 
@@ -739,7 +765,7 @@ def _diagnostic_command(arguments):
             font_map = load_revision_plan(arguments.font_map) if getattr(arguments, 'font_map', None) else None
             result = review_files(arguments.before, arguments.after, arguments.output_dir,
                                   bounds=arguments.bounds, padding=arguments.padding,
-                                  tolerance=arguments.tolerance, font_map=font_map)
+                                  tolerance=arguments.tolerance, font_map=font_map, pdf=arguments.pdf)
     except (ValueError, TypeError, OSError) as error:
         _write_error(str(error), arguments.as_json)
         return 2
@@ -858,8 +884,9 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
             source_options = {}
             if (arguments.include_planar_fills or arguments.companion_step_path is not None or arguments.reference_step_path is not None
                     or arguments.component_paths or arguments.assembly_stl_mm_path is not None
-                    or arguments.part_stl_mm_paths or act_3d in {"convert-step", "inspect-catpart"}):
-                from .mcp.registry import resolve_catia_assembly_options, validate_catia_step_options
+                    or arguments.part_stl_mm_paths or arguments.review_shaft_diameter
+                    or act_3d in {"convert-step", "inspect-catpart", "review-solid-and-fills"}):
+                from .modeling3d.catia_options import resolve_catia_assembly_options, validate_catia_step_options
 
                 validate_catia_step_options(
                     arguments.model_path, act_3d.replace("-", "_"),
@@ -868,6 +895,9 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
                     include_planar_fills=arguments.include_planar_fills,
                     component_paths=arguments.component_paths, assembly_stl_mm_path=arguments.assembly_stl_mm_path,
                     part_stl_mm_paths=arguments.part_stl_mm_paths,
+                    section_mode=arguments.section_mode, y_plane=arguments.y_plane,
+                    views=arguments.views or ("front", "top", "left"),
+                    review_shaft_diameter=arguments.review_shaft_diameter,
                 )
 
                 def readable_assembly_file(value: str | Path) -> Path:
@@ -911,6 +941,20 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
                 return 0 if res_bom.get('status') in {'passed', 'partial'} else 1
             if arguments.output_dir is None:
                 raise ValueError("--out is required for 'project-3d'")
+            if act_3d == 'review-solid-and-fills':
+                from .modeling3d.catia_options import review_bundle_artifact
+                from .modeling3d.catia_review import review_solid_and_fills
+
+                out_dir = arguments.output_dir.expanduser()
+                result = review_solid_and_fills(
+                    arguments.model_path.expanduser(), out_dir,
+                    project_name=arguments.title, drawing_number=arguments.drawing_number,
+                    sheet_size=arguments.sheet_size or "A3", scale=arguments.scale,
+                )
+                bundle = review_bundle_artifact(result, out_dir.resolve())
+                payload = {**result, "command": "project-3d", "action": act_3d, "output_bundle_path": bundle["path"]}
+                print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
+                return 0
             if act_3d == 'convert-step':
                 if arguments.model_path.suffix.lower() == ".catproduct":
                     from .modeling3d.catia_assembly import convert_catia_assembly_to_step
@@ -954,6 +998,8 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
             }
             if getattr(arguments, "views", None):
                 hlr_kwargs["views"] = tuple(arguments.views)
+            if getattr(arguments, 'review_shaft_diameter', False):
+                hlr_kwargs["review_shaft_diameter"] = True
             res_hlr = project_external_3d_file_to_2d(
                 arguments.model_path,
                 arguments.output_dir,
@@ -1586,6 +1632,7 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
             output_report_path=arguments.output_report,
             delivery_output_dir=eff_delivery_dir,
             editability_rules=arguments.editability_rules,
+            quality_rules=arguments.quality_rules,
             visual_gate=bool(getattr(arguments, "visual_gate", False)),
             emit_redline_dxf_path=getattr(arguments, "emit_redline_dxf", None),
             emit_redline_png_path=getattr(arguments, "emit_redline_png", None),
@@ -1622,6 +1669,7 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
                 drawing_set_manifest_path=arguments.drawing_set_manifest,
                 comment_ledger_path=arguments.comment_ledger,
                 prior_acceptance_report_path=arguments.prior_acceptance,
+                quality_rules_path=arguments.quality_rules,
             )
             report["exported_regression_bundle"] = {
                 "case_id": exported["case_id"],

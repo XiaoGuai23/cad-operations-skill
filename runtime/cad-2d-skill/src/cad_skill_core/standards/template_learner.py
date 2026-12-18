@@ -37,12 +37,12 @@ from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 import ezdxf
-from ezdxf import bbox
 from pydantic import BaseModel, ConfigDict, Field
 import yaml
 
 from cad_skill_core.documents.extract import validate_safe_docx_archive
 from cad_skill_core.revision.common import sha256_file
+from ._sheet_measurements import FRAME_ALIASES, SHEET_DIMS, measure_sheet
 from .preference_memory import (
     PreferenceEntry,
     PreferenceEvidence,
@@ -610,7 +610,7 @@ def learn_thesis_template_from_docx(
 # 3. `.dxf` Sheet & Construction Album Learner (`learn_dxf_album_profile`)
 # ======================================================================
 _CIVIL_LAYER_ALIASES: dict[str, tuple[str, ...]] = {
-    "FRAME": ("FRAME", "BORDER", "TITLE", "TITLEBLOCK", "TK", "图框", "标题栏"),
+    "FRAME": FRAME_ALIASES,
     "OUTLINE": ("OUTLINE", "STRUCT", "VISIBLE", "CONTOUR", "粗实线", "外轮廓"),
     "CONCRETE": ("CONCRETE", "CONC", "GIRDER", "PIER", "混凝土", "结构轮廓", "构件轮廓"),
     "THIN": ("THIN", "FINE", "WIRE", "细实线", "细线"),
@@ -624,15 +624,6 @@ _CIVIL_LAYER_ALIASES: dict[str, tuple[str, ...]] = {
     "HATCH": ("HATCH", "SECTION", "FILL", "剖面", "填充"),
     "TERRAIN": ("TERRAIN", "GROUND", "SOIL", "地面线", "地质", "河床"),
 }
-
-_SHEET_DIMS: dict[str, tuple[float, float]] = {
-    "A0": (1189.0, 841.0),
-    "A1": (841.0, 594.0),
-    "A2": (594.0, 420.0),
-    "A3": (420.0, 297.0),
-    "A4": (297.0, 210.0),
-}
-
 
 def _collect_dxf_files(path_or_dir: Path) -> list[Path]:
     if path_or_dir.is_file():
@@ -672,6 +663,7 @@ def learn_dxf_album_profile(
 
     for dxf_f in dxf_files:
         doc = ezdxf.readfile(dxf_f)
+        measured = measure_sheet(doc)
         sample_layers = {
             lyr.dxf.name.upper(): lyr
             for lyr in doc.layers
@@ -711,9 +703,9 @@ def learn_dxf_album_profile(
                 arrow_votes.append("archtick")
             elif blk != "" or ds_name not in {"STANDARD"}:
                 arrow_votes.append("archtick" if "CIVIL" in ds_name else "closed_filled")
-            dt_v = float(ds.dxf.get("dimtxt", 0.0) or 0.0)
-            da_v = float(ds.dxf.get("dimasz", 0.0) or 0.0)
-            dg_v = float(ds.dxf.get("dimgap", 0.0) or 0.0)
+            dt_v = measured.length_mm(ds.dxf.get("dimtxt"))
+            da_v = measured.length_mm(ds.dxf.get("dimasz"))
+            dg_v = measured.length_mm(ds.dxf.get("dimgap"))
             if 1.2 <= dt_v <= 15.0:
                 dimtxt_votes.append(round(dt_v, 2))
             if 0.6 <= da_v <= 15.0:
@@ -722,34 +714,16 @@ def learn_dxf_album_profile(
                 dimgap_votes.append(round(dg_v, 2))
 
         msp = doc.modelspace()
-        ext = bbox.extents(msp)
-        if ext.has_data:
-            w_ext = float(ext.extmax.x - ext.extmin.x)
-            h_ext = float(ext.extmax.y - ext.extmin.y)
-            span_l, span_s = max(w_ext, h_ext), min(w_ext, h_ext)
-            for s_key, (sw, sh) in _SHEET_DIMS.items():
-                if abs(span_l - sw) + abs(span_s - sh) <= 35.0:
-                    sheet_votes.append(s_key)
-                    break
-
-            # Detect inner FRAME border margins & bottom-right title block
-            frame_polys: list[tuple[float, float, float, float]] = []
-            for ent in msp:
-                if ent.dxftype() == "LWPOLYLINE" and ent.closed and str(ent.dxf.get("layer", "")).upper() in {"FRAME", "BORDER", "TK", "图框"}:
-                    eb = bbox.extents([ent])
-                    if eb.has_data:
-                        frame_polys.append((float(eb.extmin.x), float(eb.extmin.y), float(eb.extmax.x), float(eb.extmax.y)))
-            for fx0, fy0, fx1, fy1 in frame_polys:
-                fw, fh = fx1 - fx0, fy1 - fy0
-                if fw >= 0.80 * w_ext and fh >= 0.80 * h_ext:
-                    ml = round(fx0 - float(ext.extmin.x), 1)
-                    mo = round(fy0 - float(ext.extmin.y), 1)
-                    if 5.0 <= ml <= 45.0:
-                        margin_left_votes.append(ml)
-                    if 4.0 <= mo <= 30.0:
-                        margin_other_votes.append(mo)
-                elif 80.0 <= fw <= 0.65 * w_ext and 16.0 <= fh <= 0.40 * h_ext and fx1 >= float(ext.extmax.x) - 35.0 and fy0 <= float(ext.extmin.y) + 35.0:
-                    tb_boxes.append((round(fw, 1), round(fh, 1)))
+        if measured.sheet:
+            sheet_votes.append(measured.sheet)
+        if measured.margins_mm:
+            left, other = measured.margins_mm
+            if 5.0 <= left <= 45.0:
+                margin_left_votes.append(left)
+            if 4.0 <= other <= 30.0:
+                margin_other_votes.append(other)
+        if measured.title_mm:
+            tb_boxes.append(measured.title_mm)
 
         # Scan text entities for rebar standard edition & sheet number / title
         sheet_dno = ""
@@ -779,7 +753,7 @@ def learn_dxf_album_profile(
             detected_dnos.append((sheet_dno, sheet_title or dxf_f.stem, sheet_scale or "图示比例"))
 
     chosen_sheet: Literal["A0", "A1", "A2", "A3", "A4"] = _mode_or_default(sheet_votes, "A3")
-    sw_mm, sh_mm = _SHEET_DIMS[chosen_sheet]
+    sw_mm, sh_mm = SHEET_DIMS[chosen_sheet]
     learned_colors = {k: _mode_or_default(v, 0) for k, v in layer_color_votes.items() if v}
     learned_lws = {k: _mode_or_default(v, 0.0) for k, v in layer_lw_votes.items() if v}
     tb_w, tb_h = _mode_or_default(tb_boxes, (None, None))

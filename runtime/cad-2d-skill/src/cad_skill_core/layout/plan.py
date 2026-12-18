@@ -9,8 +9,12 @@ from sys import float_info
 
 from cad_skill_core.fonts.metrics import measure_text_width_mm
 from cad_skill_core.geometry.contours import compile_contour
-from cad_skill_core.geometry.entities import ArcEntity, CircleEntity, CircularEntity, ContourEntity, DimensionEntity, HatchEntity, LeaderEntity, LineEntity, MTextEntity, PolylineEntity, SplineEntity, TextEntity
-from cad_skill_core.schema.models import DrawingSpec
+from cad_skill_core.geometry.entities import (
+    ArcEntity, CircleEntity, CircularEntity, ContourEntity, DimensionEntity, HatchEntity, LeaderEntity,
+    LineEntity, MTextEntity, PolylineEntity, SplineEntity, TextEntity, to_circular,
+)
+from cad_skill_core.geometry.shaft_binding import SHAFT_KEY, validate_shaft_binding
+from cad_skill_core.schema.models import Dimension, DrawingSpec
 from cad_skill_core.standards.profile import DrawingStandard, ProtectedZone
 
 from .models import AnnotationLayout, Bounds, GeometryBounds, LayoutOverflowError, LayoutPlan, PartsListLayout, PartListRow, ViewLayout
@@ -35,6 +39,7 @@ def plan_layout(spec: DrawingSpec, standard: DrawingStandard) -> LayoutPlan:
     Each view retains the uniform scale and translation used to transform its
     associated source DXF entities during annotation application.
     """
+    validate_shaft_binding(spec)
     requested_scale = spec.sheet.scale
     try:
         requested = _parse_scale(requested_scale)
@@ -229,6 +234,22 @@ def _place_views(spec: DrawingSpec, scale: Decimal, gap: float, printable: Bound
     groups = _entity_groups(spec, names)
     exact_sources = {name: _exact_group_bounds([spec.geometry.entities[index] for index in group]) if group else None for name, group in groups.items()}
     sources = {name: _group_bounds(spec, group) for name, group in groups.items()}
+    front_source, top_source = sources.get("front"), sources.get("top")
+    external = bool(spec.geometry.parameters.get("projected_from_3d_file"))
+    if (external or spec.geometry.parameters.get("part_family") == "flange") and front_source and top_source:
+        # Reserve one X range before scaling. A flange centerline or a
+        # zero-width edge's envelope can extend beyond the other view.
+        xmin = min(front_source[0], top_source[0])
+        xmax = max(front_source[2], top_source[2])
+        sources["front"] = (xmin, front_source[1], xmax, front_source[3])
+        sources["top"] = (xmin, top_source[1], xmax, top_source[3])
+    if external and sources.get("front") and sources.get("left"):
+        # HLR uses the same model Z datum in the front and side views.
+        front_source, side_source = sources["front"], sources["left"]
+        ymin = min(front_source[1], side_source[1])
+        ymax = max(front_source[3], side_source[3])
+        sources["front"] = (front_source[0], ymin, front_source[2], ymax)
+        sources["left"] = (side_source[0], ymin, side_source[2], ymax)
     sizes = {name: _view_size(spec, name, sources[name], scale) for name in names}
     placed: dict[str, Bounds] = {}
     front_right_pad = 14.0 * sum(
@@ -277,6 +298,7 @@ def _place_views(spec: DrawingSpec, scale: Decimal, gap: float, printable: Bound
     for name in names:
         if name in placed:
             continue
+        aligned_side = external and name == "left" and "front" in placed
         pref = tuple(
             item
             for item in _preferred(name, placed, sizes[name], gap, front_right_pad=front_right_pad)
@@ -284,7 +306,11 @@ def _place_views(spec: DrawingSpec, scale: Decimal, gap: float, printable: Bound
         )
         if not pref and (name == "left" or name.startswith("section")) and "front" in placed:
             # Try lifting placed orthographic group above right-hand title/BOM stack so 'left' keeps 高平齐!
-            lift_dy = round(max(0.0, max(z.max_y for z in protected) + gap - placed["front"].min_y) * 2.0) / 2.0
+            lift_dy = max(0.0, max(z.max_y for z in protected) + gap - placed["front"].min_y)
+            # Rounding down can leave the side view just inside the required
+            # clearance, causing a valid orthographic placement to be rejected.
+            if not aligned_side:
+                lift_dy = round(lift_dy * 2.0) / 2.0
             if lift_dy > 0.0:
                 lifted = {k: Bounds(b.min_x, b.min_y + lift_dy, b.max_x, b.max_y + lift_dy) for k, b in placed.items()}
                 if _cluster_valid(lifted, protected, printable, gap):
@@ -296,6 +322,10 @@ def _place_views(spec: DrawingSpec, scale: Decimal, gap: float, printable: Bound
                     if lifted_pref:
                         placed = lifted
                         pref = lifted_pref
+        if aligned_side and not pref:
+            # Grid slots move the side view independently. Instead let the
+            # existing scale search retry the entire projection together.
+            return None
         candidate = next(
             (
                 item
@@ -445,14 +475,16 @@ def _exact_group_bounds(entities: list[object]) -> GeometryBounds:
     return GeometryBounds(min(item.min_x for item in all_bounds), min(item.min_y for item in all_bounds), max(item.max_x for item in all_bounds), max(item.max_y for item in all_bounds))
 
 
-def _arc_span_bounds(center: tuple[float, float], radius: float, start_deg: float, ccw_sweep_deg: float) -> GeometryBounds:
+def _arc_span_points(
+    center: tuple[float, float], radius: float, start_deg: float, ccw_sweep_deg: float,
+) -> list[tuple[float, float]]:
     start = start_deg % 360.0
     angles = [start, (start + ccw_sweep_deg) % 360.0]
     for quadrant in (0.0, 90.0, 180.0, 270.0):
         if (quadrant - start) % 360.0 <= ccw_sweep_deg + 1e-12:
             angles.append(quadrant)
     quadrant_unit = {0.0: (1.0, 0.0), 90.0: (0.0, 1.0), 180.0: (-1.0, 0.0), 270.0: (0.0, -1.0)}
-    points = [
+    return [
         (
             center[0] + radius * quadrant_unit[angle][0],
             center[1] + radius * quadrant_unit[angle][1],
@@ -464,8 +496,68 @@ def _arc_span_bounds(center: tuple[float, float], radius: float, start_deg: floa
         )
         for angle in angles
     ]
+
+
+def _arc_span_bounds(center: tuple[float, float], radius: float, start_deg: float, ccw_sweep_deg: float) -> GeometryBounds:
+    points = _arc_span_points(center, radius, start_deg, ccw_sweep_deg)
     values = min(point[0] for point in points), min(point[1] for point in points), max(point[0] for point in points), max(point[1] for point in points)
     return GeometryBounds(*(0.0 if abs(value) < 1e-12 else value for value in values))
+
+
+def _projection_extrema(spec: DrawingSpec, view: ViewLayout, dim: Dimension) -> tuple[tuple[float, float], ...]:
+    """Locate both ends on visible features, before centering or choosing dimension lanes."""
+    if (spec.geometry.parameters.get("part_family") == "flange" and dim.kind == "diameter"
+            and dim.orientation == "horizontal" and dim.owner_view == view.name):
+        if (dim.param_key == "outer_diameter" and view.name == "top"
+                and dim.target_entity_index in view.source_indices):
+            rim = spec.geometry.entities[dim.target_entity_index]
+            if isinstance(rim, (CircleEntity, CircularEntity)) and to_circular(rim).sweep == 360:
+                cx, cy = rim.center
+                left, right = (cx - rim.radius, cy), (cx + rim.radius, cy)
+                return left, left, right, right
+        if dim.param_key == "bolt_circle_diameter" and view.name == "front" and dim.target_entity_index is None:
+            # The section has one vertical axis per cut bolt hole. Keep both
+            # ends so the final dimension lane can select the exposed side.
+            axes = []
+            for index in view.source_indices:
+                line = spec.geometry.entities[index]
+                if isinstance(line, LineEntity) and line.layer == "CENTER" and line.start[0] == line.end[0]:
+                    axes.append(line)
+            axes.sort(key=lambda line: line.start[0])
+            if len(axes) >= 2 and abs(axes[-1].start[0] - axes[0].start[0] - dim.value) < 1e-9:
+                return axes[0].start, axes[0].end, axes[-1].start, axes[-1].end
+    if (not spec.geometry.parameters.get("projected_from_3d_file") or dim.kind != "linear"
+            or dim.target_entity_index is not None or dim.owner_view != view.name
+            or dim.orientation not in {"horizontal", "vertical"}):
+        return ()
+    points = []
+    for index in view.source_indices:
+        entity = spec.geometry.entities[index]
+        if entity.layer != "OUTLINE":
+            continue
+        if isinstance(entity, LineEntity):
+            points.extend((entity.start, entity.end))
+        elif isinstance(entity, PolylineEntity):
+            points.extend(entity.vertices)
+        elif isinstance(entity, (ArcEntity, CircleEntity, CircularEntity)):
+            arc = to_circular(entity)
+            points.extend(_arc_span_points(arc.center, arc.radius, arc.start_angle, arc.sweep))
+        else:
+            return ()
+    if not points:
+        return ()
+    axis = 1 if dim.orientation == "vertical" else 0
+    lo = min(p[axis] for p in points)
+    hi = max(p[axis] for p in points)
+    # The HLR projector publishes nominal spans to two decimal places.
+    # Never replace a different measurement with the nearest drawn extent.
+    if hi <= lo or abs(round(hi - lo, 2) - dim.value) > 1e-9:
+        return ()
+    result = []
+    for value in (lo, hi):
+        edge = [p for p in points if abs(p[axis] - value) <= 1e-9]
+        result.extend((min(edge, key=lambda p: p[1 - axis]), max(edge, key=lambda p: p[1 - axis])))
+    return tuple(result)
 
 
 def _contour_exact_bounds(entity: ContourEntity) -> GeometryBounds:
@@ -965,6 +1057,17 @@ def _annotation_layouts(spec: DrawingSpec, views: tuple[ViewLayout, ...], printa
                     protected=(title, notes, parts.bounds),
                 )
             )
+            # Keep the caption above any shaft dimension placed at the free end.
+            ann = result[-1]
+            if ann.shaft_diameter and ann.dim_kind == "aligned":
+                view = views_by_name[ann.owner_view]
+                if ann.points[1][1] > view.bounds.max_y:
+                    label_id = f"view-label-{view.name}"
+                    pos = next(i for i, item in enumerate(result) if item.annotation_id == label_id)
+                    result[pos] = _text(
+                        "view-label", view.label, view.bounds.center[0], ann.bounds.max_y + 4.0, height,
+                        width_factor=width_factor, annotation_id=label_id, owner_view=view.name,
+                    )
         for index, annotation in enumerate(spec.annotations):
             group = f"free-{index + 1}"
             y = notes.min_y + 2 + index * _TEXT_LINE_HEIGHT_MM
@@ -1315,6 +1418,9 @@ def format_spec_dimension_label(dimension: object, spec: DrawingSpec | None = No
     if spec is not None:
         iso_map = spec.geometry.parameters.get("iso_tolerance_zones")
         pkey = getattr(dimension, "param_key", None)
+        if pkey == SHAFT_KEY and spec.geometry.parameters.get("projected_from_3d_file"):
+            # Match the DXF's two decimal places even past six significant digits.
+            return "⌀" + f"{float(getattr(dimension, 'value')):.2f}".rstrip("0").rstrip(".")
         if isinstance(iso_map, dict) and pkey and str(pkey) in iso_map:
             iso_zone = str(iso_map[str(pkey)]).strip() or None
 
@@ -1528,6 +1634,18 @@ def _dimension_layout(
         else None
     )
     orientation = dimension.orientation or "horizontal"
+    shaft = getattr(dimension, "param_key", None) == SHAFT_KEY and bool(spec.geometry.parameters.get("projected_from_3d_file"))
+    side, shaft_edges = None, ()
+    if shaft:
+        proof = spec.geometry.parameters["dimension_metadata"]["shaft_review"]
+        binding = proof["side_views"][0]
+        if view.scale * min(proof["diameter_mm"], binding["span_mm"]) < 2 * standard.dimension.arrow_size_mm:
+            raise LayoutOverflowError(spec.sheet.scale, "larger-sheet-required")
+        if (view.name != binding["view"]
+                or not all(i in view.source_indices for i in binding["entity_indices"])):
+            raise ValueError("The chosen view lacks the shaft dimension outlines")
+        side = binding["placement"]
+        shaft_edges = tuple(tuple(p) for p in binding["edge_points_mm"])
 
     if orientation in {"diameter", "radius"} and isinstance(target_entity, (CircleEntity, ArcEntity, CircularEntity)):
         cx = target_entity.center[0] * view.scale + view.translation[0]
@@ -1762,7 +1880,10 @@ def _dimension_layout(
             dim_kind="true_aligned",
         )
 
-    if target_entity is not None:
+    if shaft_edges:
+        x0, x1 = (shaft_edges[i][0] * view.scale + view.translation[0] for i in (0, 2))
+        y0, y1 = (shaft_edges[i][1] * view.scale + view.translation[1] for i in (0, 2))
+    elif target_entity is not None:
         eb = _entity_exact_bounds(target_entity)
         x0 = eb.min_x * view.scale + view.translation[0]
         x1 = eb.max_x * view.scale + view.translation[0]
@@ -1775,13 +1896,18 @@ def _dimension_layout(
         y0, y1 = cy - span / 2.0, cy + span / 2.0
 
     if orientation == "vertical":
-        lane_key = (view.name, "right")
+        lane_key = (view.name, side or "right")
         lane = lane_counts.get(lane_key, 0) + 1
         lane_counts[lane_key] = lane
         x_start = view.bounds.max_x + band * (lane - 1)
         x_line = x_start + standard.dimension.gap_mm
+        if side == "left":
+            x_start = view.bounds.min_x - band * lane
+            x_line = x_start + band - standard.dimension.gap_mm
         by0, by1 = (min(y0, y1), max(y0, y1)) if abs(y1 - y0) > 1e-6 else (y0 - 0.5, y0 + 0.5)
         x_edge_ref = x1 if target_entity is not None else view.bounds.max_x
+        if side == "left":
+            x_edge_ref = view.bounds.min_x
         opp_x_ref = x0 if target_entity is not None else None
         return AnnotationLayout(
             "dimension",
@@ -1795,18 +1921,25 @@ def _dimension_layout(
             owner_view=view.name,
             allowed_contact=("own-view-endpoint",),
             dim_kind="vertical",
+            projection_extrema=shaft_edges or _projection_extrema(spec, view, dimension),
+            shaft_diameter=shaft,
+            shaft_station=binding["inside_at_mm"] if shaft else None,
         )
 
-    lane_key = (view.name, "bottom")
+    lane_key = (view.name, side or "bottom")
     lane = lane_counts.get(lane_key, 0) + 1
     lane_counts[lane_key] = lane
     y = view.bounds.min_y - band * lane
+    if side == "top":
+        y = view.bounds.max_y + band * (lane - 1)
     bx0, bx1 = (min(x0, x1), max(x0, x1)) if abs(x1 - x0) > 1e-6 else (x0 - 0.5, x0 + 0.5)
     min_inside_span = 2.2 * standard.dimension.arrow_size_mm + len(label) * standard.dimension.text_height_mm * 0.75 + 3.0
     if (bx1 - bx0) < min_inside_span:
         extra_right = standard.dimension.arrow_size_mm * 1.8 + max(6.0, len(label) * standard.dimension.text_height_mm * 0.85)
         bx1 = min(view.bounds.max_x + extra_right, bx1 + extra_right)
     y_edge_ref = y0 if target_entity is not None else view.bounds.min_y
+    if side == "top":
+        y_edge_ref = view.bounds.max_y
     opp_y_ref = y1 if target_entity is not None else None
     return AnnotationLayout(
         "dimension",
@@ -1820,6 +1953,9 @@ def _dimension_layout(
         owner_view=view.name,
         allowed_contact=("own-view-endpoint",),
         dim_kind="aligned",
+        projection_extrema=shaft_edges or _projection_extrema(spec, view, dimension),
+        shaft_diameter=shaft,
+        shaft_station=binding["inside_at_mm"] if shaft else None,
     )
 
 

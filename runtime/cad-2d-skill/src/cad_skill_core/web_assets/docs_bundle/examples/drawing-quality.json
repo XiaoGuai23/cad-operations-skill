@@ -1,0 +1,22 @@
+{
+  "schema": "cad-drawing-quality/v1",
+  "dimensions": {
+    "absolute_mm": 0.01,
+    "relative": 0,
+    "minimum_count": 2
+  },
+  "require_declared_layers": true,
+  "reject_duplicate_handles": true,
+  "reject_damaged_text": true,
+  "layers": [
+    {
+      "layer": "DIM",
+      "allowed_types": ["DIMENSION"],
+      "minimum_counts": {"DIMENSION": 2},
+      "visible": true,
+      "plottable": true
+    }
+  ],
+  "reject_duplicates_on": ["OUTLINE"],
+  "reject_gaps_on": ["OUTLINE"]
+}

@@ -353,3 +353,13 @@ def test_small_assembly_auto_enlargement_preserves_quantities_and_lengths(tmp_pa
     dims = doc.modelspace().query("DIMENSION")
     assert sorted(d.get_measurement() * d.override().get("dimlfac") for d in dims) == pytest.approx(
         [16.95, 19.4, 31.25])
+
+
+def test_shaft_request_declines_a_nested_step_before_meshing(tmp_path, monkeypatch):
+    from cad_skill_core.modeling3d.hlr_projector import project_external_3d_file_to_2d
+
+    path = _assembly(tmp_path)
+    monkeypatch.setattr(assembly, "load_projected_assembly_mesh", lambda *_: pytest.fail("meshed an assembly"))
+    with pytest.raises(ValueError, match="single part"):
+        project_external_3d_file_to_2d(path, tmp_path / "sheet", review_shaft_diameter=True)
+    assert not (tmp_path / "sheet").exists()

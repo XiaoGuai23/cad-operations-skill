@@ -286,6 +286,29 @@ def _assembly_files(root, sample):
     return root / product, directory / "stl" / assembly_mesh, parts, meshes
 
 
+def test_identity_display_by_document():
+    from cad_skill_core.modeling3d.catia_assembly import inspect_catia_assembly
+
+    root, sample = Path(_ROOT).resolve(strict=True), _ASSEMBLIES[3]
+    product, total, parts, meshes = _assembly_files(root, sample)
+    _verify(root, [product, total, *parts, *meshes], sample[-2])
+    options = dict(assembly_stl_mm_path=total, part_stl_mm_paths=meshes)
+    without = inspect_catia_assembly(product, **options)
+    report = inspect_catia_assembly(product, component_paths=parts[::-1], **options)
+    assert report["status"] == "partial" and report["review_required"] and not report["assembly_ready"]
+    assert report["corroborated_position_count"] == without["corroborated_position_count"] == 9
+    poses = report["placement_check"]
+    assert poses["native_link_match_count"] == 9 and poses["identity_only_count"] == 1
+    row, = [r for r in poses["placements"] if r["evidence"] == "stl_identity_only"]
+    assert row["native_offset"] is row["native_world_transform_4x4"] is None
+    detail = row.pop("display_mesh_check")
+    assert detail["scope"] == "cached_display_only"
+    assert detail["reference_document_id"] == row["reference_document_id"]
+    assert detail["link_evidence"] == row["link_evidence"]
+    assert detail["segment_index"] == row["segment_index"]
+    assert poses == without["placement_check"]
+
+
 @pytest.mark.parametrize("sample", _ASSEMBLIES, ids=[Path(row[0]).name for row in _ASSEMBLIES])
 def test_native_assembly_recovery(sample, tmp_path):
     root = Path(_ROOT).resolve(strict=True)
@@ -306,6 +329,24 @@ def test_native_assembly_recovery(sample, tmp_path):
         assert readback["reference_count"] == len(info["components"]) == len(parts)
         assert readback["occurrence_count"] == len(info["occurrences"]) == occurrences
         assert info["native_position_count"] == native and info["stl_identity_count"] == occurrences - native
+        expected = {0: (6744, "checked"), 2: (3544, "unverified"), 3: (1456, "checked"),
+                    4: (3182, "unverified"), 5: (1336, "unverified")}
+        for row in info["occurrences"]:
+            if row["evidence"] != "stl_identity_only":
+                assert "display_mesh_check" not in row
+                continue
+            assert row["position_offset"] is None
+            detail = row["display_mesh_check"]
+            assert detail["scope"] == "cached_display_only" and detail["status"] == "exact_ordered_match"
+            assert not detail["native_position_verified"] and not detail["analytic_geometry_verified"]
+            assert detail["review_required"] and detail["shared_tessellation_possible"]
+            assert detail["reference_document_id"] == row["reference_document_id"]
+            assert (detail["triangles"], detail["cgr_topology"]) == expected[_ASSEMBLIES.index(sample)]
+            source, = [c for c in info["components"] if c["document_id"] == row["reference_document_id"]]
+            assert source["source_sha256"] == detail["catpart_sha256"]
+            assert source["stl_check"]["stl_sha256"] == detail["local_stl_sha256"]
+            assert info["assembly_stl_sha256"] == detail["assembly_stl_sha256"]
+            json.dumps(detail, allow_nan=False)
         assert all(0 <= p["max_placement_error_mm"] <= 1e-4 for p in info["occurrences"])
         uses = Counter(p["reference_document_id"] for p in info["occurrences"])
         assert uses == {c["document_id"]: c["instance_count"] for c in info["components"]}
@@ -320,3 +361,130 @@ def test_native_assembly_recovery(sample, tmp_path):
             assert check["geometry_equivalence_verified"] is False
     finally:
         _verify(root, files, digest)
+
+
+@pytest.mark.parametrize("case, diameter, axis, interval, scale", [
+    (30, 24., "Z", (12., 79.5), "1:1"), (55, 16., "Z", (.5, 24.), "1:2"),
+    (65, 15., "Z", (10., 55.), "1:2"), (66, 33., "Y", (11., 28.), "1:1"),
+])
+def test_native_shaft_section_review(case, diameter, axis, interval, scale, part_root, tmp_path):
+    import ezdxf
+
+    from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
+    from cad_skill_core.modeling3d.hlr_projector import project_external_3d_file_to_2d
+
+    source = part_root / _PARTS[case][0]
+    before = sha256_file(source)
+    result = project_external_3d_file_to_2d(
+        source, tmp_path / "sheet", drawing_number=f"TEST-P{case}", scale=scale, review_shaft_diameter=True,
+    )
+    assert result["status"] == "partial" and result["scale"] == scale
+    info = result["source_import"]
+    assert info["native_geometry_read"] and not info["pmi_verified"]
+    assert sha256_file(source) == info["source_sha256"] == before
+    meta = result["dimension_metadata"]
+    proof = meta["shaft_review"]
+    assert meta["dimension_count"] == 3 and proof["review_required"]
+    assert proof["status"] == "measured_for_review" and proof["step_sha256"] == info["step_sha256"]
+    assert proof["axis"] == axis and proof["diameter_mm"] == pytest.approx(diameter)
+    assert proof["interval_mm"] == pytest.approx(interval, abs=1e-5)
+    stations = [s["station_mm"] for s in proof["sections"]]
+    assert len(stations) == 3 and interval[0] < stations[0] < stations[1] < stations[2] < interval[1]
+    assert len(proof["side_views"]) == 2
+    assert all(side["span_mm"] == pytest.approx(diameter) for side in proof["side_views"])
+    doc = ezdxf.readfile(result["dxf_path"])
+    labels = doc.modelspace().query('DIMENSION[layer=="DIM"]')
+    added, = [e for e in labels if e.dxf.text == "⌀<>"]
+    assert len(labels) == 3 and added.dimtype == 0
+    assert added.get_measurement() * added.get_dim_style().dxf.dimlfac == pytest.approx(diameter)
+    assert [e.dxf.text for e in added.virtual_entities() if e.dxftype() in {"TEXT", "MTEXT"}] == [f"⌀{diameter:g}"]
+    # P65's smaller end is 14 mm. Its square head is 16 mm across flats. Point directly at the measured middle instead.
+    if case == 65:
+        assert added.override().get("dimse1") and added.override().get("dimse2")
+        assert proof["side_views"][0]["inside_at_mm"] == pytest.approx(32.5)
+        assert added.dxf.defpoint.y - added.dxf.defpoint2.y == pytest.approx(11.25)
+    else:
+        assert added.override().get("dimexo") >= .75
+    rules = {"schema": "cad-drawing-quality/v1", "visual_gate": True,
+             "dimensions": {"minimum_count": 3, "relative": 0, "absolute_mm": 0.01}}
+    order = tmp_path / "quality.json"
+    order.write_text(json.dumps(rules), encoding="utf-8")
+    report = run_unified_acceptance(result["dxf_path"], tier="light", quality_rules=order)
+    assert report["status"] == "passed"
+
+
+@pytest.mark.parametrize("case, sheet_count, curves", [
+    (13, 2, 17), (2, 2, 17), (3, 1, 91), (7, 1, 153), (9, 1, 67), (14, 1, 84),
+])
+def test_split_review_keeps_mixed_and_solid_provenance(case, sheet_count, curves, part_root, tmp_path):
+    from hashlib import sha256
+    from zipfile import ZipFile
+    import ezdxf
+    from cad_skill_core.modeling3d.catia_review import review_solid_and_fills
+    from cad_skill_core.modeling3d.step_integrity import StepIntegrityError, validate_step_shape, validate_step_source
+
+    name, expected = _PARTS[case]
+    source = part_root / name
+    before = sha256_file(source)
+    reserved = _reserved_output(tmp_path, "review-solid-and-fills.zip")
+    result = review_solid_and_fills(source, tmp_path, drawing_number=f"TEST-S{case:02d}")
+    assert result["status"] == "partial" and result["review_required"]
+    bundle = Path(result["output_bundle_path"])
+    assert result["bundle_sha256"] == sha256_file(bundle)
+    assert bundle != reserved and reserved.read_bytes() == b"existing user file"
+    assert set(tmp_path.iterdir()) == {bundle, reserved}
+    with ZipFile(bundle) as archive:
+        names = {"solid-only.step", "with-fills.step", "solid-only.dxf", "review.json"}
+        assert len(archive.namelist()) == len(names) and set(archive.namelist()) == names
+        assert archive.testzip() is None
+        data = archive.read("review.json")
+        assert str(tmp_path).encode("utf-8") not in data and b":\\\\" not in data
+        report = json.loads(data)
+        assert report["source_sha256"] == sha256_file(source) == before
+        assert report["review_required"] and report["status"] == "partial"
+        assert not any(report[k] for k in ["pmi_verified", "geometry_equivalence_verified", "visibility_verified"])
+        assert report["summary"] == result["summary"]
+        assert report["summary"]["excluded_planar_face_count"] == sheet_count
+        assert report["summary"]["excluded_auxiliary_curve_count"] == curves
+        assert len(report["excluded_sheets"]) == sheet_count
+        assert report["summary"]["dimensions"] == 3
+        assert set(report["files"]) == names - {"review.json"}
+        for member, meta in report["files"].items():
+            content = archive.read(member)
+            assert meta["sha256"] == sha256(content).hexdigest() and meta["bytes"] == len(content)
+            with (tmp_path / member).open("xb") as f:
+                f.write(content)
+    solid = tmp_path / "solid-only.step"
+    mixed = tmp_path / "with-fills.step"
+    assert sha256_file(solid) != sha256_file(mixed)
+    validate_step_source(solid)
+    validate_step_shape(read_step(solid))
+    expected = expected or [[304, 865, 582]]
+    assert _topology(solid) == (expected, [])
+    assert _topology(mixed)[0] == expected and len(_topology(mixed)[1]) == sheet_count
+    with pytest.raises(StepIntegrityError):
+        validate_step_source(mixed)
+    with pytest.raises(StepIntegrityError):
+        validate_step_shape(read_step(mixed))
+    doc = ezdxf.readfile(tmp_path / "solid-only.dxf")
+    text = [e.dxf.text for e in doc.modelspace().query("TEXT")]
+    assert all(t in text for t in ("主视图", "俯视图", "左视图"))
+    assert any(f"另存{sheet_count}张独立平面片" in t and "仅供审图" in t for t in text)
+    dims = doc.modelspace().query("DIMENSION")
+    assert len(dims) == 3 and all(d.dimtype in (0, 1) for d in dims)
+    mm = sorted(d.get_measurement() * d.get_dim_style().dxf.dimlfac for d in dims)
+    bbox = report["solid"]["bbox_mm"]
+    assert mm == pytest.approx(sorted(bbox[i+3] - bbox[i] for i in range(3)), abs=.005)
+    if case == 13:
+        assert mm == pytest.approx([135.89, 222.71, 311.61], abs=.005)
+    audit = doc.audit()
+    assert not audit.errors and not audit.fixes
+
+
+def test_split_review_requires_verified_separate_sheets(part_root, tmp_path):
+    from cad_skill_core.modeling3d.catia_review import review_solid_and_fills
+
+    source = part_root / _PARTS[30][0]
+    with pytest.raises(ValueError, match="Fill|平面片"):
+        review_solid_and_fills(source, tmp_path)
+    assert not list(tmp_path.iterdir())

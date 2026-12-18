@@ -162,11 +162,16 @@ def _objects(doc, tol):
 
 def _regions(before, after, changed, padding, bounds):
     if bounds is not None:
-        if (not isinstance(bounds, (list, tuple)) or len(bounds) != 4
-                or any(isinstance(v, bool) or not isinstance(v, (float, int)) or not math.isfinite(v) for v in bounds)
-                or bounds[0] >= bounds[2] or bounds[1] >= bounds[3]):
-            raise RevisionError('bounds require finite xmin ymin xmax ymax with positive area')
-        return [list(bounds)]
+        boxes = bounds if (isinstance(bounds, (list, tuple)) and bounds
+                           and isinstance(bounds[0], (list, tuple))) else [bounds]
+        if len(boxes) > 30:
+            raise RevisionError('more than 30 review regions; split the request into batches')
+        for box in boxes:
+            if (not isinstance(box, (list, tuple)) or len(box) != 4
+                    or any(isinstance(v, bool) or not isinstance(v, (float, int)) or not math.isfinite(v) for v in box)
+                    or box[0] >= box[2] or box[1] >= box[3]):
+                raise RevisionError('bounds require finite xmin ymin xmax ymax with positive area')
+        return [list(box) for box in boxes]
     boxes = []
     for h in sorted(changed):
         for doc in (before, after):
@@ -301,7 +306,7 @@ def analyze_documents(before, after, *, bounds=None, padding=5., tolerance=1e-6)
                             'Font/text extents and displayed colors may differ in native CAD.']}
 
 
-def _render(doc, regions, output, label, *, font_map=None, evidence=None):
+def _render(doc, regions, output, label, *, font_map=None, evidence=None, pdf=False):
     from cad_skill_core.fonts.style_map import build_auto_style_font_map_for_doc
     from .preview import render_regions
 
@@ -315,7 +320,7 @@ def _render(doc, regions, output, label, *, font_map=None, evidence=None):
             effective_font_map = merged
         elif auto_shx:
             effective_font_map = auto_shx
-    report = render_regions(doc, regions, output, label, font_map=effective_font_map)
+    report = render_regions(doc, regions, output, label, font_map=effective_font_map, pdf=pdf)
     if evidence is not None:
         evidence[label] = report
     return report['images']
@@ -326,24 +331,41 @@ def review_files(before_path, after_path, output_dir, **options):
     before_path, before_hash, before = _source(Path(before_path))
     after_path, after_hash, after = _source(Path(after_path))
     font_map = options.pop('font_map', None)
+    pdf = options.pop('pdf', False)
     report = analyze_documents(before, after, **options)
-    output = Path(output_dir).resolve()
-    if output.exists():
+    output = Path(output_dir).expanduser().absolute()
+    output = output.parent.resolve() / output.name
+    if os.path.lexists(output):
         raise RevisionError('review output must be a new directory')
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.cad-review-', dir=output.parent) as tmp:
         stage = Path(tmp) / 'publish'
         stage.mkdir()
         render_evidence = {}
-        images = {label: _render(doc, report['regions'], stage, label, font_map=font_map, evidence=render_evidence)
+        images = {label: _render(doc, report['regions'], stage, label, font_map=font_map, evidence=render_evidence, pdf=pdf)
                   for label, doc in [('before', before), ('after', after)]}
         report.update(before_path=str(before_path), after_path=str(after_path),
                       before_sha256=before_hash, after_sha256=after_hash, images=images,
                       render_evidence=render_evidence)
-        report['artifacts'] = {p.name: sha256_file(p) for p in stage.glob('*.png')}
+        if pdf:
+            from cad_skill_core.rendering.vector_scene import compute_dxf_vector_diff
+            from .diff_review_pdf import write_diff_review
+
+            delta = compute_dxf_vector_diff(
+                before_path, after_path, tolerance=options.get('tolerance', 1e-6), include_registration=True,
+            )
+            if delta['before_sha256'] != before_hash or delta['after_sha256'] != after_hash:
+                raise RevisionError('CAD input changed during comparison')
+            report['geometry_comparison'] = delta['geometry_comparison']
+            report['registration_evidence'] = delta['registration_evidence']
+            report['strict_summary'] = delta['summary']
+            report['review_pdf'] = write_diff_review(stage, report, before, after)
+        report['artifacts'] = {p.name: sha256_file(p) for p in stage.iterdir() if p.suffix in {'.png', '.pdf'}}
         content = ['<!doctype html><meta charset="utf-8"><title>CAD 局部修改核对</title>',
                    '<style>body{font:16px sans-serif;margin:24px}.pair{display:flex;gap:12px}.pair img{width:49%;object-fit:contain}td,th{padding:8px;border:1px solid #ccc}table{border-collapse:collapse}</style>',
                    '<h1>CAD 局部修改核对</h1><p>左右图使用相同坐标范围与比例。候选问题需要结合修改意图核对；本检查不改动 CAD。</p>']
+        if pdf:
+            content.append('<p><a href="comparison.pdf">打开带编号的双栏差异复核图</a></p>')
         for index, region in enumerate(report['regions']):
             content.append(f'<h2>区域 {index + 1}</h2><p>坐标范围：{html.escape(str(region))}</p><div class="pair">'
                            f'<img alt="修改前" src="{images["before"][index]}"><img alt="修改后" src="{images["after"][index]}"></div>')
@@ -355,7 +377,7 @@ def review_files(before_path, after_path, output_dir, **options):
         (stage / 'review-report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
         if sha256_file(before_path) != before_hash or sha256_file(after_path) != after_hash:
             raise RevisionError('CAD input changed during review')
-        if output.exists():
+        if os.path.lexists(output):
             raise RevisionError('review output appeared during execution')
         os.rename(stage, output)
     return report

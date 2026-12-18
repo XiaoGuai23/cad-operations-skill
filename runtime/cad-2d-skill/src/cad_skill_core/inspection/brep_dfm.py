@@ -17,11 +17,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
+from copy import deepcopy
+from io import BytesIO
 import math
 import os
 from pathlib import Path
 import sys
 import tempfile
+from threading import local
 from typing import Any
 
 import ezdxf
@@ -2340,6 +2343,23 @@ def _analyze_with_mesh_fallback(
     }
 
 
+_last_brep = local()
+
+
+def _brep_snapshot(shape: Any) -> bytes | None:
+    """Capture geometry, topology, placement and triangulation, including in-place edits."""
+    try:
+        from OCP.BinTools import BinTools
+
+        stream = BytesIO()
+        BinTools.Write_s(shape, stream)
+        data = stream.getvalue()
+    except Exception:
+        # Some OCP builds and surface types cannot write binary B-Reps.
+        return None
+    return data if 0 < len(data) <= 4 * 1024 * 1024 else None
+
+
 def analyze_brep_dfm(
     step_or_shape: Any,
     *,
@@ -2363,14 +2383,23 @@ def analyze_brep_dfm(
     if ocp_ok:
         shape = _load_ocp_shape(step_or_shape)
         if shape is not None:
-            core = _analyze_with_ocp_brep(
-                shape,
-                min_wall_mm=float(min_wall_mm),
-                min_floor_mm=float(min_floor_mm),
-                max_hole_ld=float(max_hole_ld),
-                min_internal_radius_mm=float(min_internal_radius_mm),
-                u_tool=u_tool,
-            )
+            options = {
+                "min_wall_mm": float(min_wall_mm),
+                "min_floor_mm": float(min_floor_mm),
+                "max_hole_ld": float(max_hole_ld),
+                "min_internal_radius_mm": float(min_internal_radius_mm),
+                "u_tool": u_tool,
+            }
+            # Keep just one private result per thread. Compare the complete binary
+            # snapshot on every in-memory call; never retain a mutable shape.
+            snapshot = _brep_snapshot(shape) if shape is step_or_shape else None
+            previous = getattr(_last_brep, "entry", None)
+            if snapshot is not None and previous is not None and previous[:2] == (options, snapshot):
+                core = deepcopy(previous[2])
+            else:
+                core = _analyze_with_ocp_brep(shape, **options)
+                if snapshot is not None:
+                    _last_brep.entry = (options, snapshot, deepcopy(core))
 
     if core is None:
         mesh = _load_fallback_mesh(step_or_shape)

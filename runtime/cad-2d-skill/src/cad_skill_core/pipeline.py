@@ -8,7 +8,7 @@ import hashlib
 from io import BytesIO, StringIO
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
@@ -54,6 +54,7 @@ from .task import (
     PipelineInputError,
     PipelineOptions as _TaskPipelineOptions,
     TaskPaths,
+    _reject_reparse_chain,
     prepare_task,
     require_task_file,
     validate_output_identity,
@@ -195,6 +196,32 @@ class _PublicationStepError(PipelineInputError):
         self.published = published
 
 
+def _windows_extended_name(directory: PureWindowsPath) -> str:
+    """Spell an already validated, absolute work directory for Win32 file I/O."""
+    name = str(directory)
+    if not directory.is_absolute() or ".." in directory.parts or name.startswith("\\\\.\\"):
+        raise PipelineInputError("expected an absolute private work directory")
+    if name.startswith("\\\\?\\"):
+        return name
+    if name.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + name[2:]
+    return "\\\\?\\" + name
+
+
+def _private_work_dir(paths: TaskPaths, directory: Path) -> Path:
+    """Keep extended names internal to the verified work tree, never in task records."""
+    # A staged .drawing-xxxxxxxx.dxf adds 60 UTF-16 units below iterations.
+    if os.name != "nt" or len(str(directory).encode("utf-16-le", "surrogatepass")) < 2 * (260 - 60):
+        return directory
+    if directory not in (paths.work / "iterations", paths.work / "extracted"):
+        raise PipelineInputError("unexpected private work directory")
+    validate_work_identity(paths)
+    _reject_reparse_chain(directory, stop=paths.root)
+    if not directory.is_dir() or directory.resolve(strict=True) != directory:
+        raise PipelineInputError("private work directory changed after preparation")
+    return Path(_windows_extended_name(directory))
+
+
 def run_task(
     task_dir: Path | str,
     second_arg: PipelineOptions | _TaskPipelineOptions | Path | str | None = None,
@@ -242,7 +269,7 @@ def run_task(
         spec_source = _snapshot_artifact(
             spec_path, "json", _posix_relative(spec_path, paths.root)
         )
-        with tempfile.TemporaryDirectory(prefix=".spec-", dir=paths.iterations) as temporary:
+        with tempfile.TemporaryDirectory(prefix=".spec-", dir=_private_work_dir(paths, paths.iterations)) as temporary:
             immutable_spec = Path(temporary) / "drawing-spec.json"
             immutable_spec.write_bytes(spec_source.payload)
             spec = load_spec(immutable_spec)
@@ -317,7 +344,7 @@ def run_task(
         raise PipelineInputError(f"source extraction failed: {error}") from error
     extraction_path = _write_extraction(paths, fragments)
 
-    run_root = Path(tempfile.mkdtemp(prefix=".run-", dir=paths.iterations))
+    run_root = Path(tempfile.mkdtemp(prefix=".run-", dir=_private_work_dir(paths, paths.iterations)))
     try:
         return _run_staged_pipeline(
             run_root=run_root,
@@ -734,6 +761,7 @@ def _run_staged_pipeline(
     except (OSError, ValueError, PipelineInputError) as error:
         canonical_spec.close()
         return _publication_failure_result(paths, str(error))
+    extraction_source = _private_work_dir(paths, paths.extracted) / extraction_path.name
     audit_value = {
         "schema_version": "1.0",
         "status": status,
@@ -759,7 +787,7 @@ def _run_staged_pipeline(
             "canonical_spec_owned": canonical_spec.owned,
             "canonical_spec_reused": canonical_spec.reused,
             "source_fragments": _posix_relative(extraction_path, paths.root),
-            "source_fragments_sha256": _sha256(extraction_path),
+            "source_fragments_sha256": _sha256(extraction_source),
             "source_files": _source_records(paths),
         },
         "artifacts": artifacts,
@@ -790,8 +818,8 @@ def _run_staged_pipeline(
     }
     extraction_record = {
         "path": _posix_relative(extraction_path, paths.root),
-        "sha256": _sha256(extraction_path),
-        "size": extraction_path.stat().st_size,
+        "sha256": _sha256(extraction_source),
+        "size": extraction_source.stat().st_size,
         "type": "json",
         "validation": "canonical source fragments",
     }
@@ -910,11 +938,14 @@ def _write_extraction(paths: TaskPaths, fragments: list[object]) -> Path:
     payload = _canonical_json(value)
     digest = hashlib.sha256(payload).hexdigest()[:16]
     destination = paths.extracted / f"source-fragments-{digest}.json"
-    if destination.exists():
-        if destination.read_bytes() != payload:
+    physical = _private_work_dir(paths, paths.extracted) / destination.name
+    if physical != destination:
+        _reject_reparse_chain(physical, stop=physical.parent)
+    if physical.exists():
+        if physical.read_bytes() != payload:
             raise PipelineInputError(f"existing extracted provenance differs: {destination}")
         return destination
-    _write_new_file(destination, payload)
+    _write_new_file(physical, payload)
     return destination
 
 
@@ -1200,7 +1231,7 @@ def _publish_transaction(
                     ),
                 ],
             }
-            with tempfile.TemporaryDirectory(prefix=".manifest-", dir=paths.iterations) as temporary:
+            with tempfile.TemporaryDirectory(prefix=".manifest-", dir=_private_work_dir(paths, paths.iterations)) as temporary:
                 manifest_source = Path(temporary) / "manifest.json"
                 manifest_source.write_bytes(_canonical_json(manifest_value, pretty=True))
                 manifest = _snapshot_artifact(
@@ -1673,6 +1704,8 @@ def _sanitize_text(message: str, paths: TaskPaths) -> str:
         str(paths.root).replace("\\", "/"),
         paths.root.as_posix(),
     }
+    if os.name == "nt":
+        roots.add(_windows_extended_name(paths.root).replace("\\", "/"))
     for root in sorted(roots, key=len, reverse=True):
         value = value.replace(root + "/", "")
         value = value.replace(root, ".")
@@ -1896,7 +1929,7 @@ def _publish_audit_value(
         names = _allocate_output_names(paths, (), include_autocad=False)
     except PipelineInputError:
         return _write_failure_evidence_in_work(paths, audit)
-    with tempfile.TemporaryDirectory(prefix=".audit-", dir=paths.iterations) as temporary:
+    with tempfile.TemporaryDirectory(prefix=".audit-", dir=_private_work_dir(paths, paths.iterations)) as temporary:
         temporary_path = Path(temporary)
         audit_source = temporary_path / "audit.json"
         report_source = temporary_path / "audit-report.md"

@@ -720,6 +720,24 @@ def _extract_closed_circles_from_segments(
     return circles, rem
 
 
+def _visible_overlap_bounds(
+    visible: list[tuple[float, float, float, float]],
+    hidden: list[tuple[float, float, float, float]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Pad visible boxes for conservative filtering before the exact interval cuts."""
+    if len(visible) < 64 or len(hidden) < 16:
+        return None  # Small views are cheaper to scan directly.
+    coords = np.asarray(visible, dtype=np.float64)
+    # Any cut has a point projecting inside the hidden span. Both visible ends
+    # lie within the perpendicular tolerance, so that point does too. Allow
+    # extra roundoff for the normalization and dot products at this view's scale.
+    scale = max(np.abs(coords).max(), np.abs(hidden).max())
+    pad = _PROJECTION_RESOLUTION_MM + 32 * np.finfo(np.float64).eps * scale
+    x1, y1, x2, y2 = coords.T
+    return (np.minimum(x1, x2) - pad, np.minimum(y1, y2) - pad,
+            np.maximum(x1, x2) + pad, np.maximum(y1, y2) + pad)
+
+
 def project_mesh_view_hlr(
     mesh: SolidMesh3D,
     view_name: Literal["front", "top", "left"],
@@ -965,6 +983,7 @@ def project_mesh_view_hlr(
         p_e = _clamp_uv(x2, y2)
         if hypot(p_e[0] - p_s[0], p_e[1] - p_s[1]) > 1e-4:
             out_entities.append(LineEntity(kind="line", layer="OUTLINE", start=p_s, end=p_e, source_id=source_id))
+    visible_bounds = _visible_overlap_bounds(merged_vis, merged_hid)
     for x1, y1, x2, y2 in merged_hid:
         hlen = hypot(x2 - x1, y2 - y1)
         if hlen <= _PROJECTION_RESOLUTION_MM:
@@ -981,7 +1000,16 @@ def project_mesh_view_hlr(
         # Subtract any collinear overlapping visible OUTLINE segments (GB/T 4457.4 visible-over-hidden priority)
         hdx, hdy = (x2 - x1) / hlen, (y2 - y1) / hlen
         rem_iv: list[tuple[float, float]] = [(0.0, hlen)]
-        for vx1, vy1, vx2, vy2 in merged_vis:
+        candidates = merged_vis
+        if visible_bounds is not None:
+            xmin, ymin, xmax, ymax = visible_bounds
+            nearby = (
+                (xmin <= max(x1, x2)) & (xmax >= min(x1, x2))
+                & (ymin <= max(y1, y2)) & (ymax >= min(y1, y2))
+            )
+            # Keep the original tuples and cut order, with one mask per hidden line.
+            candidates = [merged_vis[i] for i in np.flatnonzero(nearby)]
+        for vx1, vy1, vx2, vy2 in candidates:
             vlen = hypot(vx2 - vx1, vy2 - vy1)
             if vlen <= _PROJECTION_RESOLUTION_MM:
                 continue
@@ -1548,6 +1576,8 @@ def build_hlr_multi_view_entities(
     dimension_report: dict[str, Any] | None = None,
     is_assembly: bool = False,
     step_hints: _StepEdgeHints = _StepEdgeHints(),
+    _recovered_views: dict[str, list[DrawingEntity]] | None = None,
+    _solid_envelope_only: bool = False,
 ) -> tuple[list[str], list[DrawingEntity], dict[str, list[int]], list[dict[str, Any]]]:
     """Project visible edges and bind measured dimensions to the projected views."""
     from .step_hlr import normalize_projection_options
@@ -1573,10 +1603,16 @@ def build_hlr_multi_view_entities(
                 vw_ents = project_mesh_view_hlr(mesh, "front", source_id=source_id, include_hidden=True)
                 sec_meta["fallback_unsectioned_projection"] = True
                 sec_meta.setdefault("warnings", []).append("剖切保留半空间无实体，主视图已诚实退回未剖切外轮廓投影（无剖面线）。")
+        elif _recovered_views is not None:
+            vw_ents = _recovered_views[vw]
         else:
             vw_ents = project_mesh_view_hlr(
                 mesh, vw, source_id=source_id, include_hidden=True, step_hints=step_hints  # type: ignore[arg-type]
             )
+        if section_mode == "none" and vw != "iso" and step_hints.solid_bounds_mm is not None:
+            from .projected_visibility import resolve_projected_visibility
+
+            vw_ents = resolve_projected_visibility(vw_ents)
         idxs: list[int] = []
         for e in vw_ents:
             idxs.append(len(all_entities))
@@ -1613,6 +1649,7 @@ def build_hlr_multi_view_entities(
                 {
                     "kind": "linear",
                     "value": span_x,
+                    "origin": "derived",
                     "source_id": source_id,
                     "owner_view": "front",
                     "orientation": "horizontal",
@@ -1623,6 +1660,7 @@ def build_hlr_multi_view_entities(
                 {
                     "kind": "linear",
                     "value": span_z,
+                    "origin": "derived",
                     "source_id": source_id,
                     "owner_view": "front",
                     "orientation": "vertical",
@@ -1633,13 +1671,25 @@ def build_hlr_multi_view_entities(
             {
                 "kind": "linear",
                 "value": span_y,
+                "origin": "derived",
                 "source_id": source_id,
                 "owner_view": "left",
                 "orientation": "horizontal",
             }
         )
 
-    if is_assembly:
+    circle_check = None
+    if step_hints.circle_arcs is not None and (dimension_report is not None or _recovered_views is not None):
+        from .projected_circles import check_projected_circles
+
+        circle_check = check_projected_circles(
+            mesh, all_entities, view_indices, step_hints.circle_arcs, section_mode=section_mode,
+        )
+    if _solid_envelope_only:
+        # A companion review of excluded faces must not imply their visibility
+        # or infer hole features from the remaining visible circles.
+        evidence = {"status": "solid_envelope_only", "source": envelope["source"]}
+    elif is_assembly:
         # A visible pattern can span unrelated parts. Only dimension the envelope.
         evidence = {"status": "assembly_envelope_only", "source": "projected_mesh"}
     else:
@@ -1670,6 +1720,14 @@ def build_hlr_multi_view_entities(
                 if isinstance(all_entities[i], CircularEntity) and all_entities[i].is_full_circle
                 and all_entities[i].layer == "OUTLINE"
             )
+            if _recovered_views is not None:
+                # An analytic silhouette can be a sphere, not a circular
+                # edge. Prefer a confirmed rim that adds a new measurement.
+                matched = {row["entity_index"] for row in (circle_check or {}).get("rows", [])
+                           if row["matching_locus_count"]}
+                extents = {"front": (span_x, span_z), "top": (span_x, span_y), "left": (span_y, span_z)}
+                circles = (item for item in circles if item[2] in matched
+                           and any(round(2 * item[0], 2) != length for length in extents[item[1]]))
             visible = max(circles, key=lambda item: item[0], default=None)
             if visible is not None:
                 radius, view, idx = visible
@@ -1680,12 +1738,8 @@ def build_hlr_multi_view_entities(
                 })
     if dimension_report is not None:
         dimension_report.update(evidence, dimension_count=len(dims), envelope=envelope)
-        if step_hints.circle_arcs is not None:
-            from .projected_circles import check_projected_circles
-
-            dimension_report["circle_edge_check"] = check_projected_circles(
-                mesh, all_entities, view_indices, step_hints.circle_arcs, section_mode=section_mode,
-            )
+        if circle_check is not None:
+            dimension_report["circle_edge_check"] = circle_check
 
     return list(views), all_entities, view_indices, dims
 
@@ -1728,6 +1782,8 @@ def project_external_3d_file_to_2d(
     scale: str = "auto",
     companion_step_path: Path | str | None = None,
     reference_step_path: Path | str | None = None,
+    review_shaft_diameter: bool = False,
+    _separate_sheet_count: int = 0,
 ) -> dict[str, Any]:
     """Read an external model and create a separate dimensioned sheet without opening desktop CAD."""
     from contextlib import nullcontext
@@ -1738,6 +1794,18 @@ def project_external_3d_file_to_2d(
     views, section_mode, y_plane = normalize_projection_options(views, section_mode, y_plane)
     src_p = Path(input_3d_path).expanduser().resolve(strict=True)
     source_hash = sha256_file(src_p)
+    if _separate_sheet_count and (
+        type(_separate_sheet_count) is not int or _separate_sheet_count < 1 or review_shaft_diameter
+        or src_p.suffix.lower() not in {".step", ".stp"} or section_mode != "none"
+        or views != ("front", "top", "left")
+    ):
+        raise ValueError("Separate sheet review requires one unsectioned solid STEP")
+    if not isinstance(review_shaft_diameter, bool):
+        raise ValueError("review_shaft_diameter must be boolean")
+    if review_shaft_diameter:
+        from .catia_options import validate_shaft_request
+
+        validate_shaft_request(src_p, "project_hlr", section_mode, views)
     if src_p.suffix.lower() in {".catpart", ".catproduct"}:
         from .catia_input import resolve_catia_source
 
@@ -1751,8 +1819,14 @@ def project_external_3d_file_to_2d(
         if companion_step_path is not None:
             raise ValueError("companion_step_path requires CATPart or CATProduct input")
         source = nullcontext((src_p, {"format": src_p.suffix[1:].lower(), "source_sha256": source_hash}))
+    sid = "hlr-3d-src"
+    recovered_views = recovery = None
     with source as (geometry_path, source_info):
         assembly = inspect_projected_assembly(geometry_path)
+        if _separate_sheet_count and assembly is not None:
+            raise ValueError("Separate sheet review cannot select a body from an assembly")
+        if review_shaft_diameter and assembly is not None:
+            raise ValueError("Shaft review requires a single part, not an assembly")
         if assembly is not None:
             from .step_integrity import validate_step_source
 
@@ -1778,28 +1852,49 @@ def project_external_3d_file_to_2d(
                 raise ValueError("CATProduct 缺少可核对的装配层级和实例关系，已停止生成装配图。")
             mesh = load_3d_mesh_from_file(geometry_path)
         step_hints = _step_edge_hints(geometry_path, mesh)
+        if assembly is None and section_mode == "none" and step_hints.solid_bounds_mm is not None:
+            from .projected_extrema import recover_step_views
+
+            _, envelope = _dimension_envelope(mesh, step_hints)
+            recovered_views, recovery = recover_step_views(geometry_path, mesh, envelope, views, sid)
+
+        section_meta: dict[str, Any] = {}
+        dimension_meta: dict[str, Any] = {}
+        vw_list, entities, view_indices, dims = build_hlr_multi_view_entities(
+            mesh,
+            source_id=sid,
+            views=views,
+            section_mode=section_mode,
+            y_plane=y_plane,
+            section_report=section_meta,
+            dimension_report=dimension_meta,
+            is_assembly=assembly is not None,
+            step_hints=step_hints,
+            _recovered_views=recovered_views,
+            _solid_envelope_only=bool(_separate_sheet_count),
+        )
+        if review_shaft_diameter:
+            from .projected_shaft import review_shaft
+
+            if recovery is not None and recovered_views is None:
+                shaft = {"status": "skipped", "reason": "projection_unverified"}
+            else:
+                shaft = review_shaft(
+                    geometry_path, source_info.get("step_sha256", source_hash),
+                    dimension_meta, dims, entities, view_indices,
+                )
     if sha256_file(src_p) != source_hash:
         raise ValueError("3D source changed during import. Retry on a stable copy.")
 
     from cad_skill_core.pipeline import PipelineOptions, run_task
     from cad_skill_core.web_assets import resolve_knowledge_dir
 
-    sid = "hlr-3d-src"
-    section_meta: dict[str, Any] = {}
-    dimension_meta: dict[str, Any] = {}
-    vw_list, entities, view_indices, dims = build_hlr_multi_view_entities(
-        mesh,
-        source_id=sid,
-        views=views,
-        section_mode=section_mode,
-        y_plane=y_plane,
-        section_report=section_meta,
-        dimension_report=dimension_meta,
-        is_assembly=assembly is not None,
-        step_hints=step_hints,
-    )
     sec_warnings = list(section_meta.get("warnings") or [])
     sec_warnings.extend(source_info.get("warnings", []))
+    if recovery is not None:
+        dimension_meta["envelope"]["reprojection"] = recovery
+        if recovered_views is None:
+            sec_warnings.append("STEP 实体与网格外形的标注读数不一致，未能核实完整三视图。请复测轮廓与尺寸界线。")
     if dimension_meta.get("envelope", {}).get("step_bounds_status") in {"invalid", "mesh_mismatch"}:
         sec_warnings.append("STEP 实体边界与投影网格未能相互核实。当前外形尺寸取自网格，请对照原模型复测。")
     table = []
@@ -1814,7 +1909,12 @@ def project_external_3d_file_to_2d(
         }]
     else:
         tech_notes = [{"text": f"由三维模型 {src_p.name} 自动消隐投影生成", "source_id": sid}]
-    if source_info.get("review_required"):
+    if _separate_sheet_count:
+        source_info.update(review_required=True, excluded_planar_face_count=_separate_sheet_count)
+        message = f"仅画实体，另存{_separate_sheet_count}张独立平面片。仅供审图，禁止用于加工。"
+        tech_notes.append({"text": message, "source_id": sid})
+        sec_warnings.append(message)
+    elif source_info.get("review_required"):
         tech_notes.append({"text": "原生格式转换待复核，仅供审图。尺寸、公差以原始设计为准。", "source_id": sid})
     if section_meta.get("empty_section"):
         yp_disp = section_meta.get("y_plane_mm", 0.0)
@@ -1875,6 +1975,12 @@ def project_external_3d_file_to_2d(
         except LayoutOverflowError as err:
             if ":" in err.suggested_scale:
                 spec_2d.sheet.scale = err.suggested_scale
+    if review_shaft_diameter:
+        from .projected_shaft import apply_shaft_review
+
+        spec_2d, warning = apply_shaft_review(spec_2d, standard, shaft, sid)
+        dimension_meta = spec_2d.geometry.parameters["dimension_metadata"]
+        sec_warnings.append(warning)
 
     from cad_skill_core.cad_drivers.native_ops import _publish_output_safe
     from cad_skill_core.task import prepare_task, require_task_file, validate_work_identity
@@ -1902,7 +2008,8 @@ def project_external_3d_file_to_2d(
         from .projected_assembly import publish_projected_assembly
 
         bom_files = publish_projected_assembly(assembly, out_p)
-    needs_review = bool(source_info.get("review_required") or (assembly and assembly["status"] != "passed"))
+    needs_review = bool(review_shaft_diameter or source_info.get("review_required") or (assembly and assembly["status"] != "passed")
+                        or (recovery is not None and recovered_views is None))
     return {
         "status": ("partial" if needs_review else "passed") if passed else "failed",
         "task_status": task_res.status,

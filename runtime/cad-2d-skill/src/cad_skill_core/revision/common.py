@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 
+from ezdxf.entities import Dimension
 from ezdxf.lldxf.tagwriter import TagCollector
 
 
@@ -204,8 +205,8 @@ def _plain(value):
         return str(value)
 
 
-def _snapshot_virtual_insert(entity, depth: int = 0, max_depth: int = 256) -> list:
-    """Recursively capture rendered virtual-entity geometry tags for an INSERT (catching nested block mutations)."""
+def _snapshot_virtual_geometry(entity, *, depth: int = 0, max_depth: int = 256) -> list:
+    """Expand nested inserts and stored dimension pictures under their owner."""
     if depth >= max_depth:
         return []
     out: list = []
@@ -215,26 +216,31 @@ def _snapshot_virtual_insert(entity, depth: int = 0, max_depth: int = 256) -> li
         return out
     for ve in v_ents:
         vtype = ve.dxftype()
-        if vtype == 'INSERT':
-            out.append(['INSERT', _snapshot_virtual_insert(ve, depth + 1, max_depth)])
-        else:
-            tags = [
-                [tag.code, _plain(tag.value)]
-                for tag in TagCollector.dxftags(ve)
-                if tag.code not in (5, 330)
-            ]
-            out.append([vtype, tags])
+        # The reference carries its own layer and visibility. Expanding only
+        # its children would miss a hidden arrow in an otherwise identical block.
+        tags = [
+            [tag.code, _plain(tag.value)]
+            for tag in TagCollector.dxftags(ve)
+            if tag.code not in (5, 330)
+        ]
+        if vtype == 'INSERT' or isinstance(ve, Dimension):
+            tags.append([-1, _snapshot_virtual_geometry(ve, depth=depth + 1, max_depth=max_depth)])
+        out.append([vtype, tags])
     return out
 
 
 def snapshot_modelspace(doc) -> dict:
     """Capture full entity tags, including hatch paths, text, XDATA, and recursive INSERT virtual geometry."""
+    return snapshot_layout(doc.modelspace())
+
+
+def snapshot_layout(layout) -> dict:
+    """Capture one named space, keeping the real handles of every top-level entity."""
     snap: dict = {}
-    model = doc.modelspace()
     # AC1009 has no stored BLOCK_RECORD owner. The default tag collector
     # projects to a newer format and injects a new ID after each R12 read.
-    owner = model.block_record_handle if getattr(doc, "dxfversion", None) == "AC1009" else None
-    for e in model:
+    owner = layout.block_record_handle if getattr(layout.doc, "dxfversion", None) == "AC1009" else None
+    for e in layout:
         if not e.is_alive:
             continue
         tags = [[tag.code, _plain(tag.value)] for tag in TagCollector.dxftags(e)]
@@ -247,10 +253,12 @@ def snapshot_modelspace(doc) -> dict:
                     model_owned = i == 0 or value == "SEQEND"
                 elif model_owned and code == 100 and value == "AcDbEntity":
                     if tags[i - 1] == [330, owner]:
-                        tags[i - 1] = [330, "*MODEL_SPACE"]
+                        tags[i - 1] = [330, "*MODEL_SPACE" if layout.is_modelspace else "*PAPER_SPACE"]
                     model_owned = False
-        if e.dxftype() == 'INSERT':
-            tags.append([-1, _snapshot_virtual_insert(e)])
+        # A dimension's *D picture can change independently of its definition
+        # points, block name and "<>" text in both Model and Paper space.
+        if e.dxftype() == 'INSERT' or isinstance(e, Dimension):
+            tags.append([-1, _snapshot_virtual_geometry(e)])
         snap[e.dxf.handle] = tags
     return snap
 

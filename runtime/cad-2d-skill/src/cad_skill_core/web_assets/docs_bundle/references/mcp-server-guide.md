@@ -2,6 +2,8 @@
 
 本文档说明如何启动和接入 `cad_skill_core.mcp` 提供的标准 **MCP（Model Context Protocol）Server** 与 **自动出图网站 FastAPI HTTP 网关**。
 
+用资源 `cad://tools/search?q=暖通` 或 `cad://tools/search?q=hvac` 可查找同一组暖通工具。按完整名称查询时，例如 `cad://tools/search?q=cad_generate_hvac`，只返回当前会话可见的对应工具。以 `cad_` 开头的名称按全名匹配，查找一组生成工具可使用关键词 `generate`。只读模式、专业域和白名单继续生效。搜索仅列出工具和参数。
+
 日常建模、投影、改图和预览都在文件上完成。工作台启动时不探测桌面 CAD。DWG 导入、导出和开源回读使用 LibreDWG，缺少相应工具时可继续使用 DXF。仅在用户要求验收时，用指定 CAD 检查单独的成品副本。下文的实时会话和重画接口为旧客户端保留。
 
 > **组件版本与兼容边界说明**
@@ -127,6 +129,8 @@ D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --por
 31. `cad_propagate_fixture_change`：声明式三维/二维装配联动工程变更引擎（支持 `drilling_jig`、`flange_bolted_joint`、`bearing_cap_assembly` 多体 STEP/GLB 贴合面与同轴度实测校核、`GB/T 70.1` / `5782` 紧固件自动选型、二维全剖视图与 BOM 明细表同步及工程师决策一键重算）。
 32. `cad_run_acceptance` 默认执行 `light` 文件检查。正式交付用 `tier="delivery"`，默认通过 LibreDWG 回读并用双引擎核验 PDF。仅做轻量检查时省略驱动字段，或传 `run_native_delivery=false`。为兼容旧客户端，显式传 `driver_preference="opensource"` 且未指定运行开关会触发交付验证。
 33. `cad_project_external_3d` 支持 STEP、STL、GLB 的消隐投影和剖视。用 `inspect_catpart` 预检原生单件，`read_xcaf_bom` 查看装配记录，`convert_step` 导出待复核的 STEP。显式指定的 `companion_step_path` 提供出图几何，`reference_step_path` 仅作原生零件几何对照。详见 [CATIA 输入和结果判读](catia-v5-and-step.md)。
+    单件 STEP 或 CATPart 需补查杆径时，使用 `project_hlr`、未剖切三视图和布尔值 `review_shaft_diameter=true`。核对 `dimension_metadata.shaft_review`，成功出图仍为 `partial`，仅用于审图。
+    原生单件中有可追溯的独立平面片时可用 `{"model_path":"part.CATPart","action":"review_solid_and_fills"}`。下载本次 ZIP 并核对 `bundle_sha256`。包内保留混合 STEP、独立实体 STEP、三视图和复核记录。图上只标实体宽、高、深，排除的片面可能伸出轮廓。结果为 `partial`，不可用于加工。
     对原生 CATPart 单件，`convert_step` 可单独指定 `include_planar_fills=true` 保留可核对的独立平面片。该布尔选项默认关闭，与配套、参考及装配输入互斥。若返回 `unresolved_native_fills=true`，仅核实了实体。`solid_only=false` 的混合 STEP 仅供审图。请记录 `source_import.conversion.native_fill_inventory`、`repairs` 和 `warnings`，并复核片面的显隐与抑制状态。
 34. `cad_grip_edit`：零漂移单句柄微调 `DIMENSION` / `LEADER` / `TEXT` / `MTEXT` 夹点坐标（严格锁定公称测量值与未改图元）。
 35. `cad_generate_wwtp` 支持水力高程图 `hydraulic_profile`、管综审查 `yard_piping`、自动避让 `auto_route_yard`、阀门井 `valve_vault`、管底标高优化 `lp_inverts`、暴雨演算 `storm_routing` 和调蓄比选 `optimize_storm`。详见[污水厂示例](command-examples.md)。

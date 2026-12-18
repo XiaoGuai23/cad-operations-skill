@@ -356,6 +356,7 @@ out.write_bytes(b"AC1032" + zlib.compress(Path(sys.argv[-1]).read_bytes()))
         assert "AC10" in bad_resp.json()["detail"]
 
         # 2. Valid AC1032 DWG with converter configured via PATH/LIBREDWG_BIN_DIR -> full inventory + revise + export .dwg
+        monkeypatch.setenv("LIBREDWG_BIN_DIR", str(fake_bin))
         monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
         st_resp = client.get("/api/v1/drivers/dwg-status")
         assert st_resp.status_code == 200 and st_resp.json()["ready"] is True

@@ -25,7 +25,7 @@ from cad_skill_core.rendering.plot_style_table import (
     aci_theme_hex_pair as _aci_colors,
     resolve_layer_default_lineweight_mm as _resolve_layer_lineweight_mm,
 )
-from cad_skill_core.revision.common import _plain, sha256_file, snapshot_modelspace, values_close
+from cad_skill_core.revision.common import _plain, sha256_file, snapshot_modelspace, validate_tolerance, values_close
 
 _SCENE_PRIMITIVE_LIMIT = 100_000
 VECTOR_SCENE_V1_SCHEMA = "cad-vector-scene/v1"
@@ -2846,15 +2846,20 @@ def compute_dxf_vector_diff(
     after_dxf_path: Path | str,
     *,
     tolerance: float = 1e-4,
+    include_registration: bool = False,
 ) -> dict[str, Any]:
-    """Compute handle-level & vector-primitive red/green overlay diff between two DXF files (including referenced block edits)."""
+    """Keep original overlays and optionally report a separate before-to-after fit."""
     from cad_skill_core.dxf_safety import read_dxf_readonly_cached
+    from .vector_comparison import DrawingView, compare_original_geometry
 
+    tolerance = validate_tolerance(tolerance)
     before_resolved = Path(before_dxf_path).expanduser().resolve(strict=True)
     after_resolved = Path(after_dxf_path).expanduser().resolve(strict=True)
 
-    before_doc = read_dxf_readonly_cached(before_resolved)
-    after_doc = read_dxf_readonly_cached(after_resolved)
+    before_sha = sha256_file(before_resolved)
+    after_sha = sha256_file(after_resolved)
+    before_doc = read_dxf_readonly_cached(before_resolved, _expected_sha256=before_sha)
+    after_doc = read_dxf_readonly_cached(after_resolved, _expected_sha256=after_sha)
 
     before_snap = {k.upper(): v for k, v in snapshot_modelspace(before_doc).items()}
     after_snap = {k.upper(): v for k, v in snapshot_modelspace(after_doc).items()}
@@ -2941,11 +2946,42 @@ def compute_dxf_vector_diff(
             }
         )
 
+    before_view = DrawingView(before_resolved, before_doc, before_ents, before_snap, before_blk_cache)
+    after_view = DrawingView(after_resolved, after_doc, after_ents, after_snap, after_blk_cache)
+    try:
+        comparison = compare_original_geometry(
+            before_view, after_view,
+            added=added_handles, deleted=deleted_handles, modified=modified_handles,
+            tolerance=tolerance, block_signature=_referenced_block_signature,
+        )
+    except (ArithmeticError, AttributeError, LookupError, OSError, TypeError, ValueError, ezdxf.DXFError) as exc:
+        # Unsupported legacy tables or entities must not hide any strict overlay changes.
+        comparison = {"status": "unverified", "error_type": type(exc).__name__}
+    extra = {}
+    if include_registration is True:
+        try:
+            from .vector_registration import estimate_registration
+
+            evidence = estimate_registration(
+                before_view, after_view, comparison, tolerance=tolerance,
+                block_signature=_referenced_block_signature,
+            )
+            json.dumps(evidence, allow_nan=False)
+        except (ArithmeticError, AssertionError, AttributeError, ImportError, LookupError, OSError,
+                RuntimeError, TypeError, ValueError, ezdxf.DXFError) as exc:
+            # An optional estimate must never suppress the original comparison.
+            evidence = {"status": "pending_confirmation", "reason": "registration_unavailable",
+                        "error_type": type(exc).__name__}
+        extra["registration_evidence"] = evidence
+    if sha256_file(before_resolved) != before_sha or sha256_file(after_resolved) != after_sha:
+        raise ValueError("DXF changed during vector comparison")
     return {
         "before_dxf": str(before_resolved),
         "after_dxf": str(after_resolved),
-        "before_sha256": sha256_file(before_resolved),
-        "after_sha256": sha256_file(after_resolved),
+        "before_sha256": before_sha,
+        "after_sha256": after_sha,
+        "geometry_comparison": comparison,
+        **extra,
         "summary": {
             "added": len(added_handles),
             "deleted": len(deleted_handles),

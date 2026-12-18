@@ -102,15 +102,21 @@ def _unique_fields(pairs):
     return fields
 
 
-def load_project_rules(path: Path) -> tuple[EditabilityRules, dict[str, Any]]:
+def read_bound_rules(path: Path, *, label: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read and hash exactly the JSON bytes that will be validated, including any BOM."""
     path = Path(path).expanduser().resolve(strict=True)
     if path.suffix.lower() != ".json":
-        raise ValueError("Project editability rules must be a .json file")
+        raise ValueError(f"{label} must be a .json file")
     data = path.read_bytes()
     payload = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique_fields)
-    return EditabilityRules.model_validate(payload), {
+    return payload, {
         "path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)
     }
+
+
+def load_project_rules(path: Path) -> tuple[EditabilityRules, dict[str, Any]]:
+    payload, binding = read_bound_rules(path, label="Project editability rules")
+    return EditabilityRules.model_validate(payload), binding
 
 
 def _location(entity: Any) -> dict[str, str]:

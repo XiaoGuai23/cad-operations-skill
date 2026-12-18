@@ -327,13 +327,16 @@ def _report_values(report: dict) -> dict:
     return json.loads(json.dumps(report, ensure_ascii=False, allow_nan=False), object_pairs_hook=unique)
 
 
-def _convert_part(part: Path, stage: Path, *, include_planar_fills: bool = False) -> tuple[Path, dict[str, Any]]:
+def _convert_part(
+    part: Path, stage: Path, *, include_planar_fills: bool = False, separate_review: bool = False,
+) -> tuple[Path, dict[str, Any]]:
     from .catia_recovery import inspect_native_fills
 
     exe = _cadmpeg_executable()
     source_hash = sha256_file(part)
     step = stage / "converted.step"
     mixed = None
+    checked_solid = None
     try:
         _run_reader(exe, stage, ["convert", part.name, "-o", "converted.step", "--report", "map.json",
                                  "--reject-errors", "--reject-empty", "--no-salvage", "--geometry-findings",
@@ -359,6 +362,7 @@ def _convert_part(part: Path, stage: Path, *, include_planar_fills: bool = False
             if mixed is None:
                 raise
             step, report, geometry = mixed
+            checked_solid = step.with_suffix(".solid-check.step")
         else:
             raise
         digest = _validate_step(step)
@@ -387,8 +391,22 @@ def _convert_part(part: Path, stage: Path, *, include_planar_fills: bool = False
             from .catia_fill_export import restore_planar_fills
 
             mixed = restore_planar_fills(part, step, digest, report, geometry)
+            checked_solid = step
             step, report, geometry = mixed
             digest = _validate_step(step)
+    if separate_review:
+        # Use only the exact solid validated by this conversion. Never choose
+        # a body from a user-supplied mixed STEP or guess a sibling filename.
+        if checked_solid is None or mixed is None:
+            raise ValueError("未发现可分开核实的实体与独立平面片。")
+        expected = report["repairs"][-1]["solid_step_sha256"]
+        if _validate_step(checked_solid) != expected:
+            raise ValueError("CATPart 实体校验件在分离前发生变化。")
+        separate = stage / "solid-only.step"
+        with separate.open("xb") as stream, checked_solid.open("rb") as original:
+            shutil.copyfileobj(original, stream)
+        if _validate_step(separate) != expected:
+            raise ValueError("CATPart 实体审图件与核验记录不符。")
     warnings = ["已解析 CATPart 实体，未验证设计历史、PMI 和公差。投影尺寸来自几何，须对照原设计复核。"]
     if report.get("repairs"):
         warnings.append("根据原生曲面与拓扑记录恢复了几何。请核对交线、接缝及原设计尺寸，实体检查不证明几何等价。")
@@ -423,12 +441,15 @@ def _convert_part(part: Path, stage: Path, *, include_planar_fills: bool = False
 def resolve_catia_source(
     path: Path, *, companion_step_path: Path | str | None = None, reference_step_path: Path | str | None = None,
     stage_parent: Path | str | None = None, _include_planar_fills: bool = False,
+    _separate_review: bool = False,
 ) -> Iterator[tuple[Path, dict[str, Any]]]:
     """Only explicit paths are used. Neither sibling STEP names nor product links are followed."""
     source = Path(path).expanduser().resolve(strict=True)
     suffix = source.suffix.lower()
     if suffix not in {".catpart", ".catproduct"}:
         raise ValueError("Expected CATPart or CATProduct")
+    if _separate_review and not _include_planar_fills:
+        raise ValueError("Separate review requires verified native CATPart fills")
     if type(_include_planar_fills) is not bool or (_include_planar_fills and (
             suffix != ".catpart" or companion_step_path is not None or reference_step_path is not None)):
         raise ValueError("include_planar_fills requires a native CATPart alone")
@@ -471,7 +492,9 @@ def resolve_catia_source(
             shutil.copyfile(source, part)
             if sha256_file(part) != info["source_sha256"]:
                 raise ValueError("CATPart changed during import")
-            if _include_planar_fills:
+            if _separate_review:
+                step, conversion = _convert_part(part, stage, include_planar_fills=True, separate_review=True)
+            elif _include_planar_fills:
                 step, conversion = _convert_part(part, stage, include_planar_fills=True)
             else:
                 step, conversion = _convert_part(part, stage)

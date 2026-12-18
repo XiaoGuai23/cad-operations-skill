@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
-from math import isclose
+from math import cos, isclose, radians, sin
 from pathlib import Path
 import re
 from typing import Any, Literal
@@ -85,11 +85,13 @@ _BOLT_PATTERN_RE = re.compile(
     rf"(?<![A-Za-z0-9{_DIA_CHARS}-])(?P<count>\d+)\s*[×xX*-]\s*{_DIA_SYM}\s*(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})"
 )
 _HOLE_KV_PATTERN_RE = re.compile(
-    rf"(?:螺栓孔|安装孔|均布孔|mounting\s*holes?|bolt\s*holes?)\s*[:：=|]\s*(?P<count>\d+)\s*[×xX*-]\s*(?:{_DIA_SYM}|[MmDd])?\s*(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})",
+    rf"(?:螺栓孔|安装孔|均布孔|mounting\s*holes?|bolt\s*holes?)\s*[:：=|]\s*(?P<count>\d+)\s*[×xX*-]\s*(?:{_DIA_SYM}|[Dd])?\s*(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})",
     re.IGNORECASE,
 )
 _CONV_HOLES_RE = re.compile(
-    rf"(?:均布|打|开|带|分布|钻)?\s*(?P<count>\d+)\s*个\s*(?:直径\s*|(?:{_DIA_SYM}|[Dd])\s*)?(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})\s*(?:mm|毫米)?\s*的?\s*(?:螺栓|安装|通)?孔"
+    rf"(?:(?P<center>中心|中间|中央)\s*)?(?:均布|打|开|带|分布|钻|掏)?\s*"
+    rf"(?<![A-Za-z0-9.+-])(?P<count>\d+)\s*个\s*(?:直径\s*|(?:{_DIA_SYM}|[Dd])\s*)?"
+    rf"(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})\s*(?:mm|毫米)?\s*的?\s*(?:螺栓|安装|通)?孔"
 )
 _CBORE_KW = r"(?:锪平?|沉头?孔|阶梯孔|\u2334|c[-'\s]?bore|counter[-'\s]?bore)"
 _COUNTERBORE_PAIR_RE = re.compile(
@@ -122,8 +124,14 @@ _BASE_PAIR_RE = re.compile(
     r"(?:底板|底座|base(?:\s*plate)?)\s*[:：=]?\s*(?P<bw>\d+(?:\.\d+)?)(?![.\d])\s*(?:mm|MM|毫米)?\s*[×xX*]\s*(?P<bd>\d+(?:\.\d+)?)(?![.\d])\s*(?:mm|MM|毫米)?(?!\s*[×xX*]\s*\d)",
     re.IGNORECASE,
 )
+# In "4-Φ12 分布圆直径 104" the explicit value after the label wins.
+# In "Φ104 分布圆 4-Φ12" the following count belongs to the holes.
+_BCD_VALUE_PREFIX = rf"\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*"
+_FOLLOWING_HOLES = rf"{_BCD_VALUE_PREFIX}\d+\s*[×xX*-]\s*{_DIA_SYM}"
+_BCD_LABEL_END = rf"(?!{_FOLLOWING_HOLES}){_BCD_VALUE_PREFIX}"
 _REV_BCD_RE = re.compile(
     rf"(?:在\s*)?{_DIA_SYM}?\s*(?P<val>\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*的?\s*(?:节圆|孔距圆|分布圆)"
+    rf"(?!(?:直径)?{_BCD_LABEL_END}\d)"
 )
 _SHAFT_STEP_RE = re.compile(
     rf"(?:轴段|台阶|阶梯段|[Ss][Tt][Ee][Pp])\s*\d*\s*[:：]?\s*(?:{_DIA_SYM}|[Dd])?\s*(?P<dia>\d+(?:\.\d+)?)(?P<dia_tol>{_INLINE_TOL_FRAG})\s*(?:mm|MM|毫米)?\s*[×xX*]\s*[Ll]?\s*(?P<len>\d+(?:\.\d+)?)(?P<len_tol>{_INLINE_TOL_FRAG})\s*(?:mm|MM|毫米)?"
@@ -134,8 +142,51 @@ _CONV_SHAFT_STEP_RE = re.compile(
 _CONV_SLOT_PAIR_RE = re.compile(
     r"(?P<slen>\d+(?:\.\d+)?)\s*[×xX*]\s*(?P<swid>\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*的?\s*(?:腰形槽|长圆槽|长槽)"
 )
+# Bare 孔径 / 孔数 may describe a bolt pattern, but not when part of a
+# center, blind, threaded or counterbored hole label.
+_PLAIN_HOLE_PREFIX = r"(?<![轴内沉锪盲螺])(?<!中心)(?<!中心通)(?<!轴承)(?<!立板)(?<!沉头)(?<!螺纹)(?<!螺纹通)"
 _MOUNTING_HOLE_MENTION_RE = re.compile(
     r"(?:螺栓孔|安装孔|均布[^\n]{0,12}孔|节圆|孔距圆|分布圆|bolt\s*holes?|mounting\s*holes?|bolt\s*circle|\bBCD\b|\bPCD\b)",
+    re.IGNORECASE,
+)
+# Check the original flange request before trusting a plain through-hole
+# pattern. Both shorthand and colloquial extraction can drop qualifiers.
+_COUNT_NUMBER = r"[\d一二两三四五六七八九十百零]{1,6}"
+_COUNT_CHOICE = rf"{_COUNT_NUMBER}\s*(?:个|处)?\s*(?:或者?|至|到|[~～±/—-])\s*{_COUNT_NUMBER}"
+_COUNT_BOUND = r"(?:至少|至多|不少于|不超过|最多|约|[≈≤≥])"
+_UNCERTAIN_FLANGE_COUNT_RE = re.compile(
+    rf"(?:{_COUNT_CHOICE}|{_COUNT_BOUND}\s*(?:均布|均匀分布)?\s*{_COUNT_NUMBER})"
+    rf"\s*(?:[×xX*-]\s*(?:{_DIA_SYM}|[Dd])|(?:个|处)\s*"
+    rf"(?:(?:直径\s*(?:为|是)?\s*{_DIA_SYM}?|{_DIA_SYM})\s*(?P<diameter>\d+(?:\.\d+)?)"
+    r"\s*(?:mm|毫米)?\s*的?\s*(?:均布|均匀分布)?通孔|[^，,。；;\n]{0,32}?孔)|孔)"
+    rf"|孔数(?:量)?\s*(?:为|是)?\s*[:：=|]?\s*(?:{_COUNT_CHOICE}|{_COUNT_BOUND})"
+    rf"|\d+\.\d+\s*[×xX*-]\s*{_DIA_SYM}"
+)
+_UNCERTAIN_FLANGE_DIAMETER_RE = re.compile(
+    rf"(?:{_PLAIN_HOLE_PREFIX}孔(?:直)?径\s*(?:为|是)?\s*[:：=|]?|"
+    rf"\d+\s*[×xX*-]|(?P<count>\d+)\s*(?:个|处)\s*(?:直径(?:为|是)?)?)"
+    rf"\s*{_DIA_SYM}?\s*\d+(?:\.\d+)?\s*(?:mm|毫米)?\s*"
+    rf"(?:或者?|至|到|[~～/])\s*{_DIA_SYM}?\s*\d",
+    re.IGNORECASE,
+)
+_EXTRA_FLANGE_HOLES_RE = re.compile(
+    r"(?<![无不免])(?<!无需)(?<!不设)(?<!不加工)(?:定位销?孔|圆柱销孔|圆锥销孔|(?<!定位)(?<!圆柱)(?<!圆锥)销钉?孔)"
+    rf"|[+＋另]\s*\d+\s*[×xX*-]\s*{_DIA_SYM}"
+    r"|(?:另(?:外)?(?:有|加|开|钻|设|打)|再(?:加|开|钻|打)|新增|增设|附加|第[二2][圈组排]|另一[圈组排])"
+    rf"\s*(?![^，,。；;\n]{{0,16}}(?:中心|内孔))(?:[^，,。；;\n]{{0,32}}?孔(?!径|数)|\d+\s*[×xX*-]\s*{_DIA_SYM})"
+    r"|(?:内外两圈|内外圈各|双排孔|双孔圈|[两二2](?:圈|组|排)(?:均布|各|螺栓孔|安装孔|通孔))"
+)
+_FLANGE_START_RE = re.compile(
+    r"(?:首孔|第[一1]个?孔|起始孔|起始角|起始方位角|孔[系组](?:偏转|旋转)角)"
+    r"(?P<orientation>[^，,。；;\n]*)"
+)
+_SPECIAL_FLANGE_HOLE_RE = re.compile(
+    rf"(?<![无不免])(?<!无需)(?<!不加工)(?:{_CBORE_KW}|盲孔|螺纹通?孔|螺孔"
+    r"|螺纹\s*[:：]?\s*M\s*\d|攻(?:丝|牙|螺纹|\s*M\s*\d))"
+    rf"|\d+\s*[×xX*-]\s*M\s*\d"
+    rf"|(?:通孔|孔径\s*{_DIA_SYM}?\s*\d+(?:\.\d+)?|[×xX*-]\s*{_DIA_SYM}\s*\d+(?:\.\d+)?)"
+    r"\s*(?:mm|毫米)?\s*(?:均布|均匀分布)?\s*[,，(（]?\s*"
+    r"(?:孔?深(?:度)?|M\s*\d+(?!\d|\s*螺[栓钉母])|↧)",
     re.IGNORECASE,
 )
 _INLINE_MATERIAL_RE = re.compile(
@@ -150,9 +201,12 @@ _PARAM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("boss_hole_diameter", re.compile(rf"(?:轴承孔(?:径)?|立板孔(?:径)?|boss\s*hole)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("outer_diameter", re.compile(rf"(?<!止口)(?<!凸台)(?<!法兰颈)(?<!沉孔)(?<!锪孔)(?:外径|outer\s*diameter|OD)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("bore_diameter", re.compile(rf"(?:内径|内孔(?:直径)?|中心(?:通)?孔|轴孔(?:径)?|(?<![Cc][-'\s])(?<![Cc])(?<!counter)(?<!counter-)(?<!counter )(?<!counter')bore(?:\s*diameter)?|ID)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
-    ("bolt_circle_diameter", re.compile(rf"(?:节圆(?:直径)?|孔距圆|分布圆(?:直径)?|bolt\s*circle(?:\s*diameter)?|BCD|PCD)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
-    ("hole_diameter", re.compile(rf"(?:安装孔径|螺栓孔径|(?<!轴)(?<!内)(?<!中心)(?<!轴承)(?<!立板)(?<!沉)(?<!沉头)(?<!锪)孔径|hole\s*diameter)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
-    ("hole_count", re.compile(r"(?:孔数|螺栓孔数|安装孔数|hole\s*count)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
+    ("bolt_circle_diameter", re.compile(
+        rf"(?<!沉孔)(?<!沉头孔)(?<!锪孔)(?:(?:节圆|孔距圆|分布圆)(?:直径)?|bolt\s*circle(?:\s*diameter)?|BCD|PCD)"
+        rf"{_BCD_LABEL_END}", re.IGNORECASE,
+    )),
+    ("hole_diameter", re.compile(rf"(?:安装孔径|螺栓孔径|{_PLAIN_HOLE_PREFIX}孔径|hole\s*diameter)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
+    ("hole_count", re.compile(rf"(?:螺栓孔数|安装孔数|{_PLAIN_HOLE_PREFIX}孔数|hole\s*count)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("hub_diameter", re.compile(rf"(?:颈径|法兰颈(?:外)?径|凸台(?:外)?径|hub\s*diameter)\s*(?:为|是)?\s*[:：=]?\s*{_DIA_SYM}?\s*", re.IGNORECASE)),
     ("hub_height", re.compile(r"(?:颈高|法兰颈高|凸台高(?:度)?|hub\s*height)\s*(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
     ("module_mm", re.compile(r"(?:法向模数|模数|module)\s*(?:[mM]\s*)?(?:为|是)?\s*[:：=]?\s*", re.IGNORECASE)),
@@ -279,11 +333,13 @@ def compile_spec_from_fragments(
         raise ValueError("cannot compile DrawingSpec from empty source fragments")
 
     from .semantic_parser import (
+        normalize_chinese_numerals_in_text,
         normalize_colloquial_mechanical_clauses,
         normalize_fragments_for_semantic_compilation,
         try_llm_semantic_brief_supplement,
     )
 
+    original_fragments = fragments
     fragments = normalize_fragments_for_semantic_compilation(fragments)
 
     provenance_map: dict[str, dict[str, Any]] = {}
@@ -511,20 +567,10 @@ def compile_spec_from_fragments(
                 continue
             hdia_kv = float(m_hkv.group("dia"))
             ktu, ktl, kzone = _parse_inline_tol_suffix(hdia_kv, m_hkv.group("dia_tol"), has_dia_prefix=True)
-            if "hole_count" not in params:
-                _record_param(params, "hole_count", float(m_hkv.group("count")), None, None, sid, frag.locator)
+            _record_param(params, "hole_count", float(m_hkv.group("count")), None, None, sid, frag.locator)
             _record_param(params, "hole_diameter", hdia_kv, ktu, ktl, sid, frag.locator, iso_zone=kzone)
 
-        for m_ch in _CONV_HOLES_RE.finditer(line):
-            sp_ch = m_ch.span()
-            if any(not (sp_ch[1] <= c0 or sp_ch[0] >= c1) for c0, c1 in claimed_num_spans):
-                continue
-            cnt = float(m_ch.group("count"))
-            hdia = float(m_ch.group("dia"))
-            ctu, ctl, czone = _parse_inline_tol_suffix(hdia, m_ch.group("dia_tol"), has_dia_prefix=True)
-            if "hole_count" not in params:
-                _record_param(params, "hole_count", cnt, None, None, sid, frag.locator)
-            _record_param(params, "hole_diameter", hdia, ctu, ctl, sid, frag.locator, iso_zone=czone)
+        _record_conversational_holes(params, line, claimed_num_spans, sid, frag.locator)
 
         for m_rbcd in _REV_BCD_RE.finditer(line):
             if "bolt_circle_diameter" not in params:
@@ -624,8 +670,7 @@ def compile_spec_from_fragments(
                 params["width"] = [len_entry]
                 params["depth"] = [wid_entry]
 
-    resolved_params: dict[str, _SourcedParam] = {}
-    for pname, entries in sorted(params.items()):
+    def resolve_parameter(pname: str, entries: list[_SourcedParam]) -> _SourcedParam:
         primary = entries[0]
         chosen = primary
         for extra in entries[1:]:
@@ -640,9 +685,13 @@ def compile_spec_from_fragments(
                 and (extra.tol_upper is not None or extra.tol_lower is not None or extra.iso_zone is not None)
             ):
                 chosen = extra
-        resolved_params[pname] = chosen
+        return chosen
+
+    resolved_params = {name: resolve_parameter(name, entries) for name, entries in sorted(params.items())}
 
     # Apply one-shot supplemental follow-up reply / confirmed parameters with full provenance
+    supp_params: dict[str, list[_SourcedParam]] = {}
+    supp_sources: list[tuple[str, str, str]] = []
     if supplemental_text and supplemental_text.strip():
         supp_lines = [
             ln.strip()
@@ -650,11 +699,11 @@ def compile_spec_from_fragments(
             for ln in (raw_ln,)
             if ln.strip()
         ]
-        supp_params: dict[str, list[_SourcedParam]] = {}
         for s_idx, raw_s_line in enumerate(supp_lines, start=1):
             s_line = normalize_colloquial_mechanical_clauses(raw_s_line)
             s_loc = f"supplement line {s_idx}"
             s_id = hashlib.sha256(f"user-supplement:{s_idx}:{raw_s_line}".encode("utf-8")).hexdigest()[:16]
+            supp_sources.append((raw_s_line, s_id, s_loc))
             provenance_map[s_id] = {
                 "id": s_id,
                 "file": "user-supplement.md",
@@ -730,14 +779,7 @@ def compile_spec_from_fragments(
                 ktu, ktl, kz = _parse_inline_tol_suffix(hd_kv, m_hkv.group("dia_tol"), has_dia_prefix=True)
                 _record_param(supp_params, "hole_count", float(m_hkv.group("count")), None, None, s_id, s_loc)
                 _record_param(supp_params, "hole_diameter", hd_kv, ktu, ktl, s_id, s_loc, iso_zone=kz)
-            for m_ch in _CONV_HOLES_RE.finditer(s_line):
-                sp_sch = m_ch.span()
-                if any(not (sp_sch[1] <= a or sp_sch[0] >= b) for a, b in s_claimed):
-                    continue
-                hd_ch = float(m_ch.group("dia"))
-                ctu, ctl, cz = _parse_inline_tol_suffix(hd_ch, m_ch.group("dia_tol"), has_dia_prefix=True)
-                _record_param(supp_params, "hole_count", float(m_ch.group("count")), None, None, s_id, s_loc)
-                _record_param(supp_params, "hole_diameter", hd_ch, ctu, ctl, s_id, s_loc, iso_zone=cz)
+            _record_conversational_holes(supp_params, s_line, s_claimed, s_id, s_loc)
             for m_rbcd in _REV_BCD_RE.finditer(s_line):
                 _record_param(supp_params, "bolt_circle_diameter", float(m_rbcd.group("val")), None, None, s_id, s_loc)
             for m_slp in _CONV_SLOT_PAIR_RE.finditer(s_line):
@@ -783,8 +825,10 @@ def compile_spec_from_fragments(
                         )
                         _record_param(supp_params, pname, sval, tu, tl, s_id, s_loc, iso_zone=sz)
         for pname, s_entries in supp_params.items():
-            resolved_params[pname] = s_entries[-1]
+            # A follow-up may resolve a previous conflict, but its own values
+            # must agree before the drawing can be published.
             conflicts = [c for c in conflicts if f"parameter '{pname}' conflict:" not in c]
+            resolved_params[pname] = resolve_parameter(pname, s_entries)
 
     llm_supp = try_llm_semantic_brief_supplement(fragments)
     if llm_supp:
@@ -818,6 +862,55 @@ def compile_spec_from_fragments(
 
     # Infer part family if "auto"
     inferred_family = _infer_family(part_family, all_text, resolved_params, shaft_steps)
+
+    if inferred_family == "flange":
+        # Numeric confirmations can resolve choices but cannot change which
+        # features are actually supported by the single-pattern template.
+        sources = [(normalize_chinese_numerals_in_text(f.text), f.id[:16], f.locator) for f in original_fragments]
+        answers = [(normalize_chinese_numerals_in_text(t), sid, loc) for t, sid, loc in supp_sources]
+        hole_lines = [text for text, _, _ in sources + answers]
+        undecided: set[str] = set()
+        # Keep the definite half of "4 or 6 holes Ø12" / "4 holes Ø12 or
+        # Ø14", with its own provenance, for a one-parameter clarification.
+        for key, pattern, other, group in (
+            ("hole_count", _UNCERTAIN_FLANGE_COUNT_RE, "hole_diameter", "diameter"),
+            ("hole_diameter", _UNCERTAIN_FLANGE_DIAMETER_RE, "hole_count", "count"),
+        ):
+            explicit: list[_SourcedParam] = []
+            for text, sid, loc in sources + answers:
+                for m in pattern.finditer(text):
+                    if (confirmed_parameters or {}).get(key) is None and (key not in supp_params or (text, sid, loc) in answers):
+                        undecided.add(key)
+                    if (confirmed_parameters or {}).get(other) is not None or other in supp_params:
+                        continue
+                    if m[group] and (group != "count" or re.match(r"[^，,。；;\n]{0,24}孔", text[m.end():])):
+                        explicit.append(_SourcedParam(float(m[group]), None, None, sid, loc))
+            if explicit:
+                if other in resolved_params:
+                    explicit.insert(0, resolved_params[other])
+                resolved_params[other] = resolve_parameter(other, explicit)
+
+        count = resolved_params.get("hole_count")
+        needs_count = (
+            count is not None and (
+                not float(count.value).is_integer()
+                or (count.value == 1 and re.search(r"均布|均匀分布", all_text) is not None)
+            )
+        ) or "hole_count" in undecided
+        if needs_count:
+            resolved_params.pop("hole_count", None)
+            missing.append("confirm a single integer hole_count for the flange bolt pattern")
+        needs_diameter = "hole_diameter" in undecided
+        if needs_diameter:
+            resolved_params.pop("hole_diameter", None)
+            missing.append("confirm a single hole_diameter for the flange bolt pattern")
+        if any(_EXTRA_FLANGE_HOLES_RE.search(line) for line in hole_lines):
+            missing.append("additional flange holes require a separate pattern and positions")
+        if (
+            "counterbore_diameter" in resolved_params or "counterbore_depth" in resolved_params
+            or any(_SPECIAL_FLANGE_HOLE_RE.search(line) for line in hole_lines)
+        ):
+            missing.append("flange hole type requires clarification: only plain through-holes are supported")
 
     if sheet_size is None:
         sheet_size = "A3"
@@ -978,11 +1071,11 @@ def compile_spec_from_fragments(
             bcd = resolved_params["bolt_circle_diameter"].value if "bolt_circle_diameter" in resolved_params else None
             hd = resolved_params["hole_diameter"].value if "hole_diameter" in resolved_params else None
             mentions_holes = bool(_MOUNTING_HOLE_MENTION_RE.search(all_text)) or bcd is not None or hd is not None
-            if mentions_holes and hc <= 0:
+            if mentions_holes and hc <= 0 and not needs_count:
                 missing.append("missing or unparsed mounting hole_count despite bolt/mounting hole description")
             if (hc > 0 or mentions_holes) and bcd is None:
                 missing.append("missing required parameter for flange bolt pattern: bolt_circle_diameter")
-            if (hc > 0 or mentions_holes) and hd is None:
+            if (hc > 0 or mentions_holes) and hd is None and not needs_diameter:
                 missing.append("missing required parameter for flange bolt pattern: hole_diameter")
             if not missing and hc > 0 and bcd is not None and hd is not None:
                 _rec_user("bolt_circle_diameter", "节圆直径", "Bolt Circle Diameter", bcd, resolved_params["bolt_circle_diameter"], unit="mm", affects_mating=True)
@@ -1003,11 +1096,14 @@ def compile_spec_from_fragments(
                         include_right_section=(not requested_views or any(v in requested_views for v in ("left", "right", "top", "section-A"))),
                         three_views=(not requested_views or "top" in requested_views or "left" in requested_views),
                     )
-                    requested_views = built.views
-                    entities_dump = [e.model_dump(mode="json") for e in built.entities]
-                    view_indices = built.view_entity_indices
-                    dimensions_dump = _attach_tolerances(built.dimensions, resolved_params, param_prov_items)
-                    geo_params.update(built.parameters)
+                    if not _flange_start_matches(hole_lines, built, bcd, hd):
+                        missing.append("flange first-hole angle requires clarification or a rotated pattern")
+                    else:
+                        requested_views = built.views
+                        entities_dump = [e.model_dump(mode="json") for e in built.entities]
+                        view_indices = built.view_entity_indices
+                        dimensions_dump = _attach_tolerances(built.dimensions, resolved_params, param_prov_items)
+                        geo_params.update(built.parameters)
                 except ValueError as exc:
                     conflicts.append(f"flange geometric constraint violation: {exc}")
 
@@ -1848,6 +1944,66 @@ def _parse_inline_tol_suffix(
     if nm is None:
         return None, None, None
     return _parse_tolerances_and_zone(nm, nominal_val=nominal_val, has_dia_prefix=has_dia_prefix)
+
+
+def _flange_start_matches(
+    lines: Sequence[str],
+    built: ParametricPartResult,
+    pitch: float | None,
+    diameter: float | None,
+) -> bool:
+    """Check the requested start against actual hole centres in the local circular view."""
+    for line in lines:
+        for match in _FLANGE_START_RE.finditer(line):
+            text = re.sub(r"\s+", "", match["orientation"])
+            if text.startswith(("直径", "孔径", "倒角")):
+                continue
+            if pitch is None or diameter is None:
+                return False
+            # An unlabelled, uniform pattern may already have a hole at the
+            # requested angle. Never assume a datum or rotate just one view.
+            angle = re.fullmatch(
+                r"(?:与|相对|从|自|位于|在)?(?P<axis>水平|竖直|垂直|[XYxy])?(?:中心)?(?:轴|线)?(?:正向|上)?"
+                r"(?:的)?(?P<label>夹角|角度|位置角|角|偏转|偏移|旋转)?(?:为|是|[:：=])?"
+                r"(?P<value>[+-]?\d+(?:\.\d+)?)?(?:°|度)?(?:开始|起|均布)?", text,
+            )
+            if not angle or (not angle["value"] and (not angle["axis"] or angle["label"])):
+                return False
+            offset = 90 if angle["axis"] in {"竖直", "垂直", "Y", "y"} else 0
+            theta = radians(offset + float(angle["value"] or 0))
+            x, y = pitch / 2 * cos(theta), pitch / 2 * sin(theta)
+            if not any(
+                isinstance(entity, CircularEntity) and entity.layer == "OUTLINE"
+                and isclose(entity.radius, diameter / 2)
+                and isclose(entity.center[0], x, abs_tol=1e-6)
+                and isclose(entity.center[1], y, abs_tol=1e-6)
+                for entity in built.entities
+            ):
+                return False
+    return True
+
+
+def _record_conversational_holes(
+    params: dict[str, list[_SourcedParam]],
+    line: str,
+    claimed: Sequence[tuple[int, int]],
+    source_id: str,
+    locator: str,
+) -> None:
+    # Keep the original center/location wording for other consumers such as
+    # the plate feature graph. Only parameter extraction distinguishes a bore.
+    for match in _CONV_HOLES_RE.finditer(line):
+        if any(match.start() < end and match.end() > start for start, end in claimed):
+            continue
+        count = int(match.group("count"))
+        diameter = float(match.group("dia"))
+        upper, lower, zone = _parse_inline_tol_suffix(diameter, match.group("dia_tol"), has_dia_prefix=True)
+        if match.group("center"):
+            if count == 1:
+                _record_param(params, "bore_diameter", diameter, upper, lower, source_id, locator, iso_zone=zone)
+            continue
+        _record_param(params, "hole_count", count, None, None, source_id, locator)
+        _record_param(params, "hole_diameter", diameter, upper, lower, source_id, locator, iso_zone=zone)
 
 
 def _record_param(

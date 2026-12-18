@@ -162,7 +162,8 @@ def test_selection_feedback_telemetry_undo_rollback_and_propose_scope_api(tmp_pa
     source = resolve_public_asset_file("flange-redline/flange.dxf")
     assert source is not None
     flange4_path = uploads / "flange4.dxf"
-    shutil.copy2(source, flange4_path)
+    # A fresh upload gets a new timestamp even when the sample predates retention.
+    shutil.copyfile(source, flange4_path)
     holes4 = [str(e.dxf.handle).upper() for e in ezdxf.readfile(flange4_path).modelspace().query('CIRCLE[layer=="FLANGE_BOLTS"]')]
 
     app = create_mcp_http_app(ws)

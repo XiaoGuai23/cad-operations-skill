@@ -61,6 +61,7 @@ def test_dimensions_measure_corroborated_extents_without_rescaling_geometry(is_a
     assert original[:3] == result[:3]
     assert [d["value"] for d in original[3]] == [20.91, 72., 20.89]
     assert [d["value"] for d in result[3]] == [20.92, 72., 20.92]
+    assert all(d["origin"] == "derived" for d in result[3])
     assert report["envelope"]["source"] == "step_solid_bounds"
 
 

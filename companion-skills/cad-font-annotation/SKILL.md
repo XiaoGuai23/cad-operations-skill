@@ -33,6 +33,8 @@ Never confuse look-alike diameter characters or mix raw control codes blindly ac
 
 ## 2. Resolution & verification contract
 
+For order-specific acceptance, enable `reject_damaged_text` and, when required, `require_glyph_coverage` in `cad-drawing-quality/v1`. Keep the original DXF strings and verify their decoded characters, including legacy escapes and diameter codes. Inspect the actual rendered text as well. Missing SHX evidence or an unresolved font remains pending. A local fallback font only demonstrates the tested render path.
+
 1. Preserve the exact requested Unicode string and its ordered `U+XXXX` code points unless the user explicitly authorizes a symbol normalization (recorded separately via `substitution_authorized`).
 2. Build search roots with `cad_skill_core.fonts.build_font_search_roots(autocad_roots=..., windows_roots=...)` (keeping AutoCAD `Fonts/` ahead of `C:\Windows\Fonts`), then call `discover_fonts(roots)` and `load_font_policy` (via `cad_skill_core.web_assets.resolve_knowledge_dir() / "drawing-rules/font-policy.yaml"`).
 3. Call `resolve_font(exact_text, inventory, policy)`. If `MissingGlyphError` is raised, report every missing character, `U+XXXX` code point, and `attempted_fonts`—never silently drop glyphs or emit `.notdef` / `□` / `?`.

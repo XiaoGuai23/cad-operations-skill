@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Mapping, Sequence
+from copy import deepcopy
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 import io
 import json
@@ -15,7 +16,7 @@ import tempfile
 from typing import Any, Callable, Literal
 
 from PIL import Image
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, FiniteFloat, ValidationInfo, field_validator
 
 from cad_skill_core.benchmark.cad1k_harness import run_cad1k_benchmark
 from cad_skill_core.benchmark.learning_eval import run_paired_preference_evaluation
@@ -61,6 +62,12 @@ from cad_skill_core.modeling3d import (
     probe_3d_capabilities,
     project_model3d_to_drawing_spec,
     run_3d_task,
+)
+from cad_skill_core.modeling3d.catia_options import (
+    Project3DAction,
+    resolve_catia_assembly_options,
+    review_bundle_artifact,
+    validate_catia_step_options,
 )
 from cad_skill_core.pipeline import PipelineOptions, run_task
 from cad_skill_core.revision.checkpoints import (
@@ -140,7 +147,7 @@ class CompileSpecArgs(StrictInputModel):
     )
     supplemental_text: str | None = Field(
         default=None,
-        description="Optional one-shot follow-up answer supplying missing mating dimensions (e.g. '齿宽 30，轴孔 24').",
+        description="One reply with missing mating dimensions (e.g. '齿宽 30，轴孔 24').",
     )
     confirmed_parameters: dict[str, float] | None = Field(
         default=None,
@@ -170,7 +177,7 @@ class GenerateMechanical2DArgs(StrictInputModel):
     )
     supplemental_brief: str | None = Field(
         default=None,
-        description="Optional one-shot follow-up user reply supplying missing mating dimensions (e.g. '齿宽 30，轴孔 24').",
+        description="One reply with missing mating dimensions (e.g. '齿宽 30，轴孔 24').",
     )
     confirmed_parameters: dict[str, float] | None = Field(
         default=None,
@@ -178,7 +185,7 @@ class GenerateMechanical2DArgs(StrictInputModel):
     )
     require_fit_ready: bool = Field(
         default=False,
-        description="When true, stop before drafting and return 'needs_mating_confirmation' if mating dimensions are still unconfirmed.",
+        description="Stop before drafting with 'needs_mating_confirmation' for unconfirmed mating dimensions.",
     )
     standard_profile: str | None = Field(
         default=None,
@@ -186,11 +193,11 @@ class GenerateMechanical2DArgs(StrictInputModel):
     )
     enterprise_pack_path: str | None = Field(
         default=None,
-        description="Optional .cad-pack.zip path injected pre-layout for zero-post-repair enterprise compliance.",
+        description="Apply enterprise .cad-pack.zip before layout.",
     )
     include_pro_symbols: bool = Field(
         default=True,
-        description="Automatically synthesize GB/T 131 surface roughness Ra ticks, datum [A], and GD&T feature control frames on compiled mechanical parts.",
+        description="Add GB/T 131 roughness Ra ticks, datum [A] and GD&T feature control frames.",
     )
     max_repair_iterations: int = Field(default=3, ge=0, le=3)
     include_image_base64: bool = Field(
@@ -229,11 +236,11 @@ class InventoryDXFArgs(StrictInputModel):
         default=None,
         description="Optional DXF entity type allowlist filter, e.g. ['CIRCLE', 'LINE', 'DIMENSION'].",
     )
-    region_box: list[float] | None = Field(
+    region_box: list[FiniteFloat] | None = Field(
         default=None,
         min_length=4,
         max_length=4,
-        description="Optional [xmin, ymin, xmax, ymax] spatial bounding-box filter in CAD coordinates.",
+        description="Candidate bounds [xmin, ymin, xmax, ymax].",
     )
     include_vertices: bool = Field(
         default=True,
@@ -248,7 +255,7 @@ class InventoryDXFArgs(StrictInputModel):
     cursor: int = Field(
         default=0,
         ge=0,
-        description="0-based entity offset cursor for paginated inventory inspection.",
+        description="Zero-based entity offset for this page.",
     )
 
 
@@ -258,9 +265,8 @@ class ReviseDXFArgs(StrictInputModel):
     artifact_name: str = Field(default="drawing.dxf")
     plan: dict[str, Any] = Field(
         description=(
-            "Verified incremental revision plan JSON object with keys: "
-            "'schema' ('cad-revision/v1'), 'baseline_sha256', 'units' (matching inventory units), "
-            "'tolerance', and 'operations'."
+            "Verified plan with schema='cad-revision/v1', baseline_sha256, units matching inventory, "
+            "tolerance and operations."
         )
     )
     dry_run: bool = Field(default=False, description="Validate and simulate without writing output DXF.")
@@ -283,9 +289,7 @@ class PreviewAndDiffArgs(StrictInputModel):
         default=None,
         ge=0,
         description=(
-            "Render the drawing as it stood after this 0-based drafting stage of its process journal "
-            "(recorded <stem>.journal.json next to the DXF, else layer-inferred). Use it to show a "
-            "chat user the drawing growing step by step."
+            "Render after this zero-based stage from <stem>.journal.json beside the DXF or infer stages from layers."
         ),
     )
 
@@ -295,27 +299,27 @@ class Generate3DArgs(StrictInputModel):
     spec_path: str | None = Field(default=None, description="Path to a Model3DSpec JSON file.")
     markdown_brief: str | None = Field(
         default=None,
-        description="Conversational natural-language or Markdown engineering brief to auto-compile into a 3D model.",
+        description="Compile a plain text or Markdown brief into 3D.",
     )
     supplemental_brief: str | None = Field(
         default=None,
-        description="Optional one-shot follow-up answer supplying missing mating dimensions for 3D modeling.",
+        description="One reply with missing mating dimensions.",
     )
     confirmed_parameters: dict[str, float] | None = Field(
         default=None,
-        description="Optional explicit key=value dictionary confirming mating dimensions in a single step.",
+        description="Confirmed mating dimensions by parameter name.",
     )
     require_fit_ready: bool = Field(
         default=False,
-        description="When true, stop before generating 3D geometry if mating-critical parameters had to be defaulted.",
+        description="Stop before 3D generation if mating dimensions use defaults.",
     )
     with_2d_sheet: bool = Field(
         default=False,
-        description="Also project and render an audited multi-view GB/T 2D engineering drawing alongside 3D outputs.",
+        description="Also render an audited multi-view GB/T 2D projection.",
     )
     run_native_cad: bool = Field(
         default=False,
-        description="Also invoke an installed local CAD console (AutoCAD/ZWCAD/GstarCAD) to build a native 3DSOLID .dwg.",
+        description="Run local AutoCAD/ZWCAD/GstarCAD console to build a 3DSOLID .dwg.",
     )
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad"] = Field(
         default="auto",
@@ -331,7 +335,7 @@ class Generate3DArgs(StrictInputModel):
 class Compile3DSpecArgs(StrictInputModel):
     markdown_text: str | None = Field(
         default=None,
-        description="Conversational engineering description or Markdown brief for 3D modeling.",
+        description="Plain text or Markdown 3D modeling brief.",
     )
     input_paths: list[str] = Field(
         default_factory=list,
@@ -339,15 +343,15 @@ class Compile3DSpecArgs(StrictInputModel):
     )
     part_family: Part3DFamily = Field(
         default="auto",
-        description="Target 3D mechanical part family or 'auto' for automatic inference.",
+        description="3D part family or 'auto' to infer.",
     )
     supplemental_text: str | None = Field(
         default=None,
-        description="Optional one-shot follow-up answer supplying missing mating dimensions.",
+        description="One reply with missing mating dimensions.",
     )
     confirmed_parameters: dict[str, float] | None = Field(
         default=None,
-        description="Optional explicit key=value dictionary confirming mating dimensions.",
+        description="Confirmed mating dimensions by parameter name.",
     )
 
 
@@ -465,6 +469,7 @@ class ScoreDrawingArgs(StrictInputModel):
     comment_ledger_path: str | None = Field(default=None, description="Optional cad-comment-ledger/v1 JSON path.")
     prior_acceptance_report_path: str | None = Field(default=None, description="Optional prior acceptance-report.json path to verify hash freshness.")
     editability_rules_path: str | None = Field(default=None, description="Project rules JSON for delivery DWG readback.")
+    quality_rules_path: str | None = Field(default=None, description="cad-drawing-quality/v1 JSON when include_unified_acceptance is enabled.")
     plot_layouts: list[str] | Literal["auto", "all"] = "auto"
     run_native_delivery: bool | None = Field(default=None, description="Explicitly run or skip delivery verification.")
     driver_preference: Literal["auto", "autocad", "zwcad", "gstarcad", "opensource"] = Field(default="opensource")
@@ -561,24 +566,21 @@ class ApplyRevisionIRArgs(StrictInputModel):
     artifact_name: str = Field(default="drawing.dxf", description="Artifact filename inside task_id.")
     ir: dict[str, Any] | None = Field(
         default=None,
-        description=(
-            "Typed StructuredRevisionIR ('cad-revision-ir/v2') JSON object supporting all 11 primitives: "
-            "add_circle_hole, add_bolt_circle, chamfer_corner, fillet_corner, mirror_entities, "
-            "delete_entities, move_entities, resize_hole, resize_linear, update_text, and modify_where."
-        ),
+        description="StructuredRevisionIR JSON (cad-revision-ir/v2).",
     )
     region_box: list[float] | None = Field(default=None, description="Optional [xmin, ymin, xmax, ymax] marquee box.")
     candidate_handles: list[str] | None = Field(default=None, description="Optional target entity handles.")
+    authorized_handles: list[str] | None = Field(default=None, description="Allowed original handles. [] permits no original edits.")
     expected_sha256: str | None = Field(default=None, description="Optional baseline SHA-256 guard.")
     dry_run: bool = Field(default=False, description="Validate and simulate without writing output DXF.")
     auto_checkpoint: bool = Field(
         default=True,
-        description="Automatically record a pre-revision checkpoint snapshot in .cad-checkpoints before applying edits.",
+        description="Save a checkpoint in .cad-checkpoints before editing.",
     )
     checkpoint_label: str = Field(default="", description="Optional human-readable label for the pre-revision checkpoint.")
     rollback_checkpoint_id: str | None = Field(
         default=None,
-        description="When provided, atomically roll back the target DXF to this checkpoint ID instead of executing IR.",
+        description="Atomically restore the target DXF to this checkpoint ID and skip IR.",
     )
 
 
@@ -586,6 +588,14 @@ class VectorDiffArgs(StrictInputModel):
     before_dxf_path: str = Field(description="Baseline ('before') DXF path inside allowed roots.")
     after_dxf_path: str = Field(description="Revised ('after') DXF path inside allowed roots.")
     tolerance: float = Field(default=1e-4, gt=0.0, le=1.0)
+    include_registration: bool = Field(default=False, strict=True)
+
+    @field_validator("tolerance", mode="before")
+    @classmethod
+    def reject_boolean_tolerance(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("tolerance must be numeric")
+        return value
 
 
 class ManagePreferencesArgs(StrictInputModel):
@@ -649,6 +659,8 @@ class ManageRegressionsArgs(StrictInputModel):
     drawing_set_manifest_path: str | None = Field(default=None, description="Optional cad-drawing-set/v1 manifest path when action='capture_acceptance'.")
     comment_ledger_path: str | None = Field(default=None, description="Optional cad-comment-ledger/v1 path when action='capture_acceptance'.")
     prior_acceptance_report_path: str | None = Field(default=None, description="Optional prior acceptance-report.json path when action='capture_acceptance'.")
+    authorized_handles: list[str] | None = Field(default=None, description="Capture scope. [] allows no edits.")
+    quality_rules_path: str | None = Field(default=None, description="Capture cad-drawing-quality/v1 JSON.")
     acceptance_tier: Literal["light", "delivery"] = Field(default="light")
     task_id: str | None = Field(default=None, description="Existing MCP task_id when action in {'record', 'promote', 'capture_acceptance'}.")
     artifact_name: str = Field(default="drawing.dxf")
@@ -789,6 +801,7 @@ class RunAcceptanceArgs(StrictInputModel):
     authorized_box: list[float] | None = Field(default=None, description="Optional [xmin, ymin, xmax, ymax] authorized region.")
     comment_ledger_path: str | None = Field(default=None, description="Optional comment-ledger.json path.")
     editability_rules_path: str | None = Field(default=None, description="Project rules JSON for delivery DWG readback.")
+    quality_rules_path: str | None = Field(default=None, description="cad-drawing-quality/v1 JSON.")
     plot_layouts: list[str] | Literal["auto", "all"] = "auto"
     drawing_set_manifest_path: str | None = None
     prior_acceptance_report_path: str | None = None
@@ -802,19 +815,20 @@ class ProjectExternal3DArgs(StrictInputModel):
     model_path: str = Field(description="STEP/STP, CATPart/CATProduct, STL or GLB")
     companion_step_path: str | None = Field(
         default=None,
-        description="CATIA geometry source for project_hlr only",
+        description="CATIA project_hlr only",
     )
     reference_step_path: str | None = Field(
         default=None,
-        description="Native CATPart comparison only, excludes companion",
+        description="Native CATPart comparison, no companion",
     )
     include_planar_fills: bool = Field(
-        default=False, strict=True, description="CATPart convert_step only. Include verified separate planar fills for review.",
+        default=False, strict=True, description="CATPart convert_step only. Verified separate fills.",
     )
+    review_shaft_diameter: bool = Field(default=False, strict=True, description="Optional STEP/CATPart shaft review.")
     component_paths: list[str] = Field(default_factory=list, max_length=256)
     assembly_stl_mm_path: str | None = None
     part_stl_mm_paths: list[str] = Field(default_factory=list, max_length=256)
-    action: Literal["project_hlr", "read_xcaf_bom", "inspect_catpart", "project_analytic_hlr", "convert_step"] = Field(default="project_hlr")
+    action: Project3DAction = Field(default="project_hlr")
     tool_step_path: str | None = Field(
         default=None,
         description="Boolean STEP operand",
@@ -1749,49 +1763,10 @@ def _handle_generate_pavement(
     )
 
 
-def _inventory_entity_bounds(ent: dict[str, Any]) -> tuple[float, float, float, float] | None:
-    geom = ent.get("geometry") or {}
-    xs: list[float] = []
-    ys: list[float] = []
-    for key in (
-        "start",
-        "end",
-        "center",
-        "insert",
-        "defpoint",
-        "defpoint2",
-        "defpoint3",
-        "text_midpoint",
-        "text_position",
-    ):
-        pt = geom.get(key)
-        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-            xs.append(float(pt[0]))
-            ys.append(float(pt[1]))
-    center = geom.get("center")
-    radius = geom.get("radius")
-    if isinstance(center, (list, tuple)) and len(center) >= 2 and isinstance(radius, (int, float)):
-        cx, cy, r = float(center[0]), float(center[1]), abs(float(radius))
-        xs.extend((cx - r, cx + r))
-        ys.extend((cy - r, cy + r))
-    verts = geom.get("vertices")
-    if isinstance(verts, list):
-        for v in verts:
-            if isinstance(v, (list, tuple)) and len(v) >= 2:
-                xs.append(float(v[0]))
-                ys.append(float(v[1]))
-    if not xs or not ys:
-        return None
-    return (min(xs), min(ys), max(xs), max(ys))
-
-
 def _handle_inventory_dxf(
     sandbox: MCPWorkspaceSandbox, args: InventoryDXFArgs
 ) -> tuple[dict[str, Any], Path | bytes | None, bool]:
-    dxf_file = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
-    inv = inventory_drawing(dxf_file)
-    all_entities: list[dict[str, Any]] = list(inv.get("entities") or [])
-    total_count = len(all_entities)
+    from .inventory_query import inventory_lock, inventory_page
 
     layer_allow = {str(x).strip().casefold() for x in args.layers if str(x).strip()} if args.layers else None
     type_allow = {str(x).strip().upper() for x in args.entity_types if str(x).strip()} if args.entity_types else None
@@ -1800,50 +1775,39 @@ def _handle_inventory_dxf(
         rx0, ry0, rx1, ry1 = [float(v) for v in args.region_box]
         box_filter = (min(rx0, rx1), min(ry0, ry1), max(rx0, rx1), max(ry0, ry1))
 
-    filtered: list[dict[str, Any]] = []
-    for ent in all_entities:
-        if layer_allow is not None and str(ent.get("layer", "")).casefold() not in layer_allow:
-            continue
-        if type_allow is not None and str(ent.get("type", "")).upper() not in type_allow:
-            continue
-        if box_filter is not None:
-            eb = _inventory_entity_bounds(ent)
-            if eb is None or eb[2] < box_filter[0] or eb[0] > box_filter[2] or eb[3] < box_filter[1] or eb[1] > box_filter[3]:
-                continue
-        if not args.include_vertices:
-            geom = ent.get("geometry")
-            if isinstance(geom, dict) and "vertices" in geom:
-                verts = geom["vertices"]
-                eb_v = _inventory_entity_bounds(ent)
-                slim_geom = {k: v for k, v in geom.items() if k != "vertices"}
-                slim_geom["vertex_count"] = len(verts) if isinstance(verts, list) else 0
-                if eb_v is not None:
-                    slim_geom["bounds"] = [round(v, 4) for v in eb_v]
-                ent = {**ent, "geometry": slim_geom}
-        filtered.append(ent)
-
-    matched_count = len(filtered)
     start_idx = max(0, int(args.cursor))
-    if args.limit is not None:
-        end_idx = start_idx + int(args.limit)
-        paged = filtered[start_idx:end_idx]
-        next_cursor: int | None = end_idx if end_idx < matched_count else None
-    else:
-        paged = filtered[start_idx:]
-        next_cursor = None
+    with inventory_lock(sandbox):
+        with sandbox.capture_inventory_input(paged=box_filter is not None or args.limit is not None) as sources:
+            dxf_file = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
+        inv, total_count, matched_count, paged = inventory_page(
+            sandbox, dxf_file, inventory_drawing, box=box_filter, layers=layer_allow, types=type_allow,
+            start=start_idx, limit=args.limit, include_vertices=args.include_vertices,
+            inspected=sources.get(dxf_file),
+        )
+    end_idx = start_idx + len(paged)
 
     return (
         {
             **inv,
+            "entities": paged,
             "total_entity_count": total_count,
             "matched_entity_count": matched_count,
             "cursor": start_idx,
-            "next_cursor": next_cursor,
-            "entities": paged,
+            "next_cursor": end_idx if end_idx < matched_count else None,
         },
         None,
         False,
     )
+
+
+def _verify_revision_binding(source: Path, output: Path, result: dict[str, Any]) -> None:
+    """Use the pre-edit plan for acceptance. Never promote an observed diff to a permission."""
+    handles = result.get("authorized_handles")
+    if (not isinstance(handles, list) or not all(isinstance(h, str) and h.strip() for h in handles)
+            or not isinstance(result.get("planned_additions"), list)):
+        raise ValueError("Revision is missing its pre-edit scope and planned additions")
+    if sha256_file(source) != result.get("baseline_sha256") or sha256_file(output) != result.get("new_sha256"):
+        raise ValueError("Revision files changed before independent acceptance")
 
 
 def _handle_revise_dxf(
@@ -1882,12 +1846,13 @@ def _handle_revise_dxf(
     if not args.dry_run and rev_result.get("output_path"):
         out_dxf = Path(rev_result["output_path"])
         rubric_dict = score_dxf_drawing(out_dxf).to_dict()
-        allowed_h = (rev_result.get("preservation") or {}).get("changed_handles")
+        _verify_revision_binding(source_dxf, out_dxf, rev_result)
         acceptance_dict = run_unified_acceptance(
             out_dxf,
             tier="light",
             baseline_dxf=source_dxf,
-            authorized_handles=allowed_h,
+            authorized_handles=rev_result["authorized_handles"],
+            planned_additions=rev_result["planned_additions"],
             supersede_stale_acceptance=True,
             output_report_path=out_dir / "acceptance-report.json",
         )
@@ -1914,6 +1879,7 @@ def _handle_revise_dxf(
         "task_id": task_id,
         "domain": "revision",
         "status": rev_result["status"],
+        "source_dxf_path": str(source_dxf),
         "dry_run": args.dry_run,
         "revision_result": rev_result,
         "preview_vector_diff": preview_vector_diff,
@@ -1938,9 +1904,9 @@ def _handle_preview_and_diff(
     if args.after_dxf_path is not None:
         after = sandbox.resolve_readable_file(args.after_dxf_path)
         font_map = {**build_auto_style_font_map(primary), **build_auto_style_font_map(after)}
-        bounds = args.regions[0] if args.regions else None
+        bounds = args.regions or None
         with sandbox.render_lock:
-            report = review_files(primary, after, out_dir, bounds=bounds, font_map=font_map)
+            report = review_files(primary, after, out_dir, bounds=bounds, font_map=font_map, pdf=args.pdf)
         after_imgs = report.get("images", {}).get("after", [])
         png_candidate = out_dir / after_imgs[0] if after_imgs else None
         payload = {
@@ -1948,6 +1914,7 @@ def _handle_preview_and_diff(
             "mode": "diff_review",
             "status": report["status"],
             "changed_handles": report["changed_handles"],
+            **({"review_pdf": report["review_pdf"]} if args.pdf else {}),
             "issues": report["issues"],
             "artifacts": [
                 {
@@ -2369,6 +2336,67 @@ def _project_rules_path(sandbox: MCPWorkspaceSandbox, raw: str | None, tier: str
     return sandbox.resolve_readable_file(raw)
 
 
+def _quality_rules_path(sandbox: MCPWorkspaceSandbox, raw: str | None) -> Path | None:
+    if raw is None:
+        return None
+    if not raw.strip() or Path(raw).suffix.casefold() != ".json":
+        raise ValueError("quality_rules_path requires a nonempty JSON path")
+    return sandbox.resolve_readable_file(raw)
+
+
+def _acceptance_source(sandbox: MCPWorkspaceSandbox, args: RunAcceptanceArgs | ScoreDrawingArgs):
+    """Resolve a completed revision's own output and preserve explicit file choices."""
+    name = args.artifact_name
+    if args.task_id and args.task_id.startswith("revise-") and name.casefold() == "drawing.dxf":
+        target = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, name)
+        meta = sandbox.read_task_metadata(args.task_id)
+        result = meta.get("revision_result")
+        if (meta.get("domain") != "revision" or meta.get("task_id") != args.task_id
+                or meta.get("status") != "passed" or meta.get("dry_run") or not isinstance(result, dict)
+                or result.get("status") != "passed" or result.get("dry_run")
+                or result.get("output_sha256") != sha256_file(target)
+                or result.get("new_sha256", result.get("output_sha256")) != result.get("output_sha256")):
+            raise ValueError("Revision artifact does not match this task. Check the version before acceptance.")
+        return target, {**result, "source_dxf_path": meta.get("source_dxf_path") or result.get("source_path")}
+    if args.task_id and args.task_id.startswith(("irrev-", "nlrev-")):
+        domain = "ir_revision" if args.task_id.startswith("irrev-") else "nl_revision"
+        if "artifact_name" not in args.model_fields_set:
+            name = "revised.dxf"
+        if name.casefold() == "revised.dxf":
+            target = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, name)
+            meta = sandbox.read_task_metadata(args.task_id)
+            if (meta.get("domain") != domain or meta.get("task_id") != args.task_id
+                    or meta.get("status") != "applied" or meta.get("new_sha256") != sha256_file(target)):
+                raise ValueError("Revision artifact does not match this task. Check the version before acceptance.")
+            return target, meta
+    return _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, name), None
+
+
+def _acceptance_scope(sandbox: MCPWorkspaceSandbox, args: RunAcceptanceArgs | ScoreDrawingArgs, meta):
+    baseline = args.baseline_dxf_path
+    handles = args.authorized_handles
+    region = args.authorized_box if isinstance(args, RunAcceptanceArgs) else args.authorized_region_box
+    additions = None
+    if meta is not None:
+        baseline = baseline or meta.get("source_dxf_path")
+        if not baseline:
+            raise ValueError("Missing original DXF for the revision task")
+        original = meta.get("authorized_handles")
+        if region is None and meta.get("enforce_region_box_preservation"):
+            region = meta.get("selection_box")
+        if original is not None:
+            # An explicit allowlist may narrow original targets. It does not
+            # cancel the independently recorded plan for new geometry.
+            granted = {str(h).upper() for h in handles} if handles is not None else None
+            handles = [h for h in original if granted is None or h.upper() in granted]
+            additions = meta.get("planned_additions")
+    base = sandbox.resolve_readable_file(baseline) if baseline else None
+    if meta is not None and (base.suffix.lower() != ".dxf" or meta.get("baseline_sha256") != sha256_file(base)):
+        raise ValueError("Revision baseline is missing or changed. Provide the original version or its checkpoint.")
+    return {"baseline_dxf": base, "authorized_handles": handles, "planned_additions": additions,
+            "authorized_region_box": region}
+
+
 def _acceptance_artifacts(report: dict[str, Any], out: Path, *diagnostics: Path | None) -> list[dict[str, Any]]:
     """Publish only files created in this task. Never expose external inputs or scratch readbacks."""
     files: list[Path | str | None] = [out, out.with_suffix(".md"), *diagnostics]
@@ -2406,8 +2434,11 @@ def _handle_score_drawing(
         )
     if args.editability_rules_path is not None and not args.include_unified_acceptance:
         raise ValueError("editability_rules_path requires include_unified_acceptance")
+    if args.quality_rules_path is not None and not args.include_unified_acceptance:
+        raise ValueError("quality_rules_path requires include_unified_acceptance")
     rules_p = _project_rules_path(sandbox, args.editability_rules_path, args.acceptance_tier)
-    dxf_file = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
+    quality_p = _quality_rules_path(sandbox, args.quality_rules_path)
+    dxf_file, revision_meta = _acceptance_source(sandbox, args)
     audit_candidate = dxf_file.parent / "audit.json"
     report = score_dxf_drawing(
         dxf_file,
@@ -2421,7 +2452,7 @@ def _handle_score_drawing(
     }
     is_err = False
     if args.include_unified_acceptance:
-        base_p = sandbox.resolve_readable_file(args.baseline_dxf_path) if args.baseline_dxf_path else None
+        scope = _acceptance_scope(sandbox, args, revision_meta)
         man_p = sandbox.resolve_readable_file(args.drawing_set_manifest_path) if args.drawing_set_manifest_path else None
         led_p = sandbox.resolve_readable_file(args.comment_ledger_path) if args.comment_ledger_path else None
         prior_p = (
@@ -2433,12 +2464,12 @@ def _handle_score_drawing(
         eff_run_native = False if sandbox.read_only else _delivery_override(args)
         if not sandbox.read_only:
             will_run_delivery = eff_run_native if eff_run_native is not None else args.acceptance_tier == "delivery"
-            if args.task_id:
+            if args.task_id and revision_meta is None:
                 t_dir = sandbox.resolve_task_dir(args.task_id)
                 out_sub = t_dir / "output"
                 out_sub.mkdir(parents=True, exist_ok=True)
                 out_rep_p = out_sub / "acceptance-report.json"
-            elif will_run_delivery:
+            elif will_run_delivery or revision_meta is not None:
                 acc_id, acc_dir = sandbox.allocate_task_dir("accept")
                 out_sub = acc_dir / "output"
                 out_sub.mkdir(parents=True, exist_ok=True)
@@ -2455,13 +2486,12 @@ def _handle_score_drawing(
         acc_rep = run_unified_acceptance(
             dxf_file,
             tier=args.acceptance_tier,
-            baseline_dxf=base_p,
-            authorized_handles=args.authorized_handles,
-            authorized_region_box=args.authorized_region_box,
+            **scope,
             drawing_set_manifest=man_p,
             comment_ledger=led_p,
             prior_acceptance_report=prior_p,
             editability_rules=rules_p,
+            quality_rules=quality_p,
             plot_layouts=args.plot_layouts,
             run_native_delivery=eff_run_native,
             driver_preference=args.driver_preference,
@@ -2471,7 +2501,7 @@ def _handle_score_drawing(
         )
         payload["unified_acceptance"] = acc_rep
         is_err = acc_rep["status"] == "failed"
-        task_id = args.task_id or payload.get("acceptance_task_id")
+        task_id = payload.get("acceptance_task_id") or args.task_id
         if not sandbox.read_only and task_id and out_rep_p is not None and out_rep_p.is_file():
             published = _acceptance_artifacts(acc_rep, out_rep_p)
             acc_rep.update(task_id=task_id, artifacts=published)
@@ -2593,51 +2623,40 @@ def _handle_revise_by_nl(
         sandbox.write_task_metadata(task_id, payload)
         return payload, None, False
 
-    selection_feedback: dict[str, Any] | None = None
-    if (
-        args.proposed_handles is not None
-        or args.confirmed_handles is not None
-        or args.picked_handles is not None
-        or nl_res.get("action") == "resize_circle"
-    ):
-        confirmed_eff = (
-            args.confirmed_handles
-            if args.confirmed_handles is not None
-            else (args.candidate_handles or nl_res.get("modified_handles") or [])
-        )
-        selection_feedback = record_selection_feedback(
-            default_selection_feedback_path(sandbox.workspace_root),
-            original_prompt=args.prompt_text,
-            dxf_path=source_dxf,
-            baseline_sha256=str(nl_res.get("baseline_sha256") or sha256_file(source_dxf)),
-            part_family="flange" if nl_res.get("action") == "resize_circle" else "*",
-            picked_handles=args.picked_handles or args.candidate_handles,
-            proposed_handles=args.proposed_handles,
-            confirmed_handles=confirmed_eff,
-            preference_memory_path=pref_mem_path,
-            task_id=task_id,
-        )
-
     out_dxf = Path(nl_res["output_path"])
     rubric_dict = score_dxf_drawing(out_dxf).to_dict()
     scene_data = _extract_sandbox_scene(sandbox, out_dxf)
     vec_diff = compute_dxf_vector_diff(source_dxf, out_dxf)
-    nl_allowed = (
-        list(vec_diff.get("modified_handles") or [])
-        + list(vec_diff.get("added_handles") or [])
-        + list(vec_diff.get("deleted_handles") or [])
-    )
+    _verify_revision_binding(source_dxf, out_dxf, nl_res)
     acceptance_dict = run_unified_acceptance(
         out_dxf,
         tier="light",
         baseline_dxf=source_dxf,
-        authorized_handles=nl_allowed,
+        authorized_handles=nl_res["authorized_handles"],
+        planned_additions=nl_res["planned_additions"],
         authorized_region_box=(
             args.region_box if (args.region_box is not None and nl_res.get("enforce_region_box_preservation")) else None
         ),
         supersede_stale_acceptance=True,
         output_report_path=out_dir / "acceptance-report.json",
     )
+    # A generated change or a synchronized annotation is not a confirmation
+    # from the user. Failed and provisional results must not teach a preference.
+    selection_feedback: dict[str, Any] | None = None
+    if (nl_res.get("status") == "applied" and acceptance_dict.get("status") == "passed"
+            and any(h is not None for h in (args.proposed_handles, args.confirmed_handles, args.picked_handles))):
+        selection_feedback = record_selection_feedback(
+            default_selection_feedback_path(sandbox.workspace_root),
+            original_prompt=args.prompt_text,
+            dxf_path=source_dxf,
+            baseline_sha256=nl_res["baseline_sha256"],
+            part_family="flange" if nl_res.get("action") == "resize_circle" else "*",
+            picked_handles=args.picked_handles if args.picked_handles is not None else args.candidate_handles,
+            proposed_handles=args.proposed_handles,
+            confirmed_handles=args.confirmed_handles if args.confirmed_handles is not None else args.candidate_handles,
+            preference_memory_path=pref_mem_path,
+            task_id=task_id,
+        )
     inv_after = inventory_drawing(out_dxf)
     font_map = build_auto_style_font_map(out_dxf)
     with sandbox.render_lock:
@@ -2660,6 +2679,9 @@ def _handle_revise_by_nl(
         "task_id": task_id,
         "domain": "nl_revision",
         "source_dxf_path": str(source_dxf),
+        "selection_box": args.region_box,
+        "candidate_handles": args.candidate_handles,
+        "confirmed_handles": args.confirmed_handles,
         **nl_res,
         "selection_feedback": selection_feedback,
         "rubric_score": rubric_dict,
@@ -2819,6 +2841,10 @@ def _handle_apply_revision_ir(
     if args.ir is None:
         raise ValueError("provide 'ir' or 'rollback_checkpoint_id'")
 
+    versions = (args.expected_sha256, args.ir.get("baseline_sha256"))
+    provided = [str(v).lower() for v in versions if v is not None]
+    if provided and (len(set(provided)) != 1 or provided[0] != sha256_file(source_dxf)):
+        raise ValueError("expected_sha256、baseline_sha256 和当前图纸版本不一致，请重新获取基线。")
     task_id, task_dir = sandbox.allocate_task_dir("irrev")
     out_dir = task_dir / "output"
     cp_entry: dict[str, Any] | None = None
@@ -2830,15 +2856,21 @@ def _handle_apply_revision_ir(
             operation="cad_apply_revision_ir",
             metadata={"task_id": task_id},
         )
+        if provided and cp_entry["sha256"] != provided[0]:
+            raise ValueError("Checkpoint differs from the requested revision baseline")
     ir_res = execute_revision_ir(
         source_dxf,
         out_dir,
         args.ir,
         region_box=args.region_box,
         candidate_handles=args.candidate_handles,
-        expected_sha256=args.expected_sha256,
+        authorized_handles=args.authorized_handles,
+        expected_sha256=cp_entry["sha256"] if cp_entry else args.expected_sha256,
         dry_run=args.dry_run,
     )
+    if not provided:
+        ir_res["baseline_source"] = "checkpoint" if cp_entry else "snapshot"
+        ir_res["baseline_notice_zh"] = "请求未指定历史版本，已锁定当前图纸。复用计划时请保留返回的 baseline_sha256。"
     if args.dry_run or not ir_res.get("output_path"):
         preview_ir_diff: dict[str, Any] | None = None
         if args.dry_run and ir_res.get("status") != "failed":
@@ -2850,10 +2882,11 @@ def _handle_apply_revision_ir(
                     sim_ir = execute_revision_ir(
                         tmp_src,
                         tmp_root / "out",
-                        args.ir,
+                        ir_res["ir"],
                         region_box=args.region_box,
                         candidate_handles=args.candidate_handles,
-                        expected_sha256=args.expected_sha256,
+                        authorized_handles=args.authorized_handles,
+                        expected_sha256=ir_res["baseline_sha256"],
                         dry_run=False,
                     )
                     sim_out = sim_ir.get("output_path")
@@ -2892,21 +2925,19 @@ def _handle_apply_revision_ir(
     )
     scene_data = _extract_sandbox_scene(sandbox, out_dxf)
     vec_diff = compute_dxf_vector_diff(source_dxf, out_dxf)
-    ir_allowed = list(
-        dict.fromkeys(
-            list(vec_diff.get("modified_handles") or [])
-            + list(vec_diff.get("added_handles") or [])
-            + list(vec_diff.get("deleted_handles") or [])
-            + list(ir_res.get("modified_handles") or [])
-            + list(ir_res.get("added_handles") or [])
-            + list(ir_res.get("deleted_handles") or [])
-        )
-    )
+    # The actual diff is evidence, never a source of permission. Only pre-edit
+    # targets and planned addition counts cross into independent acceptance.
+    _verify_revision_binding(source_dxf, out_dxf, ir_res)
+    ir_allowed = ir_res["authorized_handles"]
+    if args.authorized_handles is not None:
+        granted = {h.strip().upper() for h in args.authorized_handles}
+        ir_allowed = [h for h in ir_allowed if h in granted]
     acceptance_dict = run_unified_acceptance(
         out_dxf,
         tier="light",
         baseline_dxf=source_dxf,
         authorized_handles=ir_allowed,
+        planned_additions=ir_res["planned_additions"],
         supersede_stale_acceptance=True,
         output_report_path=out_dir / "acceptance-report.json",
     )
@@ -2928,6 +2959,9 @@ def _handle_apply_revision_ir(
         "source_dxf_path": str(source_dxf),
         "pre_checkpoint_id": cp_entry["checkpoint_id"] if cp_entry else None,
         "checkpoint": cp_entry,
+        "candidate_handles": args.candidate_handles,
+        "selection_box": args.region_box,
+        "granted_handles": args.authorized_handles,
         **ir_res,
         "rubric_score": rubric_dict,
         "unified_acceptance": acceptance_dict,
@@ -2946,7 +2980,9 @@ def _handle_vector_diff(
 ) -> tuple[dict[str, Any], Path | None, bool]:
     before_p = sandbox.resolve_readable_file(args.before_dxf_path)
     after_p = sandbox.resolve_readable_file(args.after_dxf_path)
-    return compute_dxf_vector_diff(before_p, after_p, tolerance=args.tolerance), None, False
+    return compute_dxf_vector_diff(
+        before_p, after_p, tolerance=args.tolerance, include_registration=args.include_registration,
+    ), None, False
 
 
 def _handle_manage_preferences(
@@ -3066,6 +3102,7 @@ def _handle_manage_regressions(
             "acceptance_bundles": acc_cases,
         }, None, False
     if args.action == "capture_acceptance":
+        acc_vault = sandbox.resolve_writable_workspace_file(acc_vault / "bundle.json").parent
         src_dxf = _resolve_dxf_source(sandbox, args.dxf_path or args.faulty_dxf_path, args.task_id, args.artifact_name)
         cid = args.case_id or f"acc-{src_dxf.stem}"
         base_p = sandbox.resolve_readable_file(args.baseline_dxf_path) if args.baseline_dxf_path else None
@@ -3086,10 +3123,12 @@ def _handle_manage_regressions(
             tier=args.acceptance_tier,
             fixed_dxf_path=fixed_p,
             baseline_dxf_path=base_p,
-            authorized_handles=args.candidate_handles,
+            authorized_handles=args.authorized_handles,
             drawing_set_manifest_path=man_p,
             comment_ledger_path=led_p,
             prior_acceptance_report_path=prior_p,
+            quality_rules_path=_quality_rules_path(sandbox, args.quality_rules_path),
+            resolve_manifest_dxf=sandbox.resolve_readable_file,
         )
         return {"status": "captured", **exported}, None, not exported["passed"]
     if args.action == "replay_acceptance_bundle":
@@ -3462,10 +3501,11 @@ def _handle_run_acceptance(
     sandbox: MCPWorkspaceSandbox, args: RunAcceptanceArgs
 ) -> tuple[dict[str, Any], Path | None, bool]:
     rules_p = _project_rules_path(sandbox, args.editability_rules_path, args.tier)
+    quality_p = _quality_rules_path(sandbox, args.quality_rules_path)
     manifest = sandbox.resolve_readable_file(args.drawing_set_manifest_path) if args.drawing_set_manifest_path else None
     prior = sandbox.resolve_readable_file(args.prior_acceptance_report_path) if args.prior_acceptance_report_path else None
-    src_dxf = _resolve_dxf_source(sandbox, args.dxf_path, args.task_id, args.artifact_name)
-    base_dxf = sandbox.resolve_readable_file(args.baseline_dxf_path) if args.baseline_dxf_path else None
+    src_dxf, revision_meta = _acceptance_source(sandbox, args)
+    scope = _acceptance_scope(sandbox, args, revision_meta)
     ledger_p = sandbox.resolve_readable_file(args.comment_ledger_path) if args.comment_ledger_path else None
     ctb_p: str | Path | None = None
     if args.ctb_path:
@@ -3483,14 +3523,13 @@ def _handle_run_acceptance(
     report = run_unified_acceptance(
         src_dxf,
         tier=args.tier,
-        baseline_dxf=base_dxf,
-        authorized_handles=args.authorized_handles,
-        authorized_region_box=args.authorized_box,
+        **scope,
         comment_ledger=ledger_p,
         drawing_set_manifest=manifest,
         prior_acceptance_report=prior,
         supersede_stale_acceptance=args.supersede_stale_acceptance,
         editability_rules=rules_p,
+        quality_rules=quality_p,
         plot_layouts=args.plot_layouts,
         run_native_delivery=run_native,
         driver_preference=args.driver_preference,
@@ -3510,78 +3549,7 @@ def _handle_run_acceptance(
     return payload, None, report.get("status") == "failed"
 
 
-def validate_catia_step_options(
-    model: Path, action: str, *, companion_step_path: str | Path | None = None,
-    reference_step_path: str | Path | None = None, boolean_requested: bool = False,
-    include_planar_fills: bool = False,
-    component_paths: Sequence[str | Path] = (), assembly_stl_mm_path: str | Path | None = None,
-    part_stl_mm_paths: Sequence[str | Path] = (),
-) -> None:
-    if include_planar_fills and (model.suffix.lower() != ".catpart" or action != "convert_step"
-                                 or reference_step_path is not None or companion_step_path is not None or boolean_requested):
-        raise ValueError("include_planar_fills (--include-planar-fills) requires native CATPart convert_step alone.")
-    if reference_step_path is not None and companion_step_path is not None:
-        raise ValueError("reference_step_path (--reference-step) and companion_step_path (--companion-step) are mutually exclusive.")
-    product = model.suffix.lower() == ".catproduct"
-    if action == "inspect_catpart":
-        if (model.suffix.lower() != ".catpart" or boolean_requested or component_paths or part_stl_mm_paths
-                or assembly_stl_mm_path is not None or companion_step_path is not None or reference_step_path is not None):
-            raise ValueError("inspect_catpart requires only the native CATPart, without boolean or additional model inputs.")
-        return
-    if product and action == "read_xcaf_bom" and boolean_requested:
-        raise ValueError("CATProduct read_xcaf_bom cannot use boolean operations or tool_step_path.")
-    if (component_paths or assembly_stl_mm_path is not None or part_stl_mm_paths
-            or (product and action == "convert_step")):
-        if not product or action not in {"read_xcaf_bom", "convert_step"}:
-            raise ValueError("Assembly components and STL inputs require CATProduct read_xcaf_bom or convert_step.")
-        if boolean_requested or companion_step_path is not None or reference_step_path is not None:
-            raise ValueError("CATProduct assembly checks cannot use boolean, companion_step_path or reference_step_path.")
-        if len(component_paths) > 256 or len(part_stl_mm_paths) > 256:
-            raise ValueError("component_paths and part_stl_mm_paths each allow at most 256 files.")
-        if (assembly_stl_mm_path is not None) != bool(part_stl_mm_paths):
-            raise ValueError("Provide assembly_stl_mm_path and part_stl_mm_paths together.")
-        if action == "convert_step" and (not component_paths or not part_stl_mm_paths):
-            raise ValueError("CATProduct convert_step requires CATPart component_paths, assembly_stl_mm_path and part_stl_mm_paths.")
-        if any(Path(item).suffix.lower() != ".catpart" for item in component_paths):
-            raise ValueError("Each component_paths entry must be a .CATPart file.")
-        if assembly_stl_mm_path is not None and (Path(assembly_stl_mm_path).suffix.lower() != ".stl"
-                or any(Path(item).suffix.lower() != ".stl" for item in part_stl_mm_paths)):
-            raise ValueError("Assembly and part STL inputs must be .stl files in millimetres.")
-        return
-    if reference_step_path is not None or action == "convert_step":
-        option = "reference_step_path (--reference-step)" if reference_step_path is not None else "convert_step"
-        if action not in {"project_hlr", "project_analytic_hlr", "convert_step"}:
-            raise ValueError(f"{option} is not supported for {action}.")
-        if model.suffix.lower() != ".catpart":
-            raise ValueError(f"{option} requires a native CATPart primary model.")
-        if boolean_requested:
-            raise ValueError(f"{option} cannot be used with a boolean operation or tool_step_path.")
-        if reference_step_path is not None and Path(reference_step_path).suffix.lower() not in {".step", ".stp"}:
-            raise ValueError("reference_step_path must be a STEP/STP file (.step or .stp).")
-    if companion_step_path is None:
-        return
-    if action != "project_hlr":
-        raise ValueError("companion_step_path (--companion-step) is only supported by project_hlr (project-hlr).")
-    if boolean_requested:
-        raise ValueError("companion_step_path cannot be used with a boolean operation or tool_step_path.")
-    if model.suffix.lower() not in {".catpart", ".catproduct"}:
-        raise ValueError("companion_step_path requires a CATPart or CATProduct primary model.")
-    if Path(companion_step_path).suffix.lower() not in {".step", ".stp"}:
-        raise ValueError("companion_step_path must be a STEP/STP file (.step or .stp).")
-
-
-def resolve_catia_assembly_options(
-    component_paths: Sequence[str | Path], assembly_stl_mm_path: str | Path | None,
-    part_stl_mm_paths: Sequence[str | Path], resolve_file: Callable[[str | Path], Path],
-) -> dict[str, Any]:
-    """Resolve only explicit inputs, using the caller's existing read policy."""
-    if not component_paths and assembly_stl_mm_path is None and not part_stl_mm_paths:
-        return {}
-    return {
-        "component_paths": [resolve_file(p) for p in component_paths],
-        "assembly_stl_mm_path": resolve_file(assembly_stl_mm_path) if assembly_stl_mm_path is not None else None,
-        "part_stl_mm_paths": [resolve_file(p) for p in part_stl_mm_paths],
-    }
+CATPART_REVIEW_TASK_PREFIX = "catfills"
 
 
 def _handle_project_external_3d(
@@ -3595,6 +3563,8 @@ def _handle_project_external_3d(
         component_paths=args.component_paths, assembly_stl_mm_path=args.assembly_stl_mm_path,
         part_stl_mm_paths=args.part_stl_mm_paths,
         boolean_requested=args.tool_step_path is not None or "boolean_op" in args.model_fields_set,
+        section_mode=args.section_mode, y_plane=args.y_plane, views=args.views,
+        review_shaft_diameter=args.review_shaft_diameter,
     )
     source_options = resolve_catia_assembly_options(
         args.component_paths, args.assembly_stl_mm_path, args.part_stl_mm_paths, sandbox.resolve_readable_file,
@@ -3623,9 +3593,24 @@ def _handle_project_external_3d(
 
     if sandbox.read_only:
         raise MCPSandboxError("3D projection or conversion is disabled in READ_ONLY mode")
-    task_id, task_dir = sandbox.allocate_task_dir("proj3d")
+    split_review = args.action == "review_solid_and_fills"
+    task_id, task_dir = sandbox.allocate_task_dir(CATPART_REVIEW_TASK_PREFIX if split_review else "proj3d")
     out_dir = task_dir / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if split_review:
+        from cad_skill_core.modeling3d.catia_review import review_solid_and_fills
+
+        review = review_solid_and_fills(
+            src_model, out_dir, project_name=args.project_name, drawing_number=args.drawing_number,
+            sheet_size=args.sheet_size, scale=args.scale,
+        )
+        bundle = review_bundle_artifact(
+            review, out_dir, resolve_artifact=lambda name: sandbox.resolve_task_artifact(task_id, name),
+        )
+        payload = {**review, "task_id": task_id, "domain": "project_3d", "action": args.action,
+                   "output_bundle_path": bundle["path"], "artifacts": [bundle]}
+        sandbox.write_task_metadata(task_id, payload)
+        return payload, None, False
     if args.action == "convert_step":
         if src_model.suffix.lower() == ".catproduct":
             from cad_skill_core.modeling3d.catia_assembly import convert_catia_assembly_to_step
@@ -3691,6 +3676,8 @@ def _handle_project_external_3d(
 
     from cad_skill_core.modeling3d.hlr_projector import project_external_3d_file_to_2d
 
+    if args.review_shaft_diameter:
+        source_options["review_shaft_diameter"] = True
     proj = project_external_3d_file_to_2d(
         active_model,
         out_dir,
@@ -5445,7 +5432,7 @@ TOOLS: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         "cad_project_external_3d",
-        "Project DXF views, inspect CATPart or BOM, or convert CATIA to STEP for review. CATProduct conversion needs CATPart components and assembly and part STLs in mm.",
+        "Project DXF, inspect CATPart/BOM, review one CATPart as ZIP, or convert CATIA to STEP. CATProduct needs components and assembly and part STLs in mm.",
         ProjectExternal3DArgs,
         _handle_project_external_3d,
         title="Project External 3D Solid to 2D HLR Views",
@@ -5840,7 +5827,8 @@ def _format_tool_entry(tool: ToolDefinition) -> dict[str, Any]:
             entry["_meta"] = tool.meta
         _FORMATTED_TOOL_CACHE[tool.name] = entry
         cached = entry
-    return dict(cached)
+    # Callers can annotate a nested schema without mutating the shared catalog.
+    return deepcopy(cached)
 
 
 def _summarize_scene_view(scene_obj: Mapping[str, Any]) -> dict[str, Any]:
@@ -5927,6 +5915,24 @@ def list_mcp_tools(*, sandbox: MCPWorkspaceSandbox | None = None) -> list[dict[s
     return [_format_tool_entry(tool) for tool in selected]
 
 
+# Local search vocabulary only. Keep aliases out of tool descriptions and
+# schemas, and score their English equivalents against the authorized pool.
+_TOOL_SEARCH_ZH = {
+    "核心": "core", "诊断": "doctor", "环境诊断": "doctor", "驱动": "drivers",
+    "暖通空调": "hvac", "暖通": "hvac", "供暖": "hvac", "采暖": "hvac", "天正": "tianzheng",
+    "机械": "mechanical", "公差": "tolerance", "三维": "3d", "二维": "2d", "投影": "project",
+    "土木": "civil", "土建": "civil", "桥梁": "bridge", "路面": "pavement",
+    "电气": "electrical", "一次接线": "sld", "单线图": "sld",
+    "环境工程": "wwtp", "环境": "wwtp", "污水处理": "wwtp", "污水": "wwtp",
+    "修订": "revision", "改图": "revise", "红线": "redline", "差异": "diff",
+    "标准": "standard", "规范": "standard", "企业": "enterprise",
+    "清单": "inventory", "盘点": "inventory", "生成": "generate", "出图": "generate",
+    "审图": "audit", "审查": "audit", "审核": "audit", "验收": "acceptance",
+}
+_TOOL_SEARCH_ZH_RE = re.compile("|".join(sorted(_TOOL_SEARCH_ZH, key=len, reverse=True)))
+_TOOL_SEARCH_EN = {"environmental": "wwtp", "standards": "standard"}
+
+
 def search_mcp_tools(query: str = "", *, sandbox: MCPWorkspaceSandbox | None = None) -> list[dict[str, Any]]:
     """Search the tool catalog by keyword/domain while strictly respecting ``domains``, ``allowed_tools``, and ``read_only``."""
     q = (query or "").strip().lower()
@@ -5941,11 +5947,22 @@ def search_mcp_tools(query: str = "", *, sandbox: MCPWorkspaceSandbox | None = N
             pool = [t for t in pool if t.name in READ_ONLY_SAFE_TOOLS]
     if not q:
         return [_format_tool_entry(t) for t in pool]
-    tokens = [tok for tok in q.replace("-", " ").replace("_", " ").split() if tok]
+    # Never fall back to matching the common "cad" prefix for a restricted
+    # or unknown qualified name. Compact mode restricts listing, not search.
+    name = q.replace("-", "_")
+    if re.fullmatch(r"cad_[a-z0-9_]+", name):
+        return [_format_tool_entry(t) for t in pool if t.name == name]
+    q = _TOOL_SEARCH_ZH_RE.sub(lambda m: f" {_TOOL_SEARCH_ZH[m[0]]} ", q)
+    tokens = [_TOOL_SEARCH_EN.get(tok, tok) for tok in q.replace("-", " ").replace("_", " ").split()]
     scored: list[tuple[int, ToolDefinition]] = []
     for t in pool:
         hay = f"{t.name} {t.description}".lower()
-        hits = sum(3 if tok in t.name.lower() else (1 if tok in hay else 0) for tok in tokens)
+        hits = 0
+        for tok in tokens:
+            if tok == "core":  # Avoid substring matches on "score".
+                hits += 3 if t.name in DOMAIN_TOOL_GROUPS["core"] else 0
+            else:
+                hits += 3 if tok in t.name.lower() else (1 if tok in hay else 0)
         if hits > 0:
             scored.append((hits, t))
     scored.sort(key=lambda item: -item[0])

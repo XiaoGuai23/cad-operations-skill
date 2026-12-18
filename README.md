@@ -440,6 +440,8 @@ python examples/public-regressions/build_and_verify_cases.py --verify-only
 
 The default wheel uses Python and requires no compiler. To build both native kernels from the source tree or source distribution, install the Python development headers and a C++17 compiler (MSVC Build Tools on Windows). Run `CAD_SKILL_BUILD_SLD=1 python -m pip install --no-cache-dir .` on macOS or Linux. In PowerShell, set `$env:CAD_SKILL_BUILD_SLD = "1"`, run `python -m pip install --no-cache-dir .`, then run `Remove-Item Env:CAD_SKILL_BUILD_SLD`. Both the repository root and `runtime/cad-2d-skill` support this option. An explicitly requested native build fails if either kernel cannot compile.
 
+For performance comparisons, record which kernels the running process actually loaded. The local 1,500-feeder cold-audit target is 65 ms. The portable Python path can return the same audit result and still exceed that time. Run the comparison outside a checkout containing previously compiled modules, with the two audit caches cleared between measurements. The optional kernels accelerate electrical drawings only. Neither build needs a desktop CAD session to generate drawings.
+
 ### Launch Local Studio
 
 ```bash
@@ -489,6 +491,10 @@ cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --js
 cad-skill project-3d part.CATPart --action inspect-catpart --json
 cad-skill project-3d frame.CATProduct --action read-xcaf-bom --json
 cad-skill project-3d part.step --section half --out output/part-review --json
+# Optional stepped shaft diameter for review only. Check dimension_metadata.shaft_review.
+cad-skill project-3d shaft.CATPart --review-shaft-diameter --out output/shaft-review --json
+# One solid plus separate planar faces. The review ZIP keeps both STEP files. The DXF covers the solid only.
+cad-skill project-3d part.CATPart --action review-solid-and-fills --out output/split-review --json
 
 # 3) Substation SLD, road pavement, WWTP, 3x30m bridge & Tianzheng/HVAC (CWD-independent cad-skill CLI)
 cad-skill generate-sld --spec examples/electrical_sld_spec.json --out output/sld --stem demo_sld --json
@@ -506,6 +512,20 @@ cad-skill acceptance output/sld/demo_sld.dxf --tier delivery --delivery-dir outp
 </details>
 
 ---
+
+### Check an order and review a revision
+
+Use a [project quality file](references/unified-acceptance-and-delivery.md#项目图纸质量规则) to check dimensions, layer contents, title fields and layout. The [sample](examples/drawing-quality.json) targets the public plate example. Set the tolerances and layer names for your own order. For delivery, use a separate editability file to check the reopened DWG.
+
+```text
+cad-skill acceptance part.dxf --quality-rules order.json --fail-on-pending --json
+cad-skill vector-diff before.dxf after.dxf --include-registration --json
+cad-skill review before.dxf after.dxf --out review-001 --pdf --json
+```
+
+The [comparison PDF](references/revision-tools-api.md#双栏差异复核图) gives each change a number and shows the original coordinates side by side. Registration is advisory. Keep the pre-edit authorization and review any unresolved differences before delivery.
+
+For a Chinese flange order, both “4 个直径 12 mm 的均布通孔” and “均布 4 个直径 12 mm 的通孔” specify four 12 mm through holes. Supply the pitch circle, bore, outside diameter and thickness separately. Resolve conflicting counts or diameters, unsupported hole groups and first-hole orientations before drawing. A candidate preview can still have outstanding questions. Check the compilation status before publishing it.
 
 ## Architecture Overview
 

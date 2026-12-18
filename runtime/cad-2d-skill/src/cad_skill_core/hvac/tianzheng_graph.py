@@ -2939,7 +2939,7 @@ def _planarize_axis_grid(
     text_labels: Sequence[tuple[float, float, str, str]],
     min_room_area_m2: float,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[int]] | None:
-    """Heal and split a complete orthogonal subdivision without spatial searches.
+    """Recognize isolated parallel runs or a complete orthogonal subdivision.
 
     Verify full coverage of *every* row and column. At each break the adjacent
     intervals must be the only possible mates, and the join must be clear of
@@ -2956,6 +2956,29 @@ def _planarize_axis_grid(
             cols.setdefault(x1, []).append((y1, y2, idx))
         else:
             return None
+    if bool(rows) != bool(cols) and not opening_pts and 0.0 <= wall_gap_heal_mm < math.inf:
+        # With no columns or openings, parallel runs can only join across
+        # collinear gaps or end caps. Bound both, plus the 120 mm transverse
+        # tolerance (also larger than the split and weld tolerances).
+        lanes = rows or cols
+        offsets = sorted(lanes)
+        if any(not math.isfinite(s) for s in offsets) or any(b - a <= 120.0 for a, b in zip(offsets, offsets[1:])):
+            return None
+        reach = max(25.0, 1.5 * wall_gap_heal_mm)
+        for w in raw_walls:
+            half = w["half_thickness_mm"]
+            if not math.isfinite(half):
+                return None
+            reach = max(reach, 1.35 * (2.0 * half))
+        for intervals in lanes.values():
+            previous_end = -math.inf
+            for start, end, _ in sorted(intervals):
+                if not math.isfinite(end - start) or start + (end - start) != end or start - previous_end <= reach:
+                    return None
+                previous_end = end
+        # Every edge is isolated and would be pruned as a spur.
+        return [w.copy() for w in raw_walls], [], set()
+
     if len(rows) < 2 or len(cols) < 2 or wall_gap_heal_mm < 0.0:
         return None
     xs, ys = sorted(cols), sorted(rows)

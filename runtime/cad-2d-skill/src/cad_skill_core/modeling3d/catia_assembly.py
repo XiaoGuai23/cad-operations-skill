@@ -23,7 +23,7 @@ from .catia_product import _part_document_id, _product_strings, inspect_catia_pr
 from .catia_stl import UnpairedSTLEdges
 
 
-def _component(path: Path) -> dict[str, Any]:
+def _component(path: Path, *, display=None) -> dict[str, Any]:
     if path.suffix.lower() != ".catpart":
         raise ValueError("Only individual .CATPart files are accepted as components")
     _validate_part(path)
@@ -35,10 +35,13 @@ def _component(path: Path) -> dict[str, Any]:
         name = _product_strings(data)[1][0]
     except ValueError:
         name = None
-    return {
+    part = {
         "file": path.name, "part_name": name, "source_sha256": hashlib.sha256(data).hexdigest(),
         "document_id": _part_document_id(data),
     }
+    if display is not None:
+        display.observe(part, data)
+    return part
 
 
 def _explicit_files(paths: Sequence[Path | str]) -> list[Path]:
@@ -47,11 +50,11 @@ def _explicit_files(paths: Sequence[Path | str]) -> list[Path]:
     return [Path(value).expanduser().resolve(strict=True) for value in paths]
 
 
-def _match_documents(report: dict, paths: list[Path]) -> dict[str, Any]:
+def _match_documents(report: dict, paths: list[Path], *, display=None) -> dict[str, Any]:
     parts = []
     by_id = {}
     for index, path in enumerate(paths):
-        part = _component(path)
+        part = _component(path, display=display)
         key = part["document_id"]
         if key:
             if key in by_id:
@@ -91,8 +94,13 @@ def inspect_catia_assembly(
         raise ValueError("装配位置核对需要同时提供总装 STL 和每种零件的 STL，并确认单位为毫米。")
     source = Path(path).expanduser().resolve(strict=True)
     report = inspect_catia_product(source)
+    display = None
     if component_paths:
-        check = _match_documents(report, _explicit_files(component_paths))
+        if assembly_stl_mm_path is not None:
+            from .catia_identity_display import IdentityDisplay
+
+            display = IdentityDisplay.for_product(report)
+        check = _match_documents(report, _explicit_files(component_paths), display=display)
         report["component_check"] = check
         report["resolved_reference_count"] = check["matched_document_count"]
         report["limitations"].append("Only explicitly supplied CATPart files were compared. Design revisions remain unverified.")
@@ -108,6 +116,7 @@ def inspect_catia_assembly(
         try:
             check = crosscheck_catia_placements(
                 source, assembly_stl, part_stls, units="mm", document_labels=labels,
+                _identity_display=display if labels else None,
             )
         except ValueError as exc:
             # Preserve independently established document links when the
@@ -215,6 +224,8 @@ def _checked_occurrences(report: dict) -> list[dict]:
         if "local_trim_check" in pose:
             rows[-1]["assembly_trim_check"] = pose["assembly_trim_check"]
             rows[-1]["native_placed_trim_check"] = pose["native_placed_trim_check"]
+        if pose["evidence"] == "stl_identity_only" and "display_mesh_check" in pose:
+            rows[-1]["display_mesh_check"] = pose["display_mesh_check"]
     return rows
 
 

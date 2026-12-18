@@ -23,8 +23,52 @@ CLI、MCP、HTTP API 与 Studio 使用 `run_unified_acceptance` 的统一报告�
 | `dimension_provenance_and_assumptions` | 尺寸来源三分类溯源（`user_specified` / `derived` / `system_assumed`）与 DXF 特征/BOM 数量回读核验；若存在未确认的装配配合默认尺寸（`schematic_only`），自动标记 `pending_confirmation` | 绑定 `drawing-spec.json` 时必选 | 绑定 `drawing-spec.json` 时必选 |
 | `project_editability` | 按项目规则检查已交付 DWG 的图层状态、对象数量和类型、边界关联及视口 | 不接受项目规则 | 指定规则时必选 |
 | `visual_containment_gate` | 检查图框、标题栏、文字和符号冲突，可产生红线定位图 | 可选 | 可选 |
+| `drawing_quality` | 按项目文件复核标注、文字、图层、边界、轮廓与交付要求 | 指定规则时必选 | 指定规则时必选 |
+
+修改后验收会对照原图和目标两个版本。模型空间和图纸空间均检查尺寸的显示块及其箭头。轻量比较可从绑定两个版本的新版修订报告中读取事前计划，空的 `authorized_handles` 表示未授权改动原图元。旧报告只有在版本匹配时才可作历史对照。正式交付时请独立提供授权范围。框选区域与已绑定的事前计划同时存在时，修改须同时满足两者。
+
+同时传入原图元名单和框选范围时，两者都有效，即使不附修订报告也会检查。对象编号应按列表传递，选区应包含四个有限坐标。请把验收报告放在能覆盖相关交付件的项目目录内。例如图纸在 `sheet/`、交付证据在 `products/` 时，可把报告放在两者共同的项目目录。另存到无关目录后，复查可能因 `delivery_evidence:unsafe_path` 而无法确认交付记录。
 
 几何核验的 `evidence.legacy_audit_status` 和 `evidence.legacy_issue_counts` 分别记录旧图审计状态与各类问题数量。DXF 结构审计无错误时，仍可能有未声明单位、空白文字或端点间隙。发现 `UNITLESS_DRAWING` 时，先确认图纸单位和导入比例。发现 `OPEN_CONTOUR_GAP` 时，按用途检查轮廓。接线图可用 `cad-skill audit-sld <图纸.dxf> --json` 对照设备和母线连接，保留开关符号的设计断口。切割轮廓须逐处确认闭合。报告会保留原有提示，程序不会自动吸附这些端点。
+
+### 项目图纸质量规则
+
+在轻量检查和正式交付前，都可以用 `--quality-rules` 指定项目质量文件。未提供时保留既有验收条件。项目文件只增加约束，不能放宽原检查。规则须有 `"schema": "cad-drawing-quality/v1"` 和至少一项检查。遇到未知字段、重复 JSON 键、非有限值或无效边框时，先修正规则再运行。
+
+[示例规则](../examples/drawing-quality.json)对应公开板件的 DIM 和 OUTLINE 层。进入项目根目录，使用已安装的命令行工具执行以下两次检查。给每份报告选用新文件名。
+
+```text
+cad-skill acceptance examples/public-regressions/case-01-fake-dim-wrong-geometry/inputs/fixed-mm.dxf --quality-rules examples/drawing-quality.json --out check-fixed.json --fail-on-pending --json
+cad-skill acceptance examples/public-regressions/case-01-fake-dim-wrong-geometry/inputs/faulty_plate.dxf --quality-rules examples/drawing-quality.json --out check-faulty.json --fail-on-pending --json
+```
+
+第一份的两个标注有几何依据，`drawing_quality` 应通过。第二份有一处标注 100 而实测为 85，可按句柄定位。该目录同时含有故意设置配合错误的 `drawing-set.json`。直接运行这两条命令时，跨图检查会使两份总报告都失败。要单独演示单图验收，可把两份示例 DXF 复制到全新空目录，保留原示例及清单，再对副本运行检查。正式项目保留实际关联清单。
+
+示例中的绝对偏差 0.01 mm 仅适用于该演示。采用其他订单前，请根据项目要求调整以下内容。
+
+尺寸先按图形单位换算，再按每个标注的 `DIMLFAC` 复核。项目绝对偏差同时约束图上几何和换算后的毫米读数。以毫米图为例，50 mm 的图上线段按 1∶2 标为 100 mm，绝对偏差 0.01 mm、相对偏差 0 时，显示 100.015 mm 会失败。记录中的 `absolute_tolerance_drawing` 和 `absolute_tolerance_display` 分别保留两种限值。自动标注按尺寸样式核对显示舍入。明确的直径与半径混淆、孔数或公差冲突会在报告中指出，缺少可核对的可见文字时保留待确认。
+
+复用报告前，检查图纸摘要、绑定文件和图纸哈希核验记录。三者指向不同版本时重新验收。不能只替换报告里的图名或摘要。
+
+| 要检查的内容 | 规则与证据 |
+| --- | --- |
+| 原生尺寸 | 用 `dimensions.absolute_mm` 和 `dimensions.relative` 同时指定绝对、相对容差，用 `minimum_count` 设置模型空间最少尺寸数。结合原文、可见标注块、比例、定义点和实际几何复核。单位不明、几何无法唯一关联时保留待确认。 |
+| 文字、图签 | `reject_damaged_text` 检查损坏文本。`require_glyph_coverage` 另查可解析字体的字形，缺少可用字库证据时留待复核。`required_title_fields` 可指定 `label`、`value`、`layout` 和 `layer`。图号空白、占位值、隐藏字段不能满足要求。 |
+| 图面 | 用 `visual_gate` 检查重叠等图面问题。指定 `model_inner_border_mm` 或 `model_titleblock_zone_mm` 会同时启用图面检查。范围是模型空间的毫米坐标 `[xmin, ymin, xmax, ymax]`。图签字段按定位点核对，另看文字边界和打印预览。 |
+| 图层、视口和轮廓 | `require_declared_layers` 和 `reject_duplicate_handles` 检查图层声明和重复句柄。`layers`、`viewports` 使用下节同名选择条件检查源 DXF。只将有约束的模型图层列入 `reject_duplicates_on`、`reject_gaps_on`。后者复用旧图审计的近端点间隙检测。切割前仍需确认完整轮廓和净面积，保留接线符号的设计断口。 |
+| 交付 | `pdf_page_count` 比对已经验证并绑定的 PDF 页数。缺少正式交付证据时保留待确认。另用 `--editability-rules` 指定 DWG 回读要求。 |
+
+同时请求自动图面检查（含输出红线）并指定项目边界时，系统分别核对自动识别的图框和项目范围。在 `checks_by_id` 下查看 `visual_containment_gate` 与 `project_visual_containment_gate`。任一检查失败都会阻止交付。红线文件只标记首先发现问题的那组范围，另一组的坐标和冲突见报告。未识别到图框时，自动检查不能证明图元均在框内。
+
+`reject_duplicates_on` 还可识别同层整条重合的圆弧、椭圆和普通二维多段线，包括闭合轮廓换起点和反向绘制。遇到样条、块参照等尚不能可靠判定的对象，查看 `unverified_duplicate_geometry` 中的句柄。局部重合、不同分段和等效曲线需要进一步复核。修订前后还会比较布局中标注显示块及嵌套引用的变化，布局上的真实长度仍需结合视口比例单独复查。
+
+检查同心圆标注时，按完整直径计算偏差。两个引出端各偏 0.008 mm 可能造成直径偏差 0.016 mm。隐藏、冻结、不打印或完全透明的圆和圆弧不能作为可见孔数与直径的依据。即使缺口仅出现在内部图块中，也要看父级图块的可见性。
+
+项目规定的最小尺寸数独立生效。圆轴可能用一个直径替代两个相同的径向跨度。若只有外径和总长，不能据此推断台阶长度、槽深、横孔、配合或公差已经核对。请按零件图要求补齐有依据的特征尺寸，避免重复标数来满足条数。
+
+MCP 的 `cad_run_acceptance` 和 HTTP 的 `POST /api/v1/tasks/acceptance` 接收授权目录内的 `quality_rules_path`。在 `checks_by_id.drawing_quality.evidence` 查看实际采用的规则、源图与规则文件的 SHA-256、测量值、`findings` 和 `pending`。普通 HTTP 请求兼容已有的评分入口。若白名单只允许验收，则直接走验收入口。显式请求图面检查或红线输出需要验收权限。只读模式下可通过评分入口做轻量复核。
+
+使用 `cad_score_drawing` 或 `POST /api/v1/tasks/score` 时同时传入 `include_unified_acceptance=true`。从 `unified_acceptance.status` 读取验收结论，证据位于 `unified_acceptance.checks_by_id.drawing_quality.evidence`。顶层 `status=scored` 表示评分已完成。换版后重新验收。批量任务可用 `--fail-on-pending` 阻止证据不足的图纸进入交付。
 
 ### 按项目验收可编辑对象
 

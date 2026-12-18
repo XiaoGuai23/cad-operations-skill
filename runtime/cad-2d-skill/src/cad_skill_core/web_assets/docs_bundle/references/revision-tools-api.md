@@ -11,6 +11,37 @@
 
 ## 使用入口
 
+### 两版比图与修订验收
+
+先保留原件，使用 `cad-skill vector-diff before.dxf after.dxf --json` 或 `cad_vector_diff` 读取两份 DXF。HTTP 入口是 `POST /api/v1/tasks/vector-diff`，参数为 `before_dxf_path`、`after_dxf_path` 和可选的 `tolerance`（默认 0.0001，图纸坐标单位，须大于 0 且不超过 1）。结果中的原始增删改和句柄供追溯，`geometry_comparison` 另列原坐标下的几何、文字、尺寸、图层与布局差异。换号候选、重叠对象和不支持的图元须人工复核。
+
+若两版整体移动，可另加 `--include-registration` 或 `include_registration=true`。在 `registration_evidence` 查看平移、旋转、比例、地标和剩余差异。限单位一致的小型平面图，每份不超过 2 MiB，模型空间最多 64 个对象。保留原图和原始差异，配准结果仅供复核，不扩大改图范围。
+
+- 句柄集合稳定时，至少需要 4 个分布充分的地标，支持等比缩放。检查完整地标和拟合后保留的地标，遇到对称歧义时停止估计。
+- 两版对象全部换号且发生整体平移或旋转时，`rigid_geometry_candidates` 可提供 `handle_pairs` 供人工核对。要求对象数量相等，至少有 6 个可比的圆心、弧心或直线中点，距离关系足以唯一对应。除一处圆心小幅移动或半径改变外，其余模型对象均需与变换后的原图对应。保留严格比图中整批新增和删除的记录。
+- 部分换号、增删数量不等、对应不唯一或资料不全时，变换估计为 `pending_confirmation`。仅换号且几何未变时，直接查看 `geometry_comparison.reidentified` 的原坐标匹配候选。
+
+用 `cad_inventory_dxf` 筛选时，区域命中表示候选包围框相交。例如圆心附近的小窗口仍可能命中空心圆。弧段、样条、文字或嵌套块请再按几何复核。复杂多行文字、未解析外参等边界不确定的对象保留为候选，查看 `region_review` 的数量和示例句柄。候选不授予改图权限。
+
+同一工作区重复读取已授权的文件时，分页与区域查询可以复用一份最多 32 MiB 的只读清单。每次重新检查文件访问范围和内容，原文件、单位或检查限额有变化时会重新核对。外参、缺块或清单超限时不保留索引。换版后重新选取句柄。
+
+修订预演返回当次基线的 `baseline_sha256`。回放前核对版本，若同时传入 `expected_sha256`，两者都须与原图相符。预选列表约束对象选择，`authorized_handles` 和 `planned_additions` 列出计划内原对象与新增对象的类型、图层和数量。同步尺寸、填充等关联变化须在执行前纳入计划。检查 `unresolved_layer_linetypes`，旧图若引用缺失的线型定义，需要另行确认显示效果。
+
+使用结构化修订 `cad_apply_revision_ir` 或 `POST /api/v1/tasks/revise-ir` 时，回放须传回完整的预演 `ir`，包括可选的 `replay_context`。它记录框选、候选顺序、已解析的目标句柄与孔心。执行时会在基线上重新解析，选区或孔心不一致、指定参考孔已删除时停止。旧预演若未保存选区，请携带原选区和候选重新预演。
+
+传统 `cad-skill revise --dry-run` 和 `cad_revise_dxf` 使用基于 JSON 文件的修订计划。`cad_revise_dxf` 的预演记录位于 `revision_result`，请核对其中的 `baseline_sha256` 和 `authorized_handles`，继续沿用原计划格式。
+
+结构化修订和自然语言修订使用新输出路径。红线流程逐步重读，失败步骤保留复核记录。已有同名终稿时选择另一个输出位置。使用修订任务的 `task_id` 调用 `cad_run_acceptance` 或统一评分会核对原图、修订副本和记录的范围。传入更窄授权可再限制允许的变更。验收时不要用实际差异填充授权清单。
+
+### 双栏差异复核图
+
+用 `cad-skill review before.dxf after.dxf --out review-001 --pdf --json` 生成一份审图副本。输出目录须为新目录。可以重复使用 `--box xmin ymin xmax ymax` 指定最多 30 个窗口。MCP 使用 `cad_preview_and_diff` 并传入 `dxf_path`、`after_dxf_path` 和 `pdf=true`，HTTP 对应 `POST /api/v1/tasks/diff`。多窗口使用 `regions`，顺序与提交时一致。
+
+- 每个窗口左右两侧使用原图坐标和相同比例。`comparison.pdf` 列出编号、句柄、图层、旧新值和页码。跨窗口移动时，按页码查看对应位置。`before.pdf` 和 `after.pdf` 保留未加框的局部图。没有模型空间窗口时只输出复核摘要。
+- 若有换号候选，可在 PDF 的对应表核对新旧句柄，点击带链接的页码定位两侧对象。JSON 中的 `review_pdf.candidate_pairs` 保存候选配对。配对不能代替改图授权，仍须复核原始增删记录。
+- `review-report.json` 记录原件摘要、窗口范围、图元清单、结构差异及 PDF 哈希。PDF 模式会附上独立的变换估计。变换只用于解释整体移动，红框及原始比较仍在各自的原坐标。已截断、不能唯一匹配、图纸空间变化或未覆盖对象请回原图复核。
+- 复核图供人工审阅，不应作为改图指令或交付合格证明。图纸单位不一致时，先确认换算关系。缺少字形证据时核对 `--font-map` 与使用的字库。未指定 `--pdf` 时仍输出原有 HTML、PNG 和 JSON。
+
 ### 旧版 R12 图纸的局部修订
 
 - 先用 `inventory` 读取基准。AC1009 文件可能不保存句柄，读取器会临时分配。修订副本会启用 `$HANDLING` 并写入这些句柄。换了底图须重新盘点、核对单位和授权范围。单位为 `unitless` 时不推断毫米比例。

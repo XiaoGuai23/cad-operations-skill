@@ -440,6 +440,8 @@ python examples/public-regressions/build_and_verify_cases.py --verify-only
 
 默认安装纯 Python 版本，无需编译器。若要从源码或源码发行包编译两个加速模块，请先安装 Python 开发头文件和 C++17 编译器（Windows 可用 MSVC Build Tools）。macOS 或 Linux 下运行 `CAD_SKILL_BUILD_SLD=1 python -m pip install --no-cache-dir .`。在 PowerShell 中先设置 `$env:CAD_SKILL_BUILD_SLD = "1"`，运行 `python -m pip install --no-cache-dir .`，再执行 `Remove-Item Env:CAD_SKILL_BUILD_SLD`。仓库根目录与 `runtime/cad-2d-skill` 均支持此选项。明确开启后，任一模块编译失败都会让本次安装报错。
 
+做性能对照时，请核实当前进程实际加载了哪些模块。项目的 1,500 回路单线图冷审图目标为本地 65 毫秒。默认纯 Python 路径可以给出相同的审图结果，耗时可能超过该目标。请在没有残留已编译模块的独立目录测试，逐轮清空两项审图缓存。可选模块只加速电气单线图，两种构建均可离线出图，无需连接桌面 CAD。
+
 ### 启动本地 Studio
 
 ```bash
@@ -489,6 +491,10 @@ cad-skill generate-3d model3d-spec.json --out output/part3d --with-2d-sheet --js
 cad-skill project-3d part.CATPart --action inspect-catpart --json
 cad-skill project-3d frame.CATProduct --action read-xcaf-bom --json
 cad-skill project-3d part.step --section half --out output/part-review --json
+# 可选的台阶轴杆径补标，仅供审图。请核对 dimension_metadata.shaft_review。
+cad-skill project-3d shaft.CATPart --review-shaft-diameter --out output/shaft-review --json
+# 一件实体带独立平面片。审图包内保留两份 STEP，DXF 仅画实体，禁止用于加工。
+cad-skill project-3d part.CATPart --action review-solid-and-fills --out output/split-review --json
 
 # 3) 变电主接线、道路断面、污水厂高程、3×30m 桥梁图册 & 天正暖通全套出图（任意工作目录通用 cad-skill CLI）
 cad-skill generate-sld --spec examples/electrical_sld_spec.json --out output/sld --stem demo_sld --json
@@ -506,6 +512,20 @@ cad-skill acceptance output/sld/demo_sld.dxf --tier delivery --delivery-dir outp
 </details>
 
 ---
+
+### 按项目要求审图和复核改动
+
+可从[规则示例](examples/drawing-quality.json)复制一份订单配置，按图纸要求设置公差、图层、图签、显示尺寸和 PDF 页数。详见[项目图纸质量规则](references/unified-acceptance-and-delivery.md#项目图纸质量规则)。正式交付时，另用可编辑性规则检查重新读取的 DWG。
+
+```text
+cad-skill acceptance part.dxf --quality-rules order.json --fail-on-pending --json
+cad-skill vector-diff before.dxf after.dxf --include-registration --json
+cad-skill review before.dxf after.dxf --out review-001 --pdf --json
+```
+
+[双栏差异复核图](references/revision-tools-api.md#双栏差异复核图)按编号对照改动，并保留原始坐标。整体配准仅供定位。请保留改图前批准的范围，正式交付前逐项处理待确认的差异。
+
+中文法兰任务中，“4 个直径 12 mm 的均布通孔”和“均布 4 个直径 12 mm 的通孔”都表示 4 个直径 12 mm 的通孔。节圆、中心孔、外径和厚度需分别给出。遇到孔数或孔径冲突、模板不支持的孔组和首孔方位时，先确认参数。已有预览仍可能存在未解决的问题，出图前请核对需求编译状态。
 
 ## 整体架构图
 

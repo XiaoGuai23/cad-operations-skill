@@ -251,14 +251,24 @@ def normalize_colloquial_mechanical_clauses(text: str) -> str:
         r"内径 \2",
         s,
     )
-    # e.g. "一圈打6个14的眼儿" / "盘面均布6个直径14毫米沉头眼" -> "螺栓孔 6×⌀14" (strictly count >= 2, never single center hole!)
+    # Keep ranges and alternatives intact for clarification. Converting just
+    # the second count in "4 或 6 个直径 12 mm 的均布通孔" would choose a design.
     s = re.sub(
-        r"(?<!中间)(?<!中心)(?<!中央)(?:盘面|法兰面|四周|一圈|圆周|周向)(?:均匀|均布|打|开|钻)?\s*([2-9]|\d{2,})\s*(?:个|处)\s*(?:直径|⌀|Φ|φ)?\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*(?:的)?(?:沉头孔|沉头眼|通孔|螺栓孔|安装孔|眼儿|眼|圆孔|孔)",
-        r"螺栓孔 \1×⌀\2",
+        r"(?P<uncertain>(?:或者?|至少|至多|不少于|不超过|最多|约|至|到|[~～≈±≤≥/—]|(?<=\d)\s*-)\s*)?"
+        r"(?<![A-Za-z0-9.+-])(?P<count>[2-9]|[1-9]\d+)\s*(?:个|处)\s*"
+        r"(?:直径\s*(?:为|是)?\s*[⌀∅ØøΦφФф]?|[⌀∅ØøΦφФф])\s*(?P<dia>\d+(?:\.\d+)?)\s*"
+        r"(?:mm|毫米)?\s*的?\s*(?:均布|均匀分布)\s*通孔"
+        r"(?!\s*(?:[，,（(]\s*)?(?:深|攻|螺纹|盲孔|沉孔|沉头|M\s*\d))",
+        lambda m: m[0] if m["uncertain"] else f"螺栓孔 {m['count']}×⌀{m['dia']}",
         s,
+        flags=re.IGNORECASE,
     )
+    # Existing workshop phrasing includes "盘面均布六个直径14毫米沉头眼".
+    # The engineering term 沉头孔 must retain its own counterbore semantics.
     s = re.sub(
-        r"(?<!中间)(?<!中心)(?<!中央)(?:均匀|均布)\s*([2-9]|\d{2,})\s*(?:个|处)\s*(?:直径|⌀|Φ|φ)?\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*(?:的)?(?:沉头孔|沉头眼|通孔|螺栓孔|安装孔|眼儿|眼|圆孔|孔)",
+        r"(?<!中间)(?<!中心)(?<!中央)(?:(?:盘面|法兰面|四周|一圈|圆周|周向)(?:均匀|均布|打|开|钻)?|均匀|均布)"
+        r"\s*([2-9]|\d{2,})\s*(?:个|处)\s*(?:直径|⌀|Φ|φ)?\s*(\d+(?:\.\d+)?)\s*"
+        r"(?:mm|毫米)?\s*的?\s*(?:沉头眼|通孔|螺栓孔|安装孔|眼儿|眼|圆孔|孔)",
         r"螺栓孔 \1×⌀\2",
         s,
     )

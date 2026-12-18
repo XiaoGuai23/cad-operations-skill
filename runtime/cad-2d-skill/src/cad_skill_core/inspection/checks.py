@@ -20,6 +20,8 @@ from cad_skill_core.fonts.style_map import (
 from cad_skill_core.geometry.dxf_writer import GenerationResult
 from cad_skill_core.geometry.parametric import verify_orthographic_consistency
 from cad_skill_core.layout.annotations import (
+    _planar_arc_extents,
+    _projected_origins,
     allowed_annotation_pair,
     dimension_text_overlaps_unrelated_view_contour,
 )
@@ -433,6 +435,8 @@ def _semantic_issues(
                 measured_dimension.entity,
                 dimension.value,
                 owner_view.scale,
+                planned_dimension,
+                plan,
             )
         ):
             issues.append(
@@ -648,6 +652,54 @@ def _assembly_issues(
     ]
 
 
+def _projection_alignment_issues(
+    plan: LayoutPlan,
+    by_handle: dict[str, _MeasuredEntity],
+) -> list[AuditIssue]:
+    """Compare visible extents on the reopened paper, independently of the source model."""
+    # Checking the model spans cannot reveal a translated view. Use only
+    # correlated outlines, never dimensions, centerlines, labels or the frame.
+    extrema: dict[tuple[str, int], tuple[float, float, tuple[str, str]]] = {}
+    for view in plan.views:
+        if view.name not in {"front", "top", "left"}:
+            continue
+        outlines = [
+            (item.bounds, handle)
+            for handle in view.source_handles
+            if (item := by_handle.get(handle)) is not None and item.bounds is not None
+            and item.entity.dxf.layer == "OUTLINE"
+        ]
+        if not outlines:
+            continue
+        for axis in (0, 1):
+            low, low_handle = min(outlines, key=lambda x: x[0][axis])
+            high, high_handle = max(outlines, key=lambda x: x[0][axis + 2])
+            extrema[view.name, axis] = low[axis], high[axis + 2], (low_handle, high_handle)
+
+    issues = []
+    for first, second, label in (
+        (("front", 0), ("top", 0), "X"),
+        (("front", 1), ("left", 1), "Y"),
+        (("top", 1), ("left", 0), "depth"),
+    ):
+        if first not in extrema or second not in extrema:
+            continue
+        lo, hi, handles = extrema[first]
+        other_lo, other_hi, other_handles = extrema[second]
+        if label == "depth":
+            delta = abs((hi - lo) - (other_hi - other_lo))
+        else:
+            delta = max(abs(lo - other_lo), abs(hi - other_hi))
+        # Paper-space placement tolerance, independent of manufacturing tolerances.
+        if delta > 0.01 + _TOLERANCE:
+            issues.append(AuditIssue(
+                "LAYOUT_PROJECTION_ALIGNMENT", "error", "layout",
+                f"Projected views {first[0]} and {second[0]} differ along {label} by {delta:g} mm on paper",
+                (*handles, *other_handles), False,
+            ))
+    return issues
+
+
 def _layout_issues(
     spec: DrawingSpec,
     plan: LayoutPlan,
@@ -666,6 +718,10 @@ def _layout_issues(
         item.handle: item for item in measured if item.handle is not None
     }
     actual_handles = set(measured_by_handle)
+    params = spec.geometry.parameters
+    if (params.get("projected_from_3d_file") and params.get("orthographic_check", True) is not False
+            and params.get("section_mode", "none") == "none"):
+        issues.extend(_projection_alignment_issues(plan, measured_by_handle))
     protected = (
         plan.title_block_bounds,
         plan.technical_note_bounds,
@@ -1097,6 +1153,10 @@ def _annotation_entity_map(
 
 def _entity_bounds(entity: object) -> tuple[float, float, float, float] | None:
     try:
+        if entity.dxftype() == "ARC":
+            exact = _planar_arc_extents(entity)
+            if exact is not None:
+                return exact
         extents = bbox.extents([entity])
     except Exception:
         return None
@@ -1124,7 +1184,10 @@ def _entity_text(entity: object) -> str:
     return ""
 
 
-def _dimension_matches(entity: object, expected: float, view_scale: float) -> bool:
+def _dimension_matches(
+    entity: object, expected: float, view_scale: float, planned: AnnotationLayout | None = None,
+    plan: LayoutPlan | None = None,
+) -> bool:
     """Compare engineering geometry, never the editable display override.
 
     ezdxf reports the finalized sheet-space measurement. Dividing by the
@@ -1136,6 +1199,28 @@ def _dimension_matches(entity: object, expected: float, view_scale: float) -> bo
         return False
     try:
         engineering_value = float(entity.get_measurement()) / view_scale
+        if planned is not None and planned.projection_extrema:
+            # HLR publishes an envelope rounded to 0.01 mm. Confirm its
+            # nominal value first, then check the *unrounded* projected
+            # geometry with the same tolerance as other engineering values.
+            axis = 1 if planned.dim_kind == "vertical" else 0
+            points = planned.projection_extrema
+            span = points[2][axis] - points[0][axis]
+            if not isclose(round(span, 2), expected, rel_tol=0, abs_tol=1e-9):
+                return False
+            # Moving one origin perpendicular to its axis, or both together,
+            # leaves the measured length unchanged. Check both features in
+            # the final layout, including their paper plane and scale.
+            if (plan is None or entity.dimtype != 0 or entity.dxf.get("angle", 0.0) != axis * 90.0
+                    or tuple(entity.dxf.extrusion) != (0.0, 0.0, 1.0)
+                    or not isclose(entity.override().get("dimlfac", 1.0) * view_scale, 1.0,
+                                   rel_tol=0.0, abs_tol=1e-9)):
+                return False
+            actual = (entity.dxf.defpoint2, entity.dxf.defpoint3)
+            for point, origin in zip(actual, _projected_origins(planned, plan), strict=True):
+                if not point.isclose((*origin, 0.0), rel_tol=0.0, abs_tol=_TOLERANCE):
+                    return False
+            expected = span
         return isclose(
             engineering_value,
             expected,

@@ -6,6 +6,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,13 @@ _MAX_INPUT_BYTES = 32 * 1024 * 1024  # 32 MiB guard against oversized uploads
 # Per-context memo of DXF files that already passed the bomb pre-scan, keyed by file identity
 # (path, size, mtime_ns, inode, entity limit). Only active inside ``reuse_dxf_safety_scans()``.
 _DXF_SCAN_MEMO: ContextVar[set[tuple[Any, ...]] | None] = ContextVar("cad_dxf_scan_memo", default=None)
+
+# Only the inventory reader retains the inspected bytes until parsing.
+# Never pass a file buffer or a scan exemption to another tool or workspace.
+_InventorySource = dict[Path, tuple[str, bytes]]
+_INVENTORY_INPUT: ContextVar[tuple[object, _InventorySource] | None] = ContextVar(
+    "cad_inventory_input", default=None
+)
 
 
 class MCPResourceNotFoundError(LookupError):
@@ -553,11 +561,42 @@ class MCPWorkspaceSandbox:
         finally:
             _DXF_SCAN_MEMO.reset(token)
 
+    @contextmanager
+    def capture_inventory_input(self, *, paged: bool) -> Iterator[_InventorySource]:
+        """Bind a single authorized inventory to the bytes checked at resolution."""
+        captured: _InventorySource = {}
+        # An upload's existing scoped audit shares its own read-only parse.
+        # Only independent calls and paged requests need a private buffer.
+        enabled = paged or _DXF_SCAN_MEMO.get() is None
+        token = _INVENTORY_INPUT.set((self, captured) if enabled else None)
+        try:
+            yield captured
+        finally:
+            _INVENTORY_INPUT.reset(token)
+
     def _check_dxf_safety(self, resolved: Path, st: os.stat_result) -> None:
         from .security import inspect_dxf_safety_limits
 
         memo = _DXF_SCAN_MEMO.get()
-        key = (str(resolved), st.st_size, st.st_mtime_ns, st.st_ino, self.max_dxf_entities)
+        limit = self.max_dxf_entities
+        key = (str(resolved), st.st_size, st.st_mtime_ns, st.st_ino, limit)
+        scope = _INVENTORY_INPUT.get()
+        if scope is not None and scope[0] is self:
+            from cad_skill_core.dxf_safety import inspect_dxf_bytes
+
+            with resolved.open("rb") as stream:
+                data = stream.read(st.st_size + 1)
+            if len(data) != st.st_size:
+                raise MCPSandboxError(f"DXF changed during inventory query: {resolved.name}")
+            digest = sha256(data).hexdigest()
+            # A content match is valid only for the same file and limits.
+            # The ordinary metadata-only request memo cannot establish this.
+            proof = (*key, digest)
+            if getattr(self, "_inventory_scan_proof", None) != proof:
+                inspect_dxf_bytes(resolved, data, max_entities=limit)
+                self._inventory_scan_proof = proof
+            scope[1][resolved] = (digest, data)
+            return
         if memo is not None and key in memo:
             return
         inspect_dxf_safety_limits(resolved, max_entities=self.max_dxf_entities)

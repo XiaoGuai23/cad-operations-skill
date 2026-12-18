@@ -11,14 +11,15 @@ Powers the blue-dashed marquee box + floating capsule workflow ("指哪改哪"):
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from copy import deepcopy
 import inspect
-import json
 from math import atan2, cos, degrees, hypot, isclose, isfinite, pi, radians, sin
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 from typing import Any
 
@@ -28,7 +29,7 @@ from ezdxf.math import Matrix44
 
 from cad_skill_core.dxf_safety import read_dxf_private
 
-from .common import RevisionError, atomic_write_text, compare_untouched, save_revision_candidate, sha256_file, snapshot_modelspace
+from .common import RevisionError, compare_untouched, save_revision_candidate, sha256_file, snapshot_modelspace
 from .edits import _DELETE
 from .intent_compiler import (
     IntentOp,
@@ -39,9 +40,11 @@ from .intent_compiler import (
     unwrap_quoted_numbers,
 )
 from .ir_engine import (
+    _publish_new_revision,
     _render_dimension_with_arrow_fallback,
     _sanitize_dangling_dimstyle_arrows,
     _split_feature_clauses,
+    _verify_staged_scope,
     compile_nl_to_feature_ir,
     execute_revision_ir,
 )
@@ -1093,8 +1096,10 @@ def _sync_concentric_hatch_islands(
     d: ezdxf.document.Drawing,
     resized_geoms: Sequence[tuple[float, float, float]],
     new_radius: float,
+    *,
+    plan_only: bool = False,
 ) -> list[str]:
-    """Update concentric HATCH inner circular/arc island boundaries matching `(cx, cy, old_radius)`."""
+    """Find concentric island dependencies, applying the resize only during execution."""
     if not resized_geoms or new_radius <= 0:
         return []
     modified_hatches: list[str] = []
@@ -1118,7 +1123,8 @@ def _sync_concentric_hatch_islands(
                         for cx, cy, old_r in resized_geoms:
                             tol_h = max(0.08, old_r * 0.08)
                             if hypot(wcx - cx, wcy - cy) <= tol_h and abs(er - old_r) <= tol_h:
-                                edge.radius = float(new_radius)
+                                if not plan_only:
+                                    edge.radius = float(new_radius)
                                 changed_this_hatch = True
                                 break
                 # 2. Polygonal circle approximation via LineEdge loop (>= 8 edges)
@@ -1134,6 +1140,9 @@ def _sync_concentric_hatch_islands(
                             and abs(hypot(float(le.end.x) - ocx, float(le.end.y) - ocy) - old_r) <= tol_h
                             for le in edges
                         ):
+                            if plan_only:
+                                changed_this_hatch = True
+                                break
                             ratio = new_radius / old_r
                             for le in edges:
                                 le.start = (
@@ -1168,7 +1177,8 @@ def _sync_concentric_hatch_islands(
                                     )
                                     for v in verts
                                 ]
-                                path.set_vertices(new_verts, is_closed=is_closed)
+                                if not plan_only:
+                                    path.set_vertices(new_verts, is_closed=is_closed)
                                 changed_this_hatch = True
                                 break
         if changed_this_hatch:
@@ -1176,6 +1186,22 @@ def _sync_concentric_hatch_islands(
             if hh not in modified_hatches:
                 modified_hatches.append(hh)
     return modified_hatches
+
+
+def _probe_additions(
+    before: ezdxf.document.Drawing, probe: ezdxf.document.Drawing, probe_handles: Sequence[str],
+) -> list[tuple[str, str]]:
+    """Only materialized modelspace leaves survive a nested INSERT rehearsal."""
+    logged = set(probe_handles)
+    return [
+        (ent.dxftype(), ent.dxf.layer)
+        for ent in probe.modelspace()
+        if ent.dxf.handle.upper() in logged and ent.dxf.handle not in before.entitydb
+    ]
+
+
+def _callout_additions(ops: Sequence[dict[str, Any]]) -> list[tuple[str, str]]:
+    return [("DIMENSION", str(op.get("layer") or "DIM")) for op in ops if op.get("spawn_new_dim")]
 
 
 def _resolve_regression_vault(src_path: Path, explicit_vault: Path | str | None) -> Path | None:
@@ -1867,15 +1893,17 @@ def execute_nl_region_revision(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Compile and execute a natural-language marquee-box revision atomically."""
-    src_path = Path(source_dxf).expanduser().resolve(strict=True)
+    src_path = Path(source_dxf).expanduser().absolute()
     current_sha = sha256_file(src_path)
-    if expected_sha256 and expected_sha256.lower() != current_sha.lower():
+    if expected_sha256 is not None and (not isinstance(expected_sha256, str) or expected_sha256.lower() != current_sha):
         raise RevisionError(
-            f"baseline SHA-256 mismatch: expected {expected_sha256[:12]}, got {current_sha[:12]}"
+            f"baseline SHA-256 mismatch: expected {str(expected_sha256)[:12]}, got {current_sha[:12]}"
         )
 
     inv = inventory_drawing(src_path)
     doc = read_dxf_private(src_path)
+    if inv["sha256"] != current_sha or sha256_file(src_path) != current_sha:
+        raise RevisionError("选取图元期间 baseline_sha256 发生变化，请重新获取基线。")
     doc_units = int(doc.units)
     unit_suffix = f" {_DOC_UNIT_LABEL[doc_units]}" if _DOC_UNIT_LABEL.get(doc_units) else ""
     msp = doc.modelspace()
@@ -2016,7 +2044,7 @@ def execute_nl_region_revision(
             compiled_ir,
             region_box=box_tuple,
             candidate_handles=working_handles,
-            expected_sha256=expected_sha256,
+            expected_sha256=current_sha,
             dry_run=dry_run,
         )
         if nl_intent_ast.rejected_clauses and isinstance(ir_res.get("intent_ast"), dict):
@@ -2036,9 +2064,7 @@ def execute_nl_region_revision(
         )
 
     out_dir = Path(output_dir).resolve()
-    out_dir.parent.mkdir(parents=True, exist_ok=True)
     out_dxf = out_dir / "revised.dxf"
-    plan_file = out_dir.parent / "nl-revision-plan.json"
     scale_mm = _DOC_UNIT_MM.get(doc_units, 1.0)
     resolved_vault = _resolve_regression_vault(src_path, regression_vault_dir)
     doc_part_family = _infer_doc_part_family(msp, scale_mm, prompt_clean)
@@ -2219,6 +2245,7 @@ def execute_nl_region_revision(
             prompt=prompt_clean,
             action="split_hole_pcd_callout",
             handles=touched_split,
+            planned_additions=[] if standalone_pcd_hs else [("DIMENSION", "DIM")],
             mutator=_mutate_split_hole_pcd,
             post_checks=[NoDuplicatePcdDimensionCheck(), PitchCircleGeometryPreservedCheck()],
             summary_zh=f"已将孔组标注拆分为「{sep_label}」并独立标出节圆「⌀{nom_pcd:g}」",
@@ -2442,6 +2469,8 @@ def execute_nl_region_revision(
             prompt=prompt_clean,
             action="delete_entities",
             handles=list(targets),
+            dependencies=[h for h in probe_del_hs if h in by_handle],
+            planned_additions=_probe_additions(doc, probe_del_doc, probe_del_hs),
             mutator=_mutate_delete_entities,
             post_checks=del_post_checks,
             summary_zh=(
@@ -2680,6 +2709,7 @@ def execute_nl_region_revision(
             prompt=prompt_clean,
             action="translate_entities",
             handles=list(move_targets),
+            planned_additions=_probe_additions(doc, probe_mv_doc, probe_mv_hs),
             mutator=_mutate_translate_with_minsert,
             post_checks=mv_checks,
             summary_zh=f"已将框内 {len(moved_handles_out)} 个图元/嵌套实例平移 ({dx:+g}, {dy:+g}){unit_suffix}（其余 {len(kept_handles_out)} 处框外单元保持原样）",
@@ -3661,6 +3691,8 @@ def execute_nl_region_revision(
                 prompt=prompt_clean,
                 action="resize_block_definition_circle",
                 handles=touched_def_handles,
+                dependencies=_sync_concentric_hatch_islands(doc, resized_geoms_def, new_radius_ins, plan_only=True),
+                planned_additions=_callout_additions(grp_ops_def),
                 mutator=_mutate_blk_def,
                 post_checks=post_checks_def,
                 summary_zh=(
@@ -3841,6 +3873,8 @@ def execute_nl_region_revision(
             prompt=prompt_clean,
             action="resize_single_insert_circle",
             handles=touched_single_blk,
+            dependencies=[h for h in probe_hs if h in by_handle],
+            planned_additions=_probe_additions(doc, probe_doc, probe_hs) + _callout_additions(grp_ops_single),
             mutator=_mutate_selected_blks,
             post_checks=post_chk_blk,
             summary_zh=(
@@ -3942,6 +3976,8 @@ def execute_nl_region_revision(
             prompt=prompt_clean,
             action="resize_circle",
             handles=all_touched_handles,
+            dependencies=_sync_concentric_hatch_islands(doc, resized_geoms_direct, new_radius, plan_only=True),
+            planned_additions=_callout_additions(grp_ops_direct),
             mutator=_mutate_circles,
             post_checks=[
                 CircleDiameterEqualsCheck(handles=target_circles, diameter=new_diam),
@@ -4152,12 +4188,21 @@ def _atomic_doc_mutation(
     action: str,
     handles: list[str],
     mutator: Any,
+    dependencies: Sequence[str] = (),
+    planned_additions: Sequence[tuple[str, str]] = (),
     post_checks: Sequence[PostConditionSpec] = (),
     summary_zh: str,
     part_family: str = "*",
     regression_vault_dir: Path | None = None,
     feedback_scope: str = "single_drawing",
 ) -> dict[str, Any]:
+    if not dry_run and os.path.lexists(out_dxf):
+        raise RevisionError(f"修订目标已存在，请改用新的输出目录或文件名：{out_dxf}")
+    authorized = {h.upper() for h in (*handles, *dependencies)}
+    additions = [
+        {"dxftype": kind, "layer": layer, "count": count}
+        for (kind, layer), count in sorted(Counter(planned_additions).items())
+    ]
     effective_checks: list[PostConditionSpec | dict[str, Any]] = list(post_checks)
     ast_out = compile_nl_intent(
         prompt,
@@ -4201,80 +4246,73 @@ def _atomic_doc_mutation(
         for c in effective_checks
     ]
 
-    scratch = deepcopy(doc)
+    from cad_skill_core.inspection.revision_scope import match_planned_additions
     from .dwg_ecosystem import guard_protected_ecosystem_handles
 
-    guard_protected_ecosystem_handles(scratch, handles)
-    before_snap = snapshot_modelspace(scratch)
+    scratch = deepcopy(doc)
+    guard_protected_ecosystem_handles(scratch, sorted(authorized))
+    before_snap = snapshot_modelspace(doc)
+    if not authorized.issubset(before_snap):
+        raise RevisionError("授权范围包含基线模型空间以外的句柄。")
+    # This private log may include transient INSERTs destroyed by recursive
+    # explosion. It is evidence of work, never a source of permissions.
+    modified_handles = list(handles)
     checkpoint = DocumentCheckpoint(scratch)
     try:
-        mutator(scratch, handles)
+        mutator(scratch, modified_handles)
         _sanitize_dangling_dimstyle_arrows(scratch)
         auditor = scratch.audit()
         if auditor.has_errors:
             raise RevisionError(f"改图后 DXF 结构校验未通过: {auditor.errors}")
-        unexpected = compare_untouched(
-            before_snap,
-            snapshot_modelspace(scratch),
-            {h.upper() for h in handles},
-            1e-4,
-        )
+        created, differences = match_planned_additions(doc, scratch, additions)
+        if differences:
+            raise RevisionError(f"新增图元与预定类型、图层或数量不符：{differences}")
+        unexpected = compare_untouched(before_snap, snapshot_modelspace(scratch), authorized | created, 1e-4)
         if unexpected:
             raise RevisionError(f"检测到未授权图元发生变动，已自动回滚: {unexpected}")
     except Exception:
         checkpoint.restore()
         raise
 
-    if dry_run:
-        with tempfile.TemporaryDirectory() as tmp_d:
-            sim_path = Path(tmp_d) / "sim.dxf"
-            save_revision_candidate(scratch, sim_path)
-            ver = verify_revision_post_conditions(src_path, sim_path, effective_checks)
-        if not ver["passed"]:
-            failed_msgs = [it["detail"] for it in ver["items"] if not it["passed"]]
-            raise RevisionError(f"Dry-Run 事后重读 DXF 核验未通过: {'；'.join(failed_msgs)}")
-        return {
-            "mode": "revision",
-            "action": action,
-            "status": "verified",
-            "dry_run": True,
-            "prompt": prompt,
-            "intent_ast": ast_out.model_dump(mode="json"),
-            "feedback_scope": feedback_scope,
-            "applied_experience_checks": applied_experience,
-            "verification": ver,
-            "post_verification": ver,
-            "baseline_sha256": baseline_sha,
-            "new_sha256": baseline_sha,
-            "modified_handles": handles,
-            "output_path": None,
-            "summary_zh": f"[Dry-Run 预演通过] {summary_zh}",
-        }
-
-    out_dxf.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        mode="wb",
-        dir=out_dxf.parent,
-        prefix=f".{out_dxf.stem}-",
-        suffix=".dxf",
-        delete=False,
-    ) as tf:
-        tmp_out = Path(tf.name)
-    try:
-        save_revision_candidate(scratch, tmp_out)
-        ver = verify_revision_post_conditions(src_path, tmp_out, effective_checks)
+    if not dry_run:
+        out_dxf.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".revision-", dir=None if dry_run else out_dxf.parent) as folder:
+        baseline = Path(folder) / "baseline.dxf"
+        staged = Path(folder) / "candidate.dxf"
+        try:
+            shutil.copyfile(src_path, baseline)
+        except OSError as exc:
+            raise RevisionError("无法重新核对源图 baseline_sha256。") from exc
+        if sha256_file(baseline) != baseline_sha:
+            raise RevisionError("读取图纸期间 baseline_sha256 发生变化，请重新获取基线。")
+        save_revision_candidate(scratch, staged)
+        staged_sha = sha256_file(staged)
+        ver = verify_revision_post_conditions(baseline, staged, effective_checks)
         if not ver["passed"]:
             failed_msgs = [it["detail"] for it in ver["items"] if not it["passed"]]
             raise RevisionError(f"事后重读 DXF 物理核验未通过，已拦截输出: {'；'.join(failed_msgs)}")
-        os.replace(tmp_out, out_dxf)
-    finally:
-        tmp_out.unlink(missing_ok=True)
-    new_sha = sha256_file(out_dxf)
+        # The planning document is caller-supplied. Only bytes matching the
+        # pinned SHA may establish the baseline for independent readback.
+        original = read_dxf_private(baseline)
+        _verify_staged_scope(original, snapshot_modelspace(original), baseline, staged, authorized, additions, created)
+        if sha256_file(baseline) != baseline_sha:
+            raise RevisionError("核验期间基线副本 baseline_sha256 发生变化，已拦截输出。")
+        if sha256_file(staged) != staged_sha:
+            raise RevisionError("候选副本在核验期间发生变化，已拦截输出。")
+        try:
+            source_sha = sha256_file(src_path)
+        except OSError as exc:
+            raise RevisionError("发布前无法重新核对源图 baseline_sha256。") from exc
+        if source_sha != baseline_sha:
+            raise RevisionError("发布前源图 baseline_sha256 已变化，请重新获取基线。")
+        if not dry_run:
+            _publish_new_revision(staged, out_dxf)
+
     return {
         "mode": "revision",
         "action": action,
-        "status": "applied",
-        "dry_run": False,
+        "status": "verified" if dry_run else "applied",
+        "dry_run": dry_run,
         "prompt": prompt,
         "intent_ast": ast_out.model_dump(mode="json"),
         "feedback_scope": feedback_scope,
@@ -4282,8 +4320,10 @@ def _atomic_doc_mutation(
         "verification": ver,
         "post_verification": ver,
         "baseline_sha256": baseline_sha,
-        "new_sha256": new_sha,
-        "modified_handles": handles,
-        "output_path": str(out_dxf.resolve()),
-        "summary_zh": summary_zh,
+        "new_sha256": baseline_sha if dry_run else staged_sha,
+        "authorized_handles": sorted(authorized),
+        "planned_additions": additions,
+        "modified_handles": modified_handles,
+        "output_path": None if dry_run else str(out_dxf),
+        "summary_zh": f"[Dry-Run 预演通过] {summary_zh}" if dry_run else summary_zh,
     }

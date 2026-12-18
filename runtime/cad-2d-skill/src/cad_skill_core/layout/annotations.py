@@ -13,7 +13,7 @@ import ezdxf
 from ezdxf import bbox
 from ezdxf.enums import TextEntityAlignment
 from ezdxf.lldxf.tagger import ascii_tags_loader, tag_compiler
-from ezdxf.math import Matrix44
+from ezdxf.math import Matrix44, arc_angle_span_deg
 
 from cad_skill_core.fonts.models import ResolvedFont
 from cad_skill_core.fonts.style_map import (
@@ -27,6 +27,7 @@ from cad_skill_core.standards.profile import DrawingStandard
 
 from .constraint_solver import pack_linear_dimension_lanes, solve_global_annotation_layout
 from .models import AnnotationLayout, Bounds, GeometryBounds, LayoutOverflowError, LayoutPlan
+from .plan import _arc_span_bounds
 
 
 _LINETYPE_PATTERNS = {
@@ -37,7 +38,9 @@ _FRAME_TEXT_CLEARANCE_MM = 2.0
 
 
 class _CollisionError(ValueError):
-    pass
+    def __init__(self, message: str, *, contour_dimension: int | None = None) -> None:
+        super().__init__(message)
+        self.contour_dimension = contour_dimension
 
 
 def apply_annotations(
@@ -120,6 +123,54 @@ def apply_annotations(
                     validate_fn=_tracked_validate,
                     allowed_pair_fn=allowed_annotation_pair,
                 )
+        # A short dimension can render its text above the line, inside the
+        # outline. The solver permits contact with the owning view, so this
+        # collision alone may never prompt it to try the next outside track.
+        if solved is None and last_collision is not None and last_collision.contour_dimension is not None:
+            index = last_collision.contour_dimension
+            ann = plan.annotations[index]
+            if (ann.dim_kind == "aligned" and ann.projection_extrema
+                    and spec.geometry.parameters.get("projected_from_3d_file")):
+                origin, (x, y) = ann.points
+                band = plan.dimension_gap_mm + plan.dimension_text_height_mm + plan.dimension_arrow_size_mm
+                next_y = y - band if y < origin[1] else y + band
+                shifted = replace(ann, points=(origin, (x, next_y)))
+                retry = replace(plan, annotations=plan.annotations[:index] + (shifted,) + plan.annotations[index + 1 :])
+                scratch = deepcopy(scratch_base)
+                finalized, spans = _tracked_emit_measure(scratch, retry)
+                try:
+                    _tracked_validate(finalized)
+                except _CollisionError as error:
+                    last_collision = error
+                else:
+                    solved = scratch, finalized, spans
+
+        if solved is None and spec.geometry.parameters.get("projected_from_3d_file"):
+            # On very small drawings a short vertical dimension puts its text
+            # above the view. Stepping further right cannot clear a caption
+            # inside the extension-line bounds. Try lifting only that caption.
+            measured, _ = _tracked_emit_measure(deepcopy(scratch_base), plan)
+            captions = list(plan.annotations)
+            for i, label in enumerate(measured.annotations):
+                if label.kind != "view-label":
+                    continue
+                tops = [d.bounds.max_y for d in measured.annotations
+                        if d.kind == "dimension" and d.projection_extrema and d.dim_kind == "vertical"
+                        and d.owner_view == label.owner_view and label.bounds.intersects(d.bounds)]
+                if tops:
+                    original = plan.annotations[i]
+                    x, y = original.points[0]
+                    lift = max(tops) - label.bounds.min_y + plan.dimension_text_height_mm / 2
+                    captions[i] = replace(original, points=((x, y + lift),))
+            if tuple(captions) != plan.annotations:
+                scratch = deepcopy(scratch_base)
+                finalized, spans = _tracked_emit_measure(scratch, replace(plan, annotations=tuple(captions)))
+                try:
+                    _tracked_validate(finalized)
+                except _CollisionError as error:
+                    last_collision = error
+                else:
+                    solved = scratch, finalized, spans
 
     if solved is None:
         raise LayoutOverflowError(spec.sheet.scale, "larger-sheet-required") from last_collision
@@ -148,6 +199,7 @@ def _set_sheet_measurement_factors(doc, plan: LayoutPlan, spans, spec: DrawingSp
     scales = {view.name: view.scale for view in plan.views}
     shared = set(scales.values())
     dimensions = []
+    shaft_handles = set()
     space = doc.modelspace()
     for annotation, (start, end) in zip(plan.annotations, spans, strict=True):
         if annotation.kind != "dimension":
@@ -161,6 +213,8 @@ def _set_sheet_measurement_factors(doc, plan: LayoutPlan, spans, spec: DrawingSp
             entity = space[index]
             if entity.dxftype() == "DIMENSION" and entity.dimtype in (0, 1, 3, 4):
                 dimensions.append((entity, 1.0 / scale))
+                if annotation.shaft_diameter:
+                    shaft_handles.add(entity.dxf.handle)
     if not dimensions:
         return
     factors = {factor for _, factor in dimensions}
@@ -189,6 +243,10 @@ def _set_sheet_measurement_factors(doc, plan: LayoutPlan, spans, spec: DrawingSp
             nominal = float(entity.get_measurement()) * factor
             if entity.dxf.text == f"{nominal:.2f}".rstrip("0").rstrip("."):
                 entity.dxf.text = "<>"
+            elif entity.dxf.handle in shaft_handles:
+                if entity.dxf.text != "⌀" + f"{nominal:.2f}".rstrip("0").rstrip("."):
+                    raise ValueError("Projected shaft diameter does not match printed value")
+                entity.dxf.text = "⌀<>"
 
 
 def _emit_measure(
@@ -315,6 +373,9 @@ def _annotation_measure_cache_key(annotation: AnnotationLayout, plan: LayoutPlan
         annotation.text,
         annotation.points,
         annotation.radius,
+        annotation.projection_extrema,
+        annotation.shaft_diameter,
+        annotation.shaft_station,
         annotation.bounds if annotation.kind == "frame" else None,
         plan.text_height_mm,
         plan.dimension_text_height_mm,
@@ -384,8 +445,23 @@ def _entity_handles(entities: list[object]) -> tuple[str, ...]:
     return tuple(str(entity.dxf.handle) for entity in entities)
 
 
+def _planar_arc_extents(arc: ezdxf.entities.Arc) -> tuple[float, float, float, float] | None:
+    """Measure a native +Z arc directly, avoiding the bbox of a Bézier approximation."""
+    dxf = arc.dxf
+    if dxf.thickness != 0 or tuple(dxf.extrusion) != (0, 0, 1):
+        return None
+    center = dxf.center.x, dxf.center.y
+    if not all(isfinite(value) for value in (*center, dxf.radius, dxf.start_angle, dxf.end_angle)):
+        return None
+    sweep = arc_angle_span_deg(dxf.start_angle, dxf.end_angle)
+    if dxf.radius <= 0 or sweep <= 0:
+        return None
+    bounds = _arc_span_bounds(center, dxf.radius, dxf.start_angle, sweep).as_tuple()
+    return bounds if all(isfinite(value) for value in bounds) else None
+
+
 def _fast_simple_entities_extents(entities: list[object]) -> tuple[float, float, float, float] | None:
-    """Fast O(N) 2D WCS bbox for simple geometric primitives (`LINE`, `CIRCLE`, arc-free `LWPOLYLINE`)."""
+    """Fast 2D WCS bbox for lines, circles, planar arcs and straight polylines."""
     if not entities:
         return None
     min_x = float("inf")
@@ -432,6 +508,13 @@ def _fast_simple_entities_extents(entities: list[object]) -> tuple[float, float,
                 min_y = cy - r
             if cy + r > max_y:
                 max_y = cy + r
+            has_any = True
+        elif dt == "ARC":
+            bounds = _planar_arc_extents(ent)
+            if bounds is None:
+                return None
+            min_x, min_y = min(min_x, bounds[0]), min(min_y, bounds[1])
+            max_x, max_y = max(max_x, bounds[2]), max(max_y, bounds[3])
             has_any = True
         elif dt == "LWPOLYLINE":
             if getattr(ent, "has_arc", True):
@@ -642,7 +725,18 @@ def _dimension_variant_plans(plan: LayoutPlan) -> Iterable[LayoutPlan]:
     )
     if not has_flexible:
         return
-    views_by_name = {v.name: v for v in plan.views}
+    # A stepped callout near a corner may run out of printable width or meet
+    # hidden edges. Try the same short reach on the other side before rotating
+    # it towards the interior or stepping out by half the full view span.
+    mirrored = tuple(
+        replace(a, points=(a.points[0], ((180.0 - a.points[1][0]) % 360.0, a.points[1][1])))
+        if a.kind == "dimension" and a.dim_kind in {"diameter", "radius"}
+        and len(a.points) >= 2 and a.points[1][1] > 1e-6
+        else a
+        for a in plan.annotations
+    )
+    if mirrored != plan.annotations:
+        yield replace(plan, annotations=mirrored)
     for angle_delta, aligned_mult in ((90.0, -1.0), (180.0, 1.5), (270.0, -1.8), (55.0, 2.2)):
         updated: list[AnnotationLayout] = []
         for a in plan.annotations:
@@ -665,7 +759,6 @@ def _dimension_variant_plans(plan: LayoutPlan) -> Iterable[LayoutPlan]:
                 else:
                     updated_s.append(a)
             yield replace(stepped, annotations=tuple(updated_s))
-        del views_by_name
 
 
 def _place_balloon_lane(
@@ -765,15 +858,8 @@ def _segment_hits_box(
     return t0 <= t1
 
 
-def _dxf_outline_entity_hits_box(ent: object, box: Bounds, pad: float = 0.12) -> bool:
-    """Return True if a DXF `OUTLINE` entity's curve/segments physically cross `box`."""
-    try:
-        lay = str(ent.dxf.get("layer", "") or "").upper()
-    except Exception:
-        return False
-    if lay != "OUTLINE":
-        return False
-
+def _dxf_curve_hits_box(ent: object, box: Bounds, pad: float = 0.12) -> bool:
+    """Test the actual curve or segments, not the entity's overall bounding box."""
     dt = ent.dxftype()
     if dt == "CIRCLE":
         try:
@@ -815,7 +901,7 @@ def _dxf_outline_entity_hits_box(ent: object, box: Bounds, pad: float = 0.12) ->
         return _segment_hits_box(p0, p1, box, pad=pad)
     if dt in {"LWPOLYLINE", "POLYLINE"}:
         try:
-            return any(_dxf_outline_entity_hits_box(ve, box, pad=pad) for ve in ent.virtual_entities())
+            return any(_dxf_curve_hits_box(ve, box, pad=pad) for ve in ent.virtual_entities())
         except Exception:
             return False
     if dt == "SPLINE":
@@ -947,7 +1033,7 @@ def dimension_text_overlaps_unrelated_view_contour(
     source_entities_with_indices: Iterable[tuple[int, object]],
     spec: DrawingSpec | None = None,
 ) -> bool:
-    """Return True if a dimension's rendered text box overlaps any unrelated `OUTLINE` contour in `view`."""
+    """Keep rendered text clear of unrelated outlines and radial labels clear of hidden edges."""
     if annotation.kind != "dimension" or annotation.owner_view != getattr(view, "name", None):
         return False
 
@@ -967,12 +1053,18 @@ def dimension_text_overlaps_unrelated_view_contour(
     if not text_boxes:
         return False
 
+    radial = annotation.dim_kind in {"diameter", "radius"}
+    layers = {"OUTLINE", "HIDDEN"} if radial else {"OUTLINE"}
+    # Undo the 0.12 mm text inset for radial labels and leave clearance for ink.
+    pad = 0.20 if radial else 0.08
     for src_idx, src_ent in source_entities_with_indices:
         if target_idx is not None and src_idx == target_idx:
             continue
+        if str(getattr(getattr(src_ent, "dxf", None), "layer", "")).upper() not in layers:
+            continue
         if (
             target_idx is None
-            and annotation.dim_kind in {"diameter", "radius"}
+            and radial
             and len(annotation.points) >= 1
             and annotation.radius is not None
             and getattr(src_ent, "dxftype", lambda: "")() in {"CIRCLE", "ARC"}
@@ -987,7 +1079,7 @@ def dimension_text_overlaps_unrelated_view_contour(
             except Exception:
                 pass
         for tb in text_boxes:
-            if _dxf_outline_entity_hits_box(src_ent, tb, pad=0.08):
+            if _dxf_curve_hits_box(src_ent, tb, pad=pad):
                 return True
     return False
 
@@ -1055,7 +1147,8 @@ def _validate_final_layout(
                             spec=spec,
                         ):
                             raise _CollisionError(
-                                f"dimension {annotation.annotation_id} text overlapped unrelated contour in view {view_name}"
+                                f"dimension {annotation.annotation_id} text overlapped unrelated contour in view {view_name}",
+                                contour_dimension=ann_idx,
                             )
                     continue
                 raise _CollisionError(f"annotation {annotation.annotation_id} collided with view {view_name}")
@@ -1158,6 +1251,21 @@ def allowed_annotation_pair(
             return False
         if any(_segment_hits_box(s1[0], s1[1], b2, pad=0.1) for b2 in tb2 for s1 in dl1):
             return False
+
+        if (kinds == {"aligned", "vertical"} and first.projection_extrema and second.projection_extrema
+                and first_entity is not None and second_entity is not None and tb1 and tb2 and dl1 and dl2):
+            # A bevel or a boss can make perpendicular extension lines
+            # cross outside the outline. Check the actual rendered ink:
+            # neither extension can cut a label, arrow or dimension line.
+            ink1, all1 = extract_dimension_text_and_line_geometry(first_entity, include_arrowheads=True)
+            ink2, all2 = extract_dimension_text_and_line_geometry(second_entity, include_arrowheads=True)
+            if not (ink1 and ink2 and all1 and all2) or any(a.intersects(b) for a in ink1 for b in ink2):
+                return False
+            for ink, bodies, opposing in ((ink1, dl1, all2), (ink2, dl2, all1)):
+                protected = (*ink, *(_line_bounds(*s) for s in bodies))
+                if any(_segment_hits_box(*seg, box, pad=0.1) for seg in opposing for box in protected):
+                    return False
+            return True
 
         # 1. GB/T 4458.4 staggered tracks (`>= 7.5mm` track spacing) OR adjacent chain linear dimensions
         if first.dim_kind == "aligned" and second.dim_kind == "aligned" and len(first.points) >= 2 and len(second.points) >= 2:
@@ -1440,6 +1548,101 @@ def _transform_source_entities(
                 drawing_entities[index].transform(matrix)
 
 
+def _projected_origins(annotation: AnnotationLayout, plan: LayoutPlan):
+    """Select the exposed ends nearest the final dimension line, in sheet millimetres."""
+    view = next(v for v in plan.views if v.name == annotation.owner_view)
+    points = [(x * view.scale + view.translation[0], y * view.scale + view.translation[1])
+              for x, y in annotation.projection_extrema]
+    axis = 0 if annotation.dim_kind == "vertical" else 1
+    line = annotation.points[1][axis]
+    return tuple(min(pair, key=lambda p: abs(p[axis] - line)) for pair in (points[:2], points[2:]))
+
+
+def _shaft_extension_gap(modelspace, plan, annotation, p1, p2) -> float:
+    """Clear the plotted outline ink without moving the measured endpoints."""
+    axis = 0 if annotation.dim_kind == "vertical" else 1
+    target = annotation.points[1][axis]
+    width = {name: weight for name, _, weight, _ in plan.layer_styles}
+    # The projected shoulder can be less than a pen width from the new
+    # extension line even when the line centres never intersect.
+    pad = (width["OUTLINE"] + width["DIM"]) / 2 + 0.20
+    view = next(v for v in plan.views if v.name == annotation.owner_view)
+    outlines = [modelspace[i] for i in view.source_indices if modelspace[i].dxf.layer == "OUTLINE"]
+    gap = max(0.75, pad)
+    for point in (p1, p2):
+        at = point[axis]
+        sign = 1 if target > at else -1
+        end = list(point)
+        end[axis] = target
+
+        def overlaps(distance, curves):
+            start = list(point)
+            start[axis] = at + sign * distance
+            box = _line_bounds(start, end)
+            return [e for e in curves if _dxf_curve_hits_box(e, box, pad)]
+
+        limit = abs(target - at) - 2.0  # keep a visible extension before the arrow
+        if gap > limit:
+            raise LayoutOverflowError("shaft", "larger-sheet-required")
+        near = overlaps(gap, outlines)
+        if not near:
+            continue
+        if overlaps(limit, near):
+            raise LayoutOverflowError("shaft", "larger-sheet-required")
+        while limit - gap > 0.02:
+            middle = (gap + limit) / 2
+            if overlaps(middle, near):
+                gap = middle
+            else:
+                limit = middle
+        gap = limit
+    return gap
+
+
+def _emit_shaft(modelspace, annotation: AnnotationLayout, plan: LayoutPlan) -> None:
+    """Point at the shoulder, or span the verified band between two steps."""
+    view = next(v for v in plan.views if v.name == annotation.owner_view)
+    vertical = annotation.dim_kind == "vertical"
+    axis = 0 if vertical else 1
+    p1, p2 = _projected_origins(annotation, plan)
+    base = [(a + b) / 2 for a, b in zip(p1, p2)]
+    outside = annotation.shaft_station is None
+    base[axis] = (annotation.points[1][axis] if outside
+                  else annotation.shaft_station * view.scale + view.translation[axis])
+    dimension = modelspace.add_linear_dim(
+        base=tuple(base), p1=p1, p2=p2, angle=90.0 if vertical else 0.0,
+        text=annotation.text, dimstyle="DIM", dxfattribs={"layer": annotation.layer},
+    )
+    if outside:
+        dimension["dimexo"] = _shaft_extension_gap(modelspace, plan, annotation, p1, p2)
+        width = abs(p2[1 - axis] - p1[1 - axis])
+        minimum = 2.2 * plan.dimension_arrow_size_mm + len(annotation.text) * plan.dimension_text_height_mm * 0.75 + 3.0
+        if width < minimum:
+            # Leave the text on the free side, beyond both extension lines.
+            positive = (base[axis] < p1[axis]) if vertical else (base[axis] > p1[axis])
+            dimension["dimtix"] = 1
+            dimension["dimtad"] = 1 if positive else 4
+            dimension["dimgap"] = plan.dimension_text_height_mm * 0.6
+            dimension["dimtmove"] = 0
+    else:
+        # The tips lie on the actual projected sides. Extension lines
+        # would be exactly superimposed on the visible generators.
+        dimension["dimse1"] = dimension["dimse2"] = 1
+        width = abs(p2[1 - axis] - p1[1 - axis])
+        lettering = (len(annotation.text) + 0.5) * plan.dimension_text_height_mm
+        if width < lettering:
+            # On a narrow step the dimension fits but the text crosses the
+            # two sides. Keep the arrows on the measured section.
+            location = list(base)
+            location[1 - axis] = min(p1[1 - axis], p2[1 - axis]) - 2 * plan.dimension_arrow_size_mm - lettering / 2
+            dimension.set_location(tuple(location), leader=False)
+        elif width < lettering + 2 * plan.dimension_arrow_size_mm:
+            dimension["dimtix"] = 1
+            dimension["dimtad"] = 1
+            dimension["dimgap"] = plan.dimension_text_height_mm * 0.5
+    dimension.render()
+
+
 def _emit(modelspace: ezdxf.layouts.Modelspace, annotation: AnnotationLayout, plan: LayoutPlan) -> None:
     if annotation.kind == "frame":
         bounds = annotation.bounds
@@ -1453,12 +1656,16 @@ def _emit(modelspace: ezdxf.layouts.Modelspace, annotation: AnnotationLayout, pl
     elif annotation.kind in {"notes-header", "parts-header", "view-label", "technical-note", "annotation", "balloon-text"}:
         modelspace.add_text(annotation.text, dxfattribs={"layer": annotation.layer, "style": annotation.style, "height": plan.text_height_mm}).set_placement(annotation.points[0])
     elif annotation.kind == "dimension":
-        if annotation.dim_kind == "vertical":
+        if annotation.shaft_diameter:
+            _emit_shaft(modelspace, annotation, plan)
+        elif annotation.dim_kind == "vertical":
             (x_edge, y0), (x_line, y1) = annotation.points
+            p1, p2 = (_projected_origins(annotation, plan) if annotation.projection_extrema
+                      else ((x_edge, y0), (x_edge, y1)))
             dimension = modelspace.add_linear_dim(
                 base=(x_line, (y0 + y1) / 2.0),
-                p1=(x_edge, y0),
-                p2=(x_edge, y1),
+                p1=p1,
+                p2=p2,
                 angle=90.0,
                 text=annotation.text,
                 dimstyle="DIM",
@@ -1540,14 +1747,23 @@ def _emit(modelspace: ezdxf.layouts.Modelspace, annotation: AnnotationLayout, pl
             p2_x = annotation.points[1][0]
             y_ref = annotation.points[0][1]
             y_dim = annotation.points[1][1]
-            dimension = modelspace.add_aligned_dim(
-                (p1_x, y_ref),
-                (p2_x, y_ref),
-                y_dim - y_ref,
-                text=annotation.text,
-                dimstyle="DIM",
-                dxfattribs={"layer": annotation.layer},
-            )
+            if annotation.projection_extrema:
+                # The two features may have different heights. Measure the
+                # horizontal projection rather than the diagonal between them.
+                p1, p2 = _projected_origins(annotation, plan)
+                dimension = modelspace.add_linear_dim(
+                    base=((p1_x + p2_x) / 2, y_dim), p1=p1, p2=p2, angle=0.0,
+                    text=annotation.text, dimstyle="DIM", dxfattribs={"layer": annotation.layer},
+                )
+            else:
+                dimension = modelspace.add_aligned_dim(
+                    (p1_x, y_ref),
+                    (p2_x, y_ref),
+                    y_dim - y_ref,
+                    text=annotation.text,
+                    dimstyle="DIM",
+                    dxfattribs={"layer": annotation.layer},
+                )
             min_h_span = 2.2 * plan.dimension_arrow_size_mm + len(annotation.text) * plan.dimension_text_height_mm * 0.75 + 3.0
             if abs(p2_x - p1_x) < min_h_span:
                 h_off = plan.dimension_arrow_size_mm * 1.8 + max(5.0, len(annotation.text) * plan.dimension_text_height_mm * 0.55)

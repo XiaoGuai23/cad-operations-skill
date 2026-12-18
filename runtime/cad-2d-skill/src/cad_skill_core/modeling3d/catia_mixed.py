@@ -408,5 +408,6 @@ def recover_mixed_step(model: dict, source_step: Path, output_step: Path, report
         "removed_duplicate_surfaces": len(signatures), "retained_auxiliary_curves": kept,
         "reported_face_count": len(geo["faces"]), "reported_body_count": len(geo["bodies"]),
         "retained_sheet_count": len(sheets), "solid_readback": "passed",
+        "solid_step_sha256": sha256(check).hexdigest(),
         "profiles": profiles, "sketch_readback": "passed",
     }}

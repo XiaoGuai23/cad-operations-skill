@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any
 
 import ezdxf
-from ezdxf import bbox
 import yaml
 
+from ._sheet_measurements import FRAME_ALIASES, measure_sheet
 from .profile import (
     DimensionStyle,
     DrawingStandard,
@@ -33,15 +33,7 @@ _LAYER_ALIASES: dict[str, tuple[str, ...]] = {
     "DIM": ("DIM", "DIMENSION", "DIMS", "尺寸", "标注"),
     "TEXT": ("TEXT", "NOTE", "NOTES", "ANNOTATION", "文字", "说明"),
     "HATCH": ("HATCH", "SECTION", "FILL", "剖面", "填充"),
-    "FRAME": ("FRAME", "BORDER", "TITLE", "TITLEBLOCK", "图框", "标题栏"),
-}
-
-_STANDARD_SHEETS: dict[str, tuple[float, float]] = {
-    "A0": (1189.0, 841.0),
-    "A1": (841.0, 594.0),
-    "A2": (594.0, 420.0),
-    "A3": (420.0, 297.0),
-    "A4": (297.0, 210.0),
+    "FRAME": FRAME_ALIASES,
 }
 
 
@@ -72,6 +64,7 @@ def learn_standard_from_dxf(
     if not path.is_file():
         raise FileNotFoundError(f"sample DXF does not exist: {path}")
     doc = ezdxf.readfile(path)
+    measured = measure_sheet(doc)
     base = (
         base_standard.model_copy(deep=True)
         if base_standard is not None
@@ -122,7 +115,7 @@ def learn_standard_from_dxf(
             preferred_text_style = style
             break
     if preferred_text_style is not None:
-        raw_h = float(preferred_text_style.dxf.get("height", 0.0) or 0.0)
+        raw_h = measured.length_mm(preferred_text_style.dxf.get("height"))
         raw_w = float(preferred_text_style.dxf.get("width", 1.0) or 1.0)
         height_mm = raw_h if (isfinite(raw_h) and 1.5 <= raw_h <= 20.0) else base.text_styles["normal"].height_mm
         width_factor = raw_w if (isfinite(raw_w) and 0.3 <= raw_w <= 2.0) else base.text_styles["normal"].width_factor
@@ -152,9 +145,9 @@ def learn_standard_from_dxf(
 
     dim_base = base.dimension
     if chosen_dim is not None:
-        dimtxt = float(chosen_dim.dxf.get("dimtxt", dim_base.text_height_mm) or dim_base.text_height_mm)
-        dimgap = float(chosen_dim.dxf.get("dimgap", dim_base.gap_mm) or dim_base.gap_mm)
-        dimasz = float(chosen_dim.dxf.get("dimasz", dim_base.arrow_size_mm) or dim_base.arrow_size_mm)
+        dimtxt = measured.length_mm(chosen_dim.dxf.get("dimtxt"))
+        dimgap = measured.length_mm(chosen_dim.dxf.get("dimgap"))
+        dimasz = measured.length_mm(chosen_dim.dxf.get("dimasz"))
         learned_dim = DimensionStyle(
             text_height_mm=round(dimtxt if 1.5 <= dimtxt <= 20.0 else dim_base.text_height_mm, 2),
             gap_mm=round(dimgap if 0.5 <= dimgap <= 25.0 else dim_base.gap_mm, 2),
@@ -164,30 +157,15 @@ def learn_standard_from_dxf(
     else:
         learned_dim = dim_base.model_copy(deep=True)
 
-    # Detect sheet extents & title block zone if modelspace contains frame geometry
-    ext = bbox.extents(doc.modelspace())
-    detected_sheet: str | None = None
-    sample_extents_mm: tuple[float, float] | None = None
     protected_zones = {
         key: zone.model_copy(deep=True) for key, zone in base.protected_zones.items()
     }
-    if ext.has_data:
-        width = float(ext.extmax.x - ext.extmin.x)
-        height = float(ext.extmax.y - ext.extmin.y)
-        if isfinite(width) and isfinite(height) and width > 0 and height > 0:
-            sample_extents_mm = (round(width, 2), round(height, 2))
-            span_long, span_short = max(width, height), min(width, height)
-            best_name = None
-            best_err = float("inf")
-            for sheet_name, (sw, sh) in _STANDARD_SHEETS.items():
-                err = abs(span_long - sw) + abs(span_short - sh)
-                if err < best_err and err <= 35.0:
-                    best_err = err
-                    best_name = sheet_name
-            detected_sheet = best_name
-            tb_zone = _detect_title_block_zone(doc, ext.extmin.x, ext.extmin.y, ext.extmax.x, ext.extmax.y)
-            if tb_zone is not None:
-                protected_zones["title_block"] = tb_zone
+    if measured.title_mm is not None:
+        width, height = measured.title_mm
+        # Layout anchors this zone to the printable area, after sheet margins.
+        protected_zones["title_block"] = ProtectedZone(
+            anchor="bottom-right", width_mm=width, height_mm=height, margin_mm=0.0,
+        )
 
     sheets = {
         name: SheetSize(width_mm=size.width_mm, height_mm=size.height_mm)
@@ -226,47 +204,12 @@ def learn_standard_from_dxf(
     return SampleLearningResult(
         standard=standard,
         matched_layers=matched_layers,
-        detected_sheet=detected_sheet,
-        sample_extents_mm=sample_extents_mm,
+        detected_sheet=measured.sheet,
+        sample_extents_mm=measured.extents_mm,
         sample_styles=tuple(sample_style_names),
         sample_dimstyles=tuple(sample_dimstyle_names),
         detected_habits=habit_info["habits"],
     )
-
-
-def _detect_title_block_zone(
-    doc: ezdxf.document.Drawing,
-    min_x: float,
-    min_y: float,
-    max_x: float,
-    max_y: float,
-) -> ProtectedZone | None:
-    sheet_w = max_x - min_x
-    sheet_h = max_y - min_y
-    if sheet_w < 180.0 or sheet_h < 120.0:
-        return None
-    candidates: list[tuple[float, float]] = []
-    for entity in doc.modelspace():
-        layer = str(entity.dxf.get("layer", "")).upper()
-        if layer not in {"FRAME", "BORDER", "TITLE", "TITLEBLOCK"}:
-            continue
-        if entity.dxftype() == "LWPOLYLINE" and entity.closed:
-            e_box = bbox.extents([entity])
-            if not e_box.has_data:
-                continue
-            bw = float(e_box.extmax.x - e_box.extmin.x)
-            bh = float(e_box.extmax.y - e_box.extmin.y)
-            if (
-                80.0 <= bw <= sheet_w * 0.65
-                and 20.0 <= bh <= sheet_h * 0.45
-                and float(e_box.extmax.x) >= max_x - 30.0
-                and float(e_box.extmin.y) <= min_y + 30.0
-            ):
-                candidates.append((round(bw, 2), round(bh, 2)))
-    if not candidates:
-        return None
-    bw, bh = max(candidates, key=lambda item: item[0] * item[1])
-    return ProtectedZone(anchor="bottom-right", width_mm=bw, height_mm=bh, margin_mm=0.0)
 
 
 def save_standard_yaml(standard: DrawingStandard, path: Path) -> Path:

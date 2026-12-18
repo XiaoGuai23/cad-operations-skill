@@ -57,6 +57,23 @@ def press():
     _verify(root, files, expected)
 
 
+def _check_projected_witnesses(tmp_path, sheet, expected):
+    from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
+
+    rules = tmp_path / "quality.json"
+    rules.write_text(json.dumps({
+        "schema": "cad-drawing-quality/v1",
+        "dimensions": {"minimum_count": len(expected), "absolute_mm": 0.01, "relative": 0},
+    }), encoding="utf8")
+    report = run_unified_acceptance(sheet["dxf_path"], quality_rules=rules, run_native_delivery=False)
+    quality = report["checks_by_id"]["drawing_quality"]
+    assert quality["status"] == "passed", quality["evidence"]
+    rows = [r for r in quality["evidence"]["observations"]["dimensions"] if r["dimtype"] in (0, 1)]
+    assert [r["rendered_value"] for r in rows] == pytest.approx(expected)
+    assert [r["measured_geometry_value"] for r in rows] == pytest.approx(expected, abs=0.005)
+    assert all(r["local_feature_support"] == [True, True] and r["raw_text"] == "<>" for r in rows)
+
+
 def test_public_ftc09_native_step_with_independent_reference(nist, tmp_path):
     part, reference = nist[:2]
     probe = inspect_catia_part(part, stage_parent=tmp_path)
@@ -69,6 +86,9 @@ def test_public_ftc09_native_step_with_independent_reference(nist, tmp_path):
     check = src["reference_check"]
     assert check["reference_sha256"] == sha256_file(reference) and not check["geometry_equivalence_verified"]
     assert check["surface_check"]["max_distance_mm"] < 0.02
+    sheet = project_external_3d_file_to_2d(part, tmp_path / "sheet", reference_step_path=reference)
+    assert sheet["status"] == "partial" and sheet["source_import"]["native_geometry_read"]
+    _check_projected_witnesses(tmp_path, sheet, [190.5, 279.4, 3.04])
 
 
 def test_public_ftc07_blocked_before_publication(nist, tmp_path):
@@ -161,3 +181,4 @@ def test_public_press_links_and_step_round_trip(press, tmp_path):
     assert circles["status"] == "matched" and circles["matched_count"] == 16
     bom = json.loads(Path(sheet["bom_json_path"]).read_bytes())
     assert sorted(row["quantity"] for row in bom["bom_rows"]) == [1, 1, 4, 4]
+    _check_projected_witnesses(tmp_path, sheet, [250, 200, 150])

@@ -13,9 +13,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 import threading
 from typing import Any
 
@@ -28,8 +30,9 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas
 
-from .common import sha256_file, snapshot_modelspace, values_close
+from .common import compare_untouched, sha256_file, snapshot_modelspace, values_close
 from .intent_compiler import UnitContext, compile_redline_intent
+from .ir_engine import _publish_new_revision
 from .ledger import check_ledger, publish_comment_review, validate_ledger
 from .nl_revise import (
     _UNIT_TOKEN_PATTERN,
@@ -2457,6 +2460,46 @@ def _resolve_page_target_dxf(
     return only_dxf, "single_target_dxf", None
 
 
+def _verify_redline_step(
+    before: ezdxf.document.Drawing,
+    baseline: Path,
+    target: Path,
+    result: Mapping[str, Any],
+    pre_handles_set: set[str],
+    expected_sha256: str,
+) -> tuple[ezdxf.document.Drawing, set[str], set[str]]:
+    """Check one candidate against the pre-edit plan, independently of the mutation log."""
+    from cad_skill_core.inspection.revision_scope import match_planned_additions, structural_changes
+
+    handles = result.get("authorized_handles")
+    plan = result.get("planned_additions")
+    if not isinstance(handles, list) or not all(isinstance(h, str) and h.strip() for h in handles):
+        raise ValueError("缺少有效的原图元授权清单 authorized_handles")
+    if not isinstance(plan, list):
+        raise ValueError("缺少有效的新增图元计划 planned_additions")
+    permitted = {h.upper() for h in handles}
+    if not permitted <= pre_handles_set:
+        raise ValueError(f"授权句柄不在修订前的模型空间内：{sorted(permitted - pre_handles_set)}")
+    if result.get("baseline_sha256") != expected_sha256 or sha256_file(baseline) != expected_sha256:
+        raise ValueError("红线修订基线与上一步图纸不符 (baseline_sha256)")
+
+    after = ezdxf.readfile(target)
+    added, differences = match_planned_additions(before, after, plan)
+    if differences:
+        raise ValueError(f"重读后新增图元与计划不符：{differences}")
+    unexpected = compare_untouched(snapshot_modelspace(before), snapshot_modelspace(after), permitted | added, 1e-4)
+    if unexpected:
+        raise ValueError(f"重读后检测到未经授权的模型空间变更：{unexpected}")
+    changes = structural_changes(
+        before, after, baseline, target, tolerance=1e-4, permitted_additions=added, permitted_changes=permitted,
+    )
+    if changes:
+        raise ValueError(f"重读后检测到未经授权的图纸结构变更：{changes}")
+    if result.get("new_sha256") != sha256_file(target):
+        raise ValueError("红线修订结果与候选图纸不符 (new_sha256)")
+    return after, permitted, added
+
+
 def _verify_revised_dxf_and_neighbors(
     before_doc: ezdxf.document.Drawing,
     final_dxf_path: Path,
@@ -2560,17 +2603,12 @@ def run_redline_pdf_to_closeout(
     src_dxf = Path(dxf_path).expanduser().resolve(strict=True)
     src_pdf = Path(redline_pdf_path).expanduser().resolve(strict=True)
     out_root = Path(output_dir).expanduser().resolve()
-    created_out_root = not out_root.exists()
 
-    def _abort_if_cancelled(extra_paths: Sequence[Path] = ()) -> None:
+    def _abort_if_cancelled(working_copy: Path | None = None) -> None:
         if _is_cancel_signaled(cancel_token):
-            for p_rm in extra_paths:
-                if p_rm.is_dir():
-                    shutil.rmtree(p_rm, ignore_errors=True)
-                else:
-                    p_rm.unlink(missing_ok=True)
-            if created_out_root and out_root.exists():
-                shutil.rmtree(out_root, ignore_errors=True)
+            # A peer may have published files during processing. Never remove a shared tree.
+            if working_copy is not None:
+                working_copy.unlink(missing_ok=True)
             raise RedlineCancelledError("Redline closeout cancelled at cooperative boundary")
 
     _abort_if_cancelled()
@@ -2951,7 +2989,7 @@ def run_redline_pdf_to_closeout(
             sheet_sub / "comment-ledger.json", sheet_sub / "comment-report.json",
         ))
         # A previous run's intermediate drawing can itself be the new input.
-        # Both execution and cancellation may replace/remove the step subtree.
+        # A step or review directory must never be reused.
         owned_dirs = [sheet_sub / "comment_review"]
         if auto_execute:
             for step_no, planned in enumerate(exec_plan_by_dxf[cur_src_dxf], 1):
@@ -2962,11 +3000,14 @@ def run_redline_pdf_to_closeout(
         for directory in owned_dirs:
             if any(p.is_relative_to(directory.resolve()) for p in inputs):
                 raise ValueError(f"Redline output directory contains an input file: {directory}")
+        output_paths.extend(owned_dirs)
     if len({p.resolve() for p in output_paths}) != len(output_paths):
         raise ValueError("Redline output paths collide; use distinct drawing names")
     for dest in output_paths:
         if dest.exists() and any(dest.samefile(src) for src in inputs):
             raise ValueError(f"Redline output would overwrite an input file; use a separate output directory: {dest}")
+        if os.path.lexists(dest):
+            raise ValueError(f"红线修订目标已存在，请使用新的输出目录：{dest}")
 
     for cur_src_dxf, (sheet_sub, final_dxf) in sheet_paths.items():
         _abort_if_cancelled()
@@ -2990,11 +3031,17 @@ def run_redline_pdf_to_closeout(
             validate_ledger(ledger_dict, sha_cur, doc_cur)
 
         initial_ledger_path = sheet_sub / "initial-comment-ledger.json"
-        initial_ledger_path.write_text(json.dumps(ledger_dict, ensure_ascii=False, indent=2), encoding="utf-8")
+        # Exclusive creation also separates concurrent jobs that both passed preflight.
+        with initial_ledger_path.open("x", encoding="utf-8") as ledger_file:
+            json.dump(ledger_dict, ledger_file, ensure_ascii=False, indent=2)
 
         working_dxf = sheet_sub / "working_baseline.dxf"
-        shutil.copy2(cur_src_dxf, working_dxf)
+        with cur_src_dxf.open("rb") as source, working_dxf.open("xb") as working:
+            shutil.copyfileobj(source, working)
+        if sha256_file(working_dxf) != sha_cur:
+            raise ValueError("红线修订基线已变化 (baseline_sha256)")
         current_dxf = working_dxf
+        current_sha = sha_cur
         exec_records_sheet: list[dict[str, Any]] = []
         approved_mutated_handles: set[str] = set()
         approved_added_handles: set[str] = set()
@@ -3002,7 +3049,7 @@ def run_redline_pdf_to_closeout(
 
         if auto_execute:
             for step_idx, item in enumerate(e_plan):
-                _abort_if_cancelled((working_dxf,))
+                _abort_if_cancelled(working_dxf)
                 if item["auto_executable"]:
                     # Another page can address the same hole. Revalidate the
                     # approved handles and source dimensions against the live DXF.
@@ -3061,7 +3108,6 @@ def run_redline_pdf_to_closeout(
                     continue
                 step_dir = sheet_sub / f"step_{step_idx + 1:02d}_{item['id']}"
                 prev_step_dxf = current_dxf
-                pre_handles_set = {str(e.dxf.handle).upper() for e in cur_step_doc.modelspace() if e.is_alive}
                 by_h_step = {str(e.dxf.handle).upper(): e for e in cur_step_doc.modelspace() if e.is_alive}
                 eff_step_box = list(item["bounds"])
                 # When non-INSERT entities (e.g. long TEXT/MTEXT or LINE being translated) slightly extend past a tight
@@ -3112,7 +3158,16 @@ def run_redline_pdf_to_closeout(
                         candidate_handles=step_handles,
                         approved_diameter=approved_diam_mm,
                         block_edit_mode="single_instance",
+                        expected_sha256=current_sha,
                     )
+                    raw_out_step = rev_res.get("output_path") or rev_res.get("output_dxf")
+                    rev_mode = str(rev_res.get("mode") or "")
+                    out_step_dxf = None
+                    if raw_out_step and rev_mode not in {"inspection", "noop", "block_scope_confirmation", "blocked"}:
+                        out_step_dxf = Path(raw_out_step)
+                        post_step_doc, permitted, added = _verify_redline_step(
+                            cur_step_doc, current_dxf, out_step_dxf, rev_res, set(by_h_step), current_sha,
+                        )
                 except RedlineCancelledError:
                     raise
                 except Exception as step_exc:
@@ -3142,9 +3197,7 @@ def run_redline_pdf_to_closeout(
                         }
                     )
                     continue
-                raw_out_step = rev_res.get("output_path") or rev_res.get("output_dxf")
-                rev_mode = str(rev_res.get("mode") or "")
-                if not raw_out_step or rev_mode in {"inspection", "noop", "block_scope_confirmation", "blocked"}:
+                if out_step_dxf is None:
                     fallback_reason = str(
                         rev_res.get("summary_zh")
                         or rev_res.get("reason")
@@ -3177,22 +3230,15 @@ def run_redline_pdf_to_closeout(
                         }
                     )
                     continue
-                out_step_dxf = Path(raw_out_step)
                 current_dxf = out_step_dxf
-
-                approved_mutated_handles.update(str(sh).upper() for sh in step_handles)
-                for mh in rev_res.get("modified_handles", []):
-                    mhu = str(mh).upper()
-                    if mhu in pre_handles_set:
-                        approved_mutated_handles.add(mhu)
-                    else:
-                        approved_added_handles.add(mhu)
+                current_sha = rev_res["new_sha256"]
+                approved_mutated_handles.update(permitted)
+                approved_added_handles.update(added)
                 if rev_res.get("action") in {"resize_circle", "resize_circles"}:
                     non_move_resized_circles.update(str(sh).upper() for sh in step_handles)
 
                 # Bind newly materialized CIRCLE radius checks when an INSERT block hole was exploded and resized!
                 if rev_res.get("action") == "resize_single_insert_circle":
-                    post_step_doc = ezdxf.readfile(current_dxf)
                     post_by_h = {str(e.dxf.handle).upper(): e for e in post_step_doc.modelspace() if e.is_alive}
                     c_entry_match = next((ce for ce in c_list if ce["id"] == item["id"]), None)
                     if c_entry_match is not None:
@@ -3210,10 +3256,7 @@ def run_redline_pdf_to_closeout(
                             exp_ins_r = 0.5 * unit_ctx_post.scale_to_model(
                                 float(m_abs_ins.group("val")), m_abs_ins.group("unit")
                             )
-                        for mh in rev_res.get("modified_handles", []):
-                            mhu = str(mh).upper()
-                            if mhu in pre_handles_set:
-                                continue
+                        for mhu in sorted(added):
                             me = post_by_h.get(mhu)
                             if me is not None and me.dxftype() == "CIRCLE" and str(me.dxf.get("layer", "")).upper() not in {"CENTER", "DIM"}:
                                 bx0_s, by0_s, bx1_s, by1_s = eff_step_box
@@ -3253,7 +3296,7 @@ def run_redline_pdf_to_closeout(
                             "target_dxf": cur_src_dxf.name,
                         }
                     )
-                _abort_if_cancelled((working_dxf, step_dir))
+                _abort_if_cancelled(working_dxf)
         else:
             for item in e_plan:
                 if item["auto_executable"]:
@@ -3282,7 +3325,14 @@ def run_redline_pdf_to_closeout(
                         }
                     )
 
-        shutil.copy2(current_dxf, final_dxf)
+        with tempfile.TemporaryDirectory(prefix=".redline-", dir=final_dxf.parent) as folder:
+            staged = Path(folder) / "candidate.dxf"
+            shutil.copyfile(current_dxf, staged)
+            if sha256_file(staged) != current_sha:
+                raise ValueError("红线修订结果在发布前已变化 (new_sha256)")
+            if sha256_file(cur_src_dxf) != sha_cur:
+                raise ValueError("红线修订原图在发布前已变化 (baseline_sha256)")
+            _publish_new_revision(staged, final_dxf)
         working_dxf.unlink(missing_ok=True)
 
         neighbor_ver = _verify_revised_dxf_and_neighbors(
@@ -3294,8 +3344,6 @@ def run_redline_pdf_to_closeout(
         )
 
         review_dir = sheet_sub / "comment_review"
-        if review_dir.exists():
-            shutil.rmtree(review_dir)
         if c_list:
             comment_report = publish_comment_review(cur_src_dxf, final_dxf, ledger_dict, review_dir)
             shutil.copy2(review_dir / "comment-ledger.json", sheet_sub / "comment-ledger.json")

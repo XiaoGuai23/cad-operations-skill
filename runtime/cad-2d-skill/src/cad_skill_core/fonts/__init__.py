@@ -1,5 +1,6 @@
 """Deterministic local font discovery and annotation resolution."""
 
+from .dxf_text import decode_dxf_text, dxf_text_issues, visible_dxf_text
 from .inventory import build_font_search_roots, discover_fonts
 from .metrics import measure_text_width_mm
 from .models import (
@@ -26,7 +27,10 @@ __all__ = [
     "build_auto_style_font_map",
     "build_auto_style_font_map_for_doc",
     "build_font_search_roots",
+    "decode_dxf_text",
     "discover_fonts",
+    "dxf_text_issues",
     "measure_text_width_mm",
     "resolve_font",
+    "visible_dxf_text",
 ]

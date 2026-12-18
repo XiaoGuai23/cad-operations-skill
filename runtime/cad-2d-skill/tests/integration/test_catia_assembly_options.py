@@ -19,6 +19,26 @@ _ROUTE = "/api/v1/tasks/project-3d"
 _TOOL = "cad_project_external_3d"
 
 
+def test_shared_options_keep_registry_exports_and_distinct_relative_inputs(tmp_path):
+    from cad_skill_core.mcp import registry
+    from cad_skill_core.modeling3d import catia_options
+
+    assert registry.validate_catia_step_options is catia_options.validate_catia_step_options
+    assert registry.resolve_catia_assembly_options is catia_options.resolve_catia_assembly_options
+    sandbox = MCPWorkspaceSandbox(tmp_path)
+    components = ["right/hub.CATPart", "left/hub.CATPart"]
+    for relative in components:
+        path = tmp_path / relative
+        path.parent.mkdir()
+        path.write_bytes(_fixture(kind=b"CATPart"))
+    options = catia_options.resolve_catia_assembly_options(
+        components, None, [], sandbox.resolve_readable_file,
+    )
+    # The assembly reader needs both paths to detect ambiguous components.
+    assert options["component_paths"] == [tmp_path / p for p in components]
+    assert options["assembly_stl_mm_path"] is None and options["part_stl_mm_paths"] == []
+
+
 def test_part_metadata_only_without_reader_is_consistent_and_non_publishing(tmp_path, capsys, monkeypatch):
     def unavailable():
         raise RuntimeError("reader missing")

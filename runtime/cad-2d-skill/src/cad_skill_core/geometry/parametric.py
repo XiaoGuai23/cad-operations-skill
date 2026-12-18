@@ -267,9 +267,6 @@ def build_flange_geometry(
                 add_front(LineEntity(kind="line", layer="OUTLINE", start=(hc_x - r_hole, 0.0), end=(hc_x - r_hole, th), source_id=source_id))
                 add_front(LineEntity(kind="line", layer="OUTLINE", start=(hc_x + r_hole, 0.0), end=(hc_x + r_hole, th), source_id=source_id))
                 add_front(LineEntity(kind="line", layer="CENTER", start=(hc_x, -1.8), end=(hc_x, th + 1.8), source_id=source_id))
-            pitch_span_idx = add_front(
-                LineEntity(kind="line", layer="CENTER", start=(-r_bcd, 0.0), end=(r_bcd, 0.0), source_id=source_id)
-            )
             # Hatch the 4 solid metal segments (or 3 if r_bore == 0)
             add_front(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_out, 0.0), (-r_bcd - r_hole, 0.0), (-r_bcd - r_hole, th), (-r_out, th)], pattern="ANSI31", source_id=source_id))
             add_front(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_bcd + r_hole, 0.0), (r_out, 0.0), (r_out, th), (r_bcd + r_hole, th)], pattern="ANSI31", source_id=source_id))
@@ -284,7 +281,9 @@ def build_flange_geometry(
                     "value": params.bolt_circle_diameter,
                     "source_id": source_id,
                     "owner_view": "front",
-                    "target_entity_index": pitch_span_idx,
+                    # Measured between the two vertical bolt axes. There is
+                    # no horizontal source edge along the section boundary.
+                    "target_entity_index": None,
                     "orientation": "horizontal",
                     "prefix": "⌀",
                     "param_key": "bolt_circle_diameter",
@@ -402,10 +401,15 @@ def build_flange_geometry(
         if r_bore > 0:
             add_left(LineEntity(kind="line", layer="HIDDEN", start=(-r_bore, 0.0), end=(-r_bore, th), source_id=source_id))
             add_left(LineEntity(kind="line", layer="HIDDEN", start=(r_bore, 0.0), end=(r_bore, th), source_id=source_id))
-        if params.hole_count > 0 and params.hole_diameter:
-            for hy_u in sorted({round(v, 4) for v in hole_ys if abs(v) > 1e-3}):
-                add_left(LineEntity(kind="line", layer="HIDDEN", start=(hy_u - r_hole, 0.0), end=(hy_u - r_hole, th), source_id=source_id))
-                add_left(LineEntity(kind="line", layer="HIDDEN", start=(hy_u + r_hole, 0.0), end=(hy_u + r_hole, th), source_id=source_id))
+        # Project both walls of every bolt hole, including centres at y=0.
+        # Distinct holes (or a bore wall) can share a single projected edge.
+        drawn = {round(-r_bore, 6), round(r_bore, 6)} if r_bore > 0 else set()
+        for hy in sorted(set(hole_ys)):
+            for x in (hy - r_hole, hy + r_hole):
+                if round(x, 6) in drawn:
+                    continue
+                drawn.add(round(x, 6))
+                add_left(LineEntity(kind="line", layer="HIDDEN", start=(x, 0.0), end=(x, th), source_id=source_id))
         dims.append(
             {
                 "kind": "diameter",
@@ -1608,12 +1612,12 @@ def build_bearing_cap_geometry(
                 first_h = hi
 
     # Left View (左视图: stepped external side elevation, 高平齐 & 宽相等)
-    l_out_idx = add_l(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=outer_pts, closed=True, source_id=source_id))
-    add_l(LineEntity(kind="line", layer="OUTLINE", start=(-rs, tf), end=(rs, tf), source_id=source_id))
+    add_l(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=outer_pts, closed=True, source_id=source_id))
+    # The closed outline already includes the spigot top. Dimension the existing shoulder.
+    spigot_line_idx = add_l(LineEntity(kind="line", layer="OUTLINE", start=(-rs, tf), end=(rs, tf), source_id=source_id))
     add_l(LineEntity(kind="line", layer="CENTER", start=(0.0, -2.0), end=(0.0, th + 2.0), source_id=source_id))
     for x_hid, y_top in ((-rb, z_floor), (rb, z_floor), (-r_rec, th), (r_rec, th)):
         add_l(LineEntity(kind="line", layer="HIDDEN", start=(x_hid, z_floor if abs(x_hid) == r_rec else 0.0), end=(x_hid, y_top), source_id=source_id))
-    spigot_line_idx = add_l(LineEntity(kind="line", layer="OUTLINE", start=(-rs, th), end=(rs, th), source_id=source_id))
 
     dims: list[dict[str, Any]] = [
         {"kind": "diameter", "value": params.bolt_circle_diameter if params.hole_count >= 2 else params.flange_diameter, "source_id": source_id, "owner_view": "front", "target_entity_index": pitch_span_idx, "orientation": "horizontal", "prefix": "⌀", "param_key": "bolt_circle_diameter" if params.hole_count >= 2 else "outer_diameter"},

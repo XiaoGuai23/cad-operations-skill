@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 import hashlib
 import inspect
 import json
-from math import cos, hypot, isfinite, radians, sin
+from math import cos, hypot, isfinite, radians, sin, ulp
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -71,6 +71,9 @@ from cad_skill_core.revision.common import (
 )
 from cad_skill_core.revision.drawing_set import check_drawing_set, measure_feature
 from cad_skill_core.inspection.project_editability import load_project_rules, project_editability_check
+from cad_skill_core.inspection.drawing_quality import drawing_quality_check, load_quality_rules
+from cad_skill_core.fonts.dxf_text import decode_dxf_text
+from cad_skill_core.inspection.revision_scope import match_planned_additions, structural_changes
 from cad_skill_core.revision.ledger import carried_ledger, check_ledger, validate_ledger
 from cad_skill_core.revision.local_review import analyze_documents
 from cad_skill_core.revision.post_verify import (
@@ -231,9 +234,11 @@ _GROUP_MULT_DIAM_RE = re.compile(
 )
 
 
-def _iter_virtual_geom_primitives(ent: Any, depth: int = 0) -> list[Any]:
+def _iter_virtual_geom_primitives(ent: Any, depth: int = 0, *, project_doc=None) -> list[Any]:
     if depth >= 12:
         return []
+    if project_doc is not None:
+        from cad_skill_core.inspection.dimension_evidence import is_plottable
     out: list[Any] = []
     dt = ent.dxftype()
     if dt == "INSERT":
@@ -253,8 +258,15 @@ def _iter_virtual_geom_primitives(ent: Any, depth: int = 0) -> list[Any]:
             except Exception:
                 continue
             for ve in v_ents:
+                if project_doc is not None and ve.dxftype() in {"INSERT", "CIRCLE", "ARC", "LINE"}:
+                    # Resolve layer 0 on the transient copy only. A hidden parent
+                    # suppresses its entire subtree, including every array cell.
+                    if ve.dxf.layer == "0":
+                        ve.dxf.layer = ent.dxf.layer
+                    if not is_plottable(project_doc, ve):
+                        continue
                 if ve.dxftype() == "INSERT":
-                    out.extend(_iter_virtual_geom_primitives(ve, depth + 1))
+                    out.extend(_iter_virtual_geom_primitives(ve, depth + 1, project_doc=project_doc))
                 else:
                     out.append(ve)
     elif dt == "LWPOLYLINE":
@@ -303,8 +315,17 @@ def _cross_check_geometry_associations(
     rel_tol: float = 0.02,
     unverified_out: list[dict[str, Any]] | None = None,
     verify_mm_display: bool = False,
+    project_observations: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Verify native DIMENSIONs, group callouts, HATCH hole islands, and leader callouts against modelspace geometry."""
+    project_check = project_observations is not None
+    if project_check:
+        from cad_skill_core.inspection.dimension_evidence import (
+            inspect_dimension_text, is_plottable, overall_span_candidates, supports_radial_point,
+        )
+
+        if unverified_out is None:
+            unverified_out = []
     insunits = int(getattr(doc, "units", 0) or 0)
     abs_tol_doc = _mm_to_doc_units(abs_tol, insunits)
     concentric_tol_doc = _mm_to_doc_units(1.0, insunits)
@@ -346,11 +367,13 @@ def _cross_check_geometry_associations(
     # Collect all circular/arc carriers `(handle, cx, cy, radius, is_solid_circle)` (including bulge arcs & INSERT virtuals)
     # plus all linear segments `(ax, ay, bx, by, seg_len, handle)` and geometric feature points for orphan/span checks.
     skip_solid_layers = {"CENTER", "FRAME", "BORDER", "TITLE", "DIM", "HATCH", "TEXT"}
-    all_circle_carriers: list[tuple[str, float, float, float, bool]] = []
+    all_circle_carriers: list[tuple[str, float, float, float, bool, Any]] = []
     solid_circles_list: list[tuple[str, float, float, float]] = []
     geom_segments: list[tuple[float, float, float, float, float, str]] = []
     geom_feature_pts: list[tuple[float, float]] = []
     geom_feature_circles: list[tuple[float, float, float]] = []
+    closed_contours = []
+    hidden_contours = set()
 
     for ent in alive:
         dt = ent.dxftype()
@@ -360,12 +383,16 @@ def _cross_check_geometry_associations(
             continue
         eh = str(ent.dxf.handle).upper()
         lyr_u = str(ent.dxf.get("layer", "") or "").upper()
+        if project_check and dt in {"CIRCLE", "ARC", "LINE", "LWPOLYLINE", "INSERT"} and not is_plottable(doc, ent):
+            if dt in {"CIRCLE", "LWPOLYLINE"}:
+                hidden_contours.add(eh)
+            continue
         if dt in {"CIRCLE", "ARC"} and ent.dxf.hasattr("center") and ent.dxf.hasattr("radius"):
             r_v = float(ent.dxf.radius)
             if r_v > min_rad_doc:
                 cx_v, cy_v = circle_wcs_map.get(eh, _circle_wcs_xy(ent))
                 is_solid_c = (dt == "CIRCLE") and (lyr_u not in skip_solid_layers)
-                all_circle_carriers.append((eh, cx_v, cy_v, r_v, is_solid_c))
+                all_circle_carriers.append((eh, cx_v, cy_v, r_v, is_solid_c, ent if project_check else None))
                 geom_feature_pts.extend([(cx_v, cy_v), (cx_v - r_v, cy_v), (cx_v + r_v, cy_v), (cx_v, cy_v - r_v), (cx_v, cy_v + r_v)])
                 geom_feature_circles.append((cx_v, cy_v, r_v))
                 if dt == "ARC":
@@ -388,11 +415,13 @@ def _cross_check_geometry_associations(
                 geom_segments.append((sx, sy, ex, ey, sl, eh))
         elif dt in {"LWPOLYLINE", "INSERT"}:
             if dt == "LWPOLYLINE":
+                if project_check and ent.closed and not ent.has_arc and lyr_u not in skip_solid_layers:
+                    closed_contours.append(ent)
                 for vx, vy in ent.get_points("xy"):
                     geom_feature_pts.append((float(vx), float(vy)))
-            elif dt == "INSERT" and ent.dxf.hasattr("insert"):
+            elif not project_check and dt == "INSERT" and ent.dxf.hasattr("insert"):
                 geom_feature_pts.append((float(ent.dxf.insert.x), float(ent.dxf.insert.y)))
-            for ve in _iter_virtual_geom_primitives(ent):
+            for ve in _iter_virtual_geom_primitives(ent, project_doc=doc if project_check else None):
                 vdt = ve.dxftype()
                 vl_u = str(ve.dxf.get("layer", lyr_u) or lyr_u)
                 if vl_u == "0" and lyr_u and lyr_u != "0":
@@ -403,7 +432,7 @@ def _cross_check_geometry_associations(
                     if vr > min_rad_doc:
                         vcx, vcy = _circle_wcs_xy(ve)
                         is_sc = (vdt == "CIRCLE") and (vl_u not in skip_solid_layers)
-                        all_circle_carriers.append((eh, vcx, vcy, vr, is_sc))
+                        all_circle_carriers.append((eh, vcx, vcy, vr, is_sc, ve if project_check else None))
                         geom_feature_pts.extend([(vcx, vcy), (vcx - vr, vcy), (vcx + vr, vcy), (vcx, vcy - vr), (vcx, vcy + vr)])
                         geom_feature_circles.append((vcx, vcy, vr))
                         if is_sc:
@@ -415,7 +444,8 @@ def _cross_check_geometry_associations(
                     geom_feature_pts.extend([(vsx, vsy), (vex, vey)])
                     if vsl > 1e-9:
                         geom_segments.append((vsx, vsy, vex, vey, vsl, eh))
-        else:
+        elif not project_check:
+            # A bounding box corner alone does not establish a dimension target.
             try:
                 from ezdxf import bbox as _ez_bbox
 
@@ -438,11 +468,21 @@ def _cross_check_geometry_associations(
             from cad_skill_core.revision.post_verify import _extract_part_contours_2d
 
             part_polys_doc = _extract_part_contours_2d(doc)
+            if hidden_contours:
+                part_polys_doc = [row for row in part_polys_doc if row[0] not in hidden_contours]
         except Exception:
             part_polys_doc = []
 
-    def _count_matching_solid_circles_doc(exp_r_doc: float, anchor_xy: tuple[float, float] | None) -> int:
-        r_tol_d = max(abs_tol_doc, exp_r_doc * rel_tol)
+    def outside_limit(measured: float, claimed: float, limit: float) -> bool:
+        # A decimal boundary such as 100.01 - 100 is not exact in binary.
+        if project_check:
+            limit += 2 * ulp(max(abs(measured), abs(claimed)))
+        return abs(measured - claimed) > limit
+
+    def _count_matching_solid_circles_doc(
+        exp_r_doc: float, anchor_xy: tuple[float, float] | None, radius_tol: float = abs_tol_doc,
+    ) -> int:
+        r_tol_d = max(radius_tol, exp_r_doc * rel_tol)
         if anchor_xy is not None and part_polys_doc:
             from cad_skill_core.revision.post_verify import _point_in_poly_2d
 
@@ -455,9 +495,9 @@ def _cross_check_geometry_associations(
                         return sum(
                             1
                             for _, cx_s, cy_s, cr_s in solid_circles_list
-                            if abs(cr_s - exp_r_doc) <= r_tol_d and _point_in_poly_2d(cx_s, cy_s, poly)
+                            if not outside_limit(cr_s, exp_r_doc, r_tol_d) and _point_in_poly_2d(cx_s, cy_s, poly)
                         )
-        return sum(1 for _, _, _, cr_s in solid_circles_list if abs(cr_s - exp_r_doc) <= r_tol_d)
+        return sum(1 for _, _, _, cr_s in solid_circles_list if not outside_limit(cr_s, exp_r_doc, r_tol_d))
 
     def _has_feature_along_axis(px: float, py: float, ux: float, uy: float, tol_proj: float) -> bool:
         target_s = px * ux + py * uy
@@ -491,6 +531,14 @@ def _cross_check_geometry_associations(
         dtype = int(ent.dxf.get("dimtype", 0)) & 7
 
         dimlfac = 1.0 if dtype in {2, 5} else resolve_effective_dimlfac(doc, ent)
+        # An order in mm constrains both the drawing geometry (INSUNITS)
+        # and the measured size. Reduction scales must not amplify that
+        # allowance. Keep the original unit conversion for the general audit.
+        display_abs = abs_tol_doc * dimlfac
+        geom_abs = abs_tol_doc
+        if project_check and display_abs > abs_tol:
+            display_abs = abs_tol
+            geom_abs = abs_tol / dimlfac
 
         true_def_val: float | None = None
         try:
@@ -505,7 +553,21 @@ def _cross_check_geometry_associations(
             except Exception:
                 pass
 
-        cleaned_raw = _MTEXT_CTRL_RE.sub("", raw_text).strip()
+        decoded_label = decode_dxf_text(raw_text) if project_check else raw_text
+        cleaned_raw = _MTEXT_CTRL_RE.sub("", decoded_label).strip()
+        if project_observations is not None:
+            observed = {
+                "handle": handle, "layout": "Model", "dimtype": dtype, "raw_text": raw_text,
+                "dimstyle": str(ent.dxf.get("dimstyle", "Standard")), "dimlfac": dimlfac,
+                "measured_geometry_value": true_def_val,
+                "absolute_tolerance_display": display_abs, "absolute_tolerance_drawing": geom_abs,
+            }
+            project_observations.append(observed)
+            if dtype not in {0, 1, 3, 4}:
+                # Linear tolerances in mm cannot decide angles or ordinate dimensions.
+                if unverified_out is not None:
+                    unverified_out.append({"code": "unsupported_dimension_type", **observed})
+                continue
         if true_def_val is None or true_def_val <= 1e-9:
             is_nontrivial = bool(
                 (cleaned_raw and cleaned_raw != "<>")
@@ -525,41 +587,48 @@ def _cross_check_geometry_associations(
                 )
             continue
 
-        displayed_val, is_thread = _parse_displayed_nominal(raw_text, measured_value=true_def_val)
-        if is_thread:
-            continue
-
-        # When `dxf.text` is `""` or `"<>"`, inspect rendered `*D` block text (if present) and fall back to `true_def_val`
-        # A prefix such as ⌀<> is expanded using the computed value by the parser.
-        # In mm delivery also inspect what the anonymous dimension block actually plots.
-        check_mm_block = verify_mm_display and insunits == 4 and dtype not in {2, 5}
-        if displayed_val is None or (check_mm_block and "<>" in raw_text):
-            blk_nom = _extract_rendered_dim_block_nominal(
-                doc, ent, measured_value=true_def_val, include_ez=check_mm_block,
-            )
-            if blk_nom is not None:
-                tol_b = max(abs_tol_doc * dimlfac, abs(blk_nom) * rel_tol)
-                if abs(blk_nom - true_def_val) > tol_b:
-                    findings.append(
-                        {
-                            "code": "DIMENSION_TEXT_GEOMETRY_MISMATCH",
-                            "handle": handle,
-                            "raw_text": raw_text,
-                            "displayed_value": round(blk_nom, 6),
-                            "measured_geometry_value": round(true_def_val, 6),
-                            "delta": round(abs(blk_nom - true_def_val), 6),
-                            "message_zh": (
-                                f"默认测量标注 #{handle} 缓存几何块显示为 {blk_nom:g}，但定义点真实尺寸为 "
-                                f"{true_def_val:.4g}（偏差 {abs(blk_nom - true_def_val):.4g}）"
-                            ),
-                        }
-                    )
-                    continue
+        blk_nom = None
+        if project_check:
+            cleaned_txt, displayed_val, blk_nom = inspect_dimension_text(doc, ent, observed, unverified_out)
+            observed["displayed_value"] = displayed_val
+            if not has_any_model_geometry:
+                unverified_out.append({"code": "missing_dimension_target", "handle": handle})
+        else:
+            displayed_val, is_thread = _parse_displayed_nominal(raw_text, measured_value=true_def_val)
+            if is_thread:
+                continue
+            cleaned_txt = _MTEXT_CTRL_RE.sub("", raw_text).replace("%%c", "⌀").replace("%%C", "⌀")
+            check_mm_block = verify_mm_display and insunits == 4 and dtype not in {2, 5}
+            if displayed_val is None or (check_mm_block and "<>" in raw_text):
+                blk_nom = _extract_rendered_dim_block_nominal(
+                    doc, ent, measured_value=true_def_val, include_ez=check_mm_block,
+                )
+        if blk_nom is not None:
+            tol_b = max(display_abs, abs(blk_nom) * rel_tol)
+            # Allow rounding only for automatic displays, never for edges or explicit overrides.
+            if project_check and "display_decimals" in observed:
+                tol_b = max(tol_b, 0.5 * 10 ** (-observed["display_decimals"]))
+            if outside_limit(blk_nom, true_def_val, tol_b):
+                findings.append(
+                    {
+                        "code": "DIMENSION_TEXT_GEOMETRY_MISMATCH",
+                        "handle": handle,
+                        "raw_text": raw_text,
+                        "displayed_value": round(blk_nom, 6),
+                        "measured_geometry_value": round(true_def_val, 6),
+                        "delta": round(abs(blk_nom - true_def_val), 6),
+                        "message_zh": (
+                            f"{'标注' if project_check else '默认测量标注'} #{handle} 缓存几何块显示为 {blk_nom:g}，但定义点真实尺寸为 "
+                            f"{true_def_val:.4g}（偏差 {abs(blk_nom - true_def_val):.4g}）"
+                        ),
+                    }
+                )
+                continue
         if displayed_val is None:
             effective_val = true_def_val
         else:
-            tol = max(abs_tol_doc * dimlfac, abs(displayed_val) * rel_tol)
-            if abs(displayed_val - true_def_val) > tol:
+            tol = max(display_abs, abs(displayed_val) * rel_tol)
+            if outside_limit(displayed_val, true_def_val, tol):
                 findings.append(
                     {
                         "code": "DIMENSION_TEXT_GEOMETRY_MISMATCH",
@@ -577,8 +646,6 @@ def _cross_check_geometry_associations(
                 continue
             effective_val = displayed_val
 
-        cleaned_txt = _MTEXT_CTRL_RE.sub("", raw_text).replace("%%c", "⌀").replace("%%C", "⌀")
-
         # 1a. Check `N×⌀D` / `N×RD` group callout multiplicity prefix `N` against surviving CIRCLEs!
         m_grp = _GROUP_MULT_DIAM_RE.match(cleaned_txt)
         if m_grp and solid_circles_list:
@@ -595,7 +662,9 @@ def _cross_check_geometry_associations(
                 elif ent.dxf.hasattr("defpoint"):
                     dp = ent.dxf.defpoint
                     anc_xy_d = (float(dp.x), float(dp.y))
-                actual_cnt = _count_matching_solid_circles_doc(exp_r_doc, anc_xy_d)
+                actual_cnt = _count_matching_solid_circles_doc(
+                    exp_r_doc, anc_xy_d, geom_abs / (2 if project_check and not is_rad_grp else 1),
+                )
                 if actual_cnt != claimed_cnt:
                     findings.append(
                         {
@@ -627,11 +696,14 @@ def _cross_check_geometry_associations(
                     if ent.dxf.hasattr("defpoint4")
                     else (effective_val / dimlfac)
                 )
-            c_tol = max(concentric_tol_doc, dim_r_geom * 0.12)
+            c_tol = (max(1e-9, geom_abs, dim_r_geom * rel_tol) if project_check
+                     else max(concentric_tol_doc, dim_r_geom * 0.12))
             concentric_carriers = [
                 (ch_c, cx_c, cy_c, cr_c)
-                for ch_c, cx_c, cy_c, cr_c, _ in all_circle_carriers
+                for ch_c, cx_c, cy_c, cr_c, _, carrier in all_circle_carriers
                 if hypot(cx_c - dcx, cy_c - dcy) <= c_tol
+                and (not project_check or supports_radial_point(carrier, ent.dxf.defpoint4)
+                     or (dtype == 3 and supports_radial_point(carrier, p0)))
             ]
             if not concentric_carriers:
                 findings.append(
@@ -648,8 +720,13 @@ def _cross_check_geometry_associations(
                 )
                 continue
             claimed_r_doc = (effective_val / dimlfac) if dtype == 4 else (effective_val / (2.0 * dimlfac))
-            tol_r = max(abs_tol_doc, abs(claimed_r_doc) * rel_tol)
-            if not any(abs(cr_c - claimed_r_doc) <= tol_r for _, _, _, cr_c in concentric_carriers):
+            tol_r = max(geom_abs / (2 if project_check and dtype == 3 else 1), abs(claimed_r_doc) * rel_tol)
+            if project_check:
+                candidates = [h for h, _, _, r in concentric_carriers if not outside_limit(r, claimed_r_doc, tol_r)]
+                observed["circle_candidates"] = candidates
+                if len(candidates) > 1 and unverified_out is not None:
+                    unverified_out.append({"code": "ambiguous_radial_target", "handle": handle, "candidates": candidates})
+            if not any(not outside_limit(cr_c, claimed_r_doc, tol_r) for _, _, _, cr_c in concentric_carriers):
                 best_carrier = min(concentric_carriers, key=lambda item: abs(item[3] - claimed_r_doc))
                 actual_val_c = (best_carrier[3] if dtype == 4 else 2.0 * best_carrier[3]) * dimlfac
                 findings.append(
@@ -661,8 +738,8 @@ def _cross_check_geometry_associations(
                         "actual_circle_diameter": round(2.0 * best_carrier[3] * dimlfac, 6),
                         "delta": round(abs(effective_val - actual_val_c), 6),
                         "message_zh": (
-                            f"径向/直径标注 #{handle} 指示尺寸为 {effective_val:g}，但同心圆 #{best_carrier[0]} "
-                            f"真实尺寸为 {actual_val_c:.4g}"
+                            f"径向/直径标注 #{handle} 指示尺寸为 {effective_val:.12g}，但同心圆 #{best_carrier[0]} "
+                            f"真实尺寸为 {actual_val_c:.12g}"
                         ),
                     }
                 )
@@ -673,18 +750,30 @@ def _cross_check_geometry_associations(
             p2, p3 = ent.dxf.defpoint2, ent.dxf.defpoint3
             p2x, p2y = float(p2.x), float(p2.y)
             p3x, p3y = float(p3.x), float(p3.y)
-            if any(sym in cleaned_txt for sym in ("⌀", "∅", "Ø", "ø", "Φ", "φ")):
+            is_diameter = any(sym in cleaned_txt for sym in ("⌀", "∅", "Ø", "ø", "Φ", "φ"))
+            if is_diameter:
                 mid_x = 0.5 * (p2x + p3x)
                 mid_y = 0.5 * (p2y + p3y)
                 concentric = [
                     (ch_c, cr_c)
-                    for ch_c, cx_c, cy_c, cr_c, is_sc in all_circle_carriers
-                    if is_sc and hypot(cx_c - mid_x, cy_c - mid_y) <= concentric_tol_doc
+                    for ch_c, cx_c, cy_c, cr_c, is_sc, _ in all_circle_carriers
+                        if is_sc and hypot(cx_c - mid_x, cy_c - mid_y) <= (max(1e-9, geom_abs) if project_check else concentric_tol_doc)
                 ]
+                if project_check and len(concentric) > 1:
+                    # For a rim around a bore, each endpoint can be within
+                    # tolerance while the full diameter exceeds it. Select by
+                    # the definition points, then compare the complete span.
+                    radial_span = hypot(p3x - p2x, p3y - p2y) / 2
+                    endpoint_tol = max(1e-9, geom_abs, 2 * radial_span * rel_tol)
+                    concentric = [(h, r) for h, r in concentric if not outside_limit(r, radial_span, endpoint_tol)]
+                    observed["circle_candidates"] = [h for h, _ in concentric]
+                    if len(concentric) > 1:
+                        unverified_out.append({"code": "ambiguous_radial_target", "handle": handle,
+                                               "candidates": observed["circle_candidates"]})
                 if len(concentric) == 1:
                     actual_d = 2.0 * concentric[0][1] * dimlfac
-                    tol_c = max(abs_tol_doc * dimlfac, abs(effective_val) * rel_tol)
-                    if abs(effective_val - actual_d) > tol_c:
+                    tol_c = max(display_abs, abs(effective_val) * rel_tol)
+                    if outside_limit(effective_val, actual_d, tol_c):
                         findings.append(
                             {
                                 "code": "DIAMETER_DIM_CIRCLE_MISMATCH",
@@ -694,8 +783,8 @@ def _cross_check_geometry_associations(
                                 "actual_circle_diameter": round(actual_d, 6),
                                 "delta": round(abs(effective_val - actual_d), 6),
                                 "message_zh": (
-                                    f"直径标注 #{handle} 显示 {effective_val:g}，但所指圆 #{concentric[0][0]} "
-                                    f"真实直径为 {actual_d:.4g}"
+                                    f"直径标注 #{handle} 显示 {effective_val:.12g}，但所指圆 #{concentric[0][0]} "
+                                    f"真实直径为 {actual_d:.12g}"
                                 ),
                             }
                         )
@@ -712,9 +801,46 @@ def _cross_check_geometry_associations(
                     ang_r = radians(float(ent.dxf.get("angle", 0.0)))
                     dux, duy = cos(ang_r), sin(ang_r)
                 span_doc = effective_val / max(dimlfac, 1e-9)
-                tol_proj = max(abs_tol_doc * 1.5, span_doc * rel_tol)
+                tol_proj = max(geom_abs * (1 if project_check else 1.5), span_doc * rel_tol)
                 p2_has_feat = _has_feature_along_axis(p2x, p2y, dux, duy, tol_proj)
                 p3_has_feat = _has_feature_along_axis(p3x, p3y, dux, duy, tol_proj)
+                matched_edge_len: float | None = None
+                matched_edge_h: str | None = None
+                if project_check and p2_has_feat and p3_has_feat:
+                    # Coordinates projected on one axis may belong to another view.
+                    # Treat such points as candidates unless there is local support.
+                    eps = max(tol_proj, 1e-9)
+                    def local_support(x, y):
+                        return any(hypot(fx - x, fy - y) <= eps for fx, fy in geom_feature_pts) or any(
+                            abs(hypot(cx - x, cy - y) - radius) <= eps for cx, cy, radius in geom_feature_circles
+                        )
+
+                    local = [local_support(p2x, p2y), local_support(p3x, p3y)]
+                    observed["definition_points"] = [[p2x, p2y], [p3x, p3y]]
+                    observed["local_feature_support"] = local
+                    if all(local):
+                        edges = [(h, abs((bx - ax) * dux + (by - ay) * duy)) for ax, ay, bx, by, _, h in geom_segments
+                                 if (hypot(ax - p2x, ay - p2y) <= eps and hypot(bx - p3x, by - p3y) <= eps)
+                                 or (hypot(bx - p2x, by - p2y) <= eps and hypot(ax - p3x, ay - p3y) <= eps)]
+                    else:
+                        edges = overall_span_candidates(
+                            closed_contours, solid_circles_list, p2, p3, dux, duy, eps, is_diameter,
+                        )
+                        observed["outline_candidates"] = [h for h, _ in edges]
+                        if not edges:
+                            unverified_out.append({"code": "projection_only_dimension_target", "handle": handle,
+                                                   "definition_points": observed["definition_points"],
+                                                   "local_feature_support": local})
+                    observed["edge_candidates"] = [h for h, _ in edges]
+                    if len(edges) > 1:
+                        unverified_out.append({"code": "ambiguous_linear_target", "handle": handle,
+                                               "candidates": observed["edge_candidates"]})
+                    elif len(edges) == 1:
+                        # Endpoint tolerances can add up. Measure the selected edge independently.
+                        edge_handle, edge_span = edges[0]
+                        observed["edge_projected_span"] = edge_span * dimlfac
+                        if outside_limit(edge_span, span_doc, tol_proj):
+                            matched_edge_h, matched_edge_len = edge_handle, edge_span
 
                 if not p2_has_feat and not p3_has_feat:
                     findings.append(
@@ -732,19 +858,21 @@ def _cross_check_geometry_associations(
 
                 if not p2_has_feat or not p3_has_feat:
                     # Check if the anchored end sits on a parallel geometric edge whose length changed (desynced linear dim)
-                    matched_edge_len: float | None = None
-                    matched_edge_h: str | None = None
                     anch_x, anch_y = (p2x, p2y) if p2_has_feat else (p3x, p3y)
                     for sax, say, sbx, sby, slen, sh in geom_segments:
                         sux, suy = (sbx - sax) / slen, (sby - say) / slen
                         if abs(sux * duy - suy * dux) > 0.05:
                             continue
+                        if project_check and min(hypot(anch_x - sax, anch_y - say),
+                                                 hypot(anch_x - sbx, anch_y - sby)) > max(tol_proj, 1e-9):
+                            continue
                         proj_a = abs((anch_x - sax) * dux + (anch_y - say) * duy)
                         proj_b = abs((anch_x - sbx) * dux + (anch_y - sby) * duy)
-                        if min(proj_a, proj_b) <= tol_proj and abs(slen - span_doc) > tol_proj:
+                        if min(proj_a, proj_b) <= tol_proj and outside_limit(slen, span_doc, tol_proj):
                             matched_edge_len = slen
                             matched_edge_h = sh
                             break
+                if not p2_has_feat or not p3_has_feat or matched_edge_len is not None:
                     if matched_edge_len is not None and matched_edge_h is not None:
                         findings.append(
                             {
@@ -773,6 +901,11 @@ def _cross_check_geometry_associations(
                             }
                         )
                     continue
+
+    if project_observations is not None:
+        # The project tolerance applies to native dimensions only. The ordinary
+        # check still verifies leaders, group notes and hatch islands separately.
+        return findings
 
     # 2. Cross-check MULTILEADER & standalone group TEXT/MTEXT diameter callouts (`⌀20` / `4×⌀14`)
     for ent in alive:
@@ -983,6 +1116,16 @@ def _cross_check_geometry_associations(
     return findings
 
 
+def _check_region_box(box: Sequence[float]) -> None:
+    try:
+        if (not isinstance(box, (str, bytes, dict)) and len(box) == 4
+                and all(not isinstance(box[i], bool) and isfinite(float(box[i])) for i in range(4))):
+            return
+    except (TypeError, ValueError, OverflowError, LookupError):
+        pass
+    raise ValueError("Revision region must have four finite coordinates")
+
+
 def _handles_within_box(doc: ezdxf.document.Drawing, box: Sequence[float], pad: float = 1.0) -> set[str]:
     from ezdxf import bbox
 
@@ -1105,6 +1248,52 @@ def _analyze_documents_batched(
         "batched_region_count": len(merged_regions),
         "issues": dedup_issues,
     }
+
+
+def _preserved_pitch_intersections(before, after, issues, tolerance):
+    """Identify bolt-hole crossings that merely slid on an unchanged pitch circle.
+
+    Local curve review follows each old intersection point. Enlarging a hole
+    moves both intersections with its construction circle even though the
+    center and the two crossings remain. Keep the observations for inspection.
+    """
+    candidates = []
+    for i, issue in enumerate(issues):
+        handles = issue.get("handles") or ()
+        if issue.get("code") != "opened_joint" or len(handles) != 2:
+            continue
+        pair = [before.entitydb.get(str(h).upper()) for h in handles]
+        if not all(e is not None and e.dxftype() == "CIRCLE" for e in pair):
+            continue
+        if pair[1].dxf.layer.upper() == "CENTER":
+            pair.reverse()
+        if pair[0].dxf.layer.upper() == "CENTER":
+            candidates.append((i, *pair))
+    if not candidates:
+        return set()
+    from cad_skill_core.revision.post_verify import detect_bolt_circle_summary_mm
+
+    group = detect_bolt_circle_summary_mm(before.modelspace())
+    if not group or group["count"] < 3:
+        return set()
+    pitches, holes = set(group["pitch_circle_handles"]), set(group["hole_handles"])
+    preserved = set()
+    for index, pitch, hole in candidates:
+        if pitch.dxf.handle not in pitches or hole.dxf.handle not in holes:
+            continue
+        new_pitch, new_hole = (after.entitydb.get(e.dxf.handle) for e in (pitch, hole))
+        if not all(e is not None and e.dxftype() == "CIRCLE" and e.dxf.extrusion == (0, 0, 1)
+                   for e in (pitch, new_pitch, hole, new_hole)):
+            continue
+        radius = pitch.dxf.radius
+        if (pitch.dxf.center != new_pitch.dxf.center or radius != new_pitch.dxf.radius
+                or hole.dxf.center != new_hole.dxf.center or pitch.dxf.center.z != hole.dxf.center.z
+                or pitch.dxf.layer != new_pitch.dxf.layer or hole.dxf.layer != new_hole.dxf.layer
+                or not all(tolerance < e.dxf.radius < radius for e in (hole, new_hole))):
+            continue
+        if abs(pitch.dxf.center.distance(hole.dxf.center) - radius) <= tolerance:
+            preserved.add(index)
+    return preserved
 
 
 def _is_joint_bridged_by_arc(doc: ezdxf.document.Drawing, iss: dict[str, Any], tol: float) -> bool:
@@ -1296,6 +1485,31 @@ def _render_markdown_summary(report: dict[str, Any]) -> str:
                           f"- {origin}，回读 DXF 的 SHA-256 为 `{reopened['readback_dxf_sha256']}`",
                           f"- `{probe['layout']} / {probe['layer']}` 中的 `{probe['entity_type']}`，句柄 `{probe['handle']}`。",
                           "- 在内存中复制并移动该对象，再删除副本。原对象位置保持不变。未操作 CAD 客户端。"])
+    quality = report.get("checks_by_id", {}).get("drawing_quality")
+    if quality:
+        evidence = quality["evidence"]
+        lines.extend(["", "## 项目图纸质量复核", "", f"- 规则 SHA-256 `{evidence['rules_sha256']}`"])
+        precision = evidence["rules"].get("dimensions")
+        if precision:
+            lines.append(
+                f"- 尺寸检查采用绝对偏差 {precision['absolute_mm']:g} mm、相对偏差 {precision['relative']:.6%}，"
+                f"读取 {len(evidence['observations']['dimensions'])} 个模型空间原生标注。"
+            )
+        for label, items in (("不符", evidence["findings"]), ("待确认", evidence["pending"])):
+            for item in items[:20]:
+                location = item.get("selector") or item
+                details = [location.get(k) for k in ("layout", "layer", "label")]
+                handles = item.get("handles") or [item.get("handle"), item.get("edge_handle"), item.get("circle_handle")]
+                details.extend(f"#{h}" for h in handles if h)
+                if "delta" in item:
+                    details.append(f"偏差 {item['delta']}")
+                if item.get("missing_codepoints"):
+                    details.extend(item["missing_codepoints"][:12])
+                detail = " / ".join(str(v) for v in details if v)
+                detail = " ".join(detail.split()).replace("`", "′")[:200]
+                lines.append(f"- {label} `{item['code']}`" + (f"（`{detail}`）" if detail else ""))
+            if len(items) > 20:
+                lines.append(f"- 其余 {len(items) - 20} 项{label}记录见 JSON 明细。")
     project = report.get("checks_by_id", {}).get("project_editability")
     if project:
         evidence = project["evidence"]
@@ -1454,12 +1668,14 @@ def _verify_feature_and_bom_expectations_on_dxf(doc: Any, raw_spec: dict[str, An
 
 
 _AuditSummary = tuple[bool, int, int, float, tuple[LegacyAuditIssue, ...], str, tuple[tuple[str, int], ...]]
-_DXF_AUDIT_SUMMARY_CACHE: OrderedDict[tuple[str, int], _AuditSummary] = OrderedDict()
+_DXF_AUDIT_SUMMARY_CACHE: OrderedDict[tuple[str, int, bool], _AuditSummary] = OrderedDict()
 _DXF_AUDIT_SUMMARY_LOCK = threading.Lock()
 
 
-def _get_cached_dxf_audit_summary(dxf_path: Path, dxf_sha: str, doc: Any) -> _AuditSummary:
-    key = (dxf_sha, id(doc))
+def _get_cached_dxf_audit_summary(
+    dxf_path: Path, dxf_sha: str, doc: Any, *, include_topology: bool = False,
+) -> _AuditSummary:
+    key = (dxf_sha, id(doc), include_topology)
     with _DXF_AUDIT_SUMMARY_LOCK:
         hit = _DXF_AUDIT_SUMMARY_CACHE.get(key)
         if hit is not None:
@@ -1481,8 +1697,10 @@ def _get_cached_dxf_audit_summary(dxf_path: Path, dxf_sha: str, doc: Any) -> _Au
     # ezdxf.audit() repairs the document in place, including undefined styles
     # and layer data. Never let these changes reach the cached source or plot.
     aud = copy.deepcopy(doc).audit()
-    issues = tuple(issue for issue in legacy.issues
-                   if issue.code in {"TAMPERED_DIMENSION_TEXT", "EXPLODED_DIMENSION_FRAGMENT"})
+    retained = {"TAMPERED_DIMENSION_TEXT", "EXPLODED_DIMENSION_FRAGMENT"}
+    if include_topology:
+        retained.update({"DUPLICATE_OVERLAPPING_ENTITY", "OPEN_CONTOUR_GAP"})
+    issues = tuple(issue for issue in legacy.issues if issue.code in retained)
     # Retain only immutable counts, never an entire drawing's advisory findings.
     counts = tuple(sorted(Counter(issue.code for issue in legacy.issues).items()))
     res = (bool(aud.has_errors), len(aud.errors), len(aud.fixes), legacy.health_score, issues, legacy.status, counts)
@@ -1523,6 +1741,28 @@ def _validate_acceptance_outputs(
             raise ValueError(f"Use a separate, unused {ext} redline destination")
 
 
+def _containment_check(summary: dict[str, Any], *, project: bool = False) -> dict[str, Any]:
+    passed = bool(summary.get("passed"))
+    count = int(summary.get("violation_count", 0))
+    return {
+        "id": "project_visual_containment_gate" if project else "visual_containment_gate",
+        "title_zh": ("项目指定图框与标题栏范围检查" if project
+                     else "跨专业图面越界、标题栏侵入与文字/图块碰撞门禁"),
+        "category": "visual_containment",
+        "required_for_tier": True,
+        "applicable": True,
+        "status": "passed" if passed else "failed",
+        "summary_zh": (
+            "图面已检查区域未检出冲突。"
+            + ("" if summary.get("inner_border_mm") else "未识别内图框，越界未验证。")
+            + ("" if summary.get("titleblock_zone_mm") else "未识别标题栏，侵入未验证。")
+            if passed else f"检出 {count} 项图面越界/标题栏侵入/文字或图块碰撞冲突。"
+        ),
+        "evidence": summary,
+        "missing_evidence": [] if passed else ["zero_visual_containment_violations"],
+    }
+
+
 def run_unified_acceptance(
     target_dxf: Path | str,
     *,
@@ -1530,6 +1770,7 @@ def run_unified_acceptance(
     baseline_dxf: Path | str | None = None,
     authorized_handles: Sequence[str] | None = None,
     authorized_region_box: Sequence[float] | None = None,
+    planned_additions: Sequence[dict[str, Any]] | None = None,
     drawing_set_manifest: Path | str | None = None,
     comment_ledger: dict[str, Any] | Path | str | None = None,
     drawing_spec_path: Path | str | None = None,
@@ -1547,6 +1788,7 @@ def run_unified_acceptance(
     output_report_path: Path | str | None = None,
     delivery_output_dir: Path | str | None = None,
     editability_rules: Path | str | None = None,
+    quality_rules: Path | str | None = None,
     visual_gate: bool = False,
     emit_redline_dxf_path: Path | str | None = None,
     emit_redline_png_path: Path | str | None = None,
@@ -1555,15 +1797,24 @@ def run_unified_acceptance(
     """Run unified tiered acceptance (`light` or `delivery`) and return a structured report."""
     if tier not in {"light", "delivery"}:
         raise ValueError(f"unsupported acceptance tier: {tier!r}; expected 'light' or 'delivery'")
+    if planned_additions is not None and (authorized_handles is None or baseline_dxf is None):
+        raise ValueError("Planned additions require a baseline and an explicit original handle set")
+    if isinstance(authorized_handles, (str, bytes, dict)):
+        raise ValueError("Expected a collection of original handles, not a single string or mapping")
+    if authorized_region_box is not None:
+        _check_region_box(authorized_region_box)
 
     dxf_path = Path(target_dxf).expanduser().resolve(strict=True)
     _validate_acceptance_outputs(
         output_report_path, emit_redline_dxf_path, emit_redline_png_path, merkle=merkle_manifest,
         inputs=(dxf_path, baseline_dxf, drawing_set_manifest, comment_ledger, drawing_spec_path,
-                prior_acceptance_report, delivery_evidence_path, ctb_path, editability_rules),
+                prior_acceptance_report, delivery_evidence_path, ctb_path, editability_rules, quality_rules),
     )
     dxf_sha = sha256_file(dxf_path)
     base_dir = dxf_path.parent
+    quality = None
+    if quality_rules is not None:
+        quality, quality_binding = load_quality_rules(Path(quality_rules))
     project_rules = None
     if editability_rules is not None:
         if tier != "delivery":
@@ -1592,6 +1843,8 @@ def run_unified_acceptance(
         }
     }
     checks: list[dict[str, Any]] = []
+    if quality is not None:
+        bound_artifacts["quality_rules"] = quality_binding
     if project_rules is not None:
         bound_artifacts["editability_rules"] = rule_binding
 
@@ -1605,26 +1858,51 @@ def run_unified_acceptance(
     rev_report_data: dict[str, Any] | None = None
     if rev_report_file is not None:
         try:
-            rev_report_data = json.loads(rev_report_file.read_text(encoding="utf-8"))
+            raw_revision = rev_report_file.read_bytes()
+            rev_report_data = json.loads(raw_revision.decode("utf-8-sig"))
             bound_artifacts[rev_report_file.name] = {
                 "path": str(rev_report_file),
-                "sha256": sha256_file(rev_report_file),
+                "sha256": hashlib.sha256(raw_revision).hexdigest(),
             }
-            rec_out_sha = rev_report_data.get("output_sha256") or rev_report_data.get("after_sha256")
             rec_out_path = rev_report_data.get("output_path")
-            if rec_out_sha and (
-                rec_out_path is None or Path(rec_out_path).name == dxf_path.name
-            ):
-                if str(rec_out_sha).lower() != dxf_sha.lower():
+            if rec_out_path and Path(rec_out_path).name != dxf_path.name:
+                # Sibling outputs may share a directory. No field in a sibling
+                # report can identify this revision or grant edit permissions.
+                rev_report_data = {}
+            else:
+                # A current report carries these fields together. Losing any
+                # one must not switch it to the historical change-log path.
+                scope_keys = {"authorized_handles", "planned_additions", "new_sha256"}
+                if scope_keys.intersection(rev_report_data):
+                    handles = rev_report_data.get("authorized_handles")
+                    if (not scope_keys.issubset(rev_report_data) or not isinstance(handles, list)
+                            or not all(isinstance(h, str) and h.strip() for h in handles)
+                            or not isinstance(rev_report_data["planned_additions"], list)
+                            or (rev_report_data.get("schema") == "cad-revision-report/v1"
+                                and "output_sha256" not in rev_report_data)):
+                        raise ValueError("修订报告缺少完整的原图元授权、新增计划或目标版本。")
+                if rev_report_data.get("enforce_region_box_preservation"):
+                    _check_region_box(rev_report_data.get("region_box"))
+                before_hashes = {str(rev_report_data[k]).lower() for k in ("baseline_sha256", "before_sha256")
+                                 if k in rev_report_data}
+                if len(before_hashes) > 1:
+                    raise ValueError("修订报告中的 baseline_sha256 与 before_sha256 不一致。")
+                # Check every supplied target digest, including the IR/NL name.
+                output_hashes = {k: rev_report_data[k] for k in ("output_sha256", "after_sha256", "new_sha256")
+                                 if k in rev_report_data}
+                for field, rec_out_sha in output_hashes.items():
+                    if str(rec_out_sha).lower() == dxf_sha.lower():
+                        continue
                     stale_records.append(
                         {
                             "record": rev_report_file.name,
                             "code": "STALE_REVISION_REPORT_HASH",
+                            "field": field,
                             "recorded_sha256": rec_out_sha,
                             "current_sha256": dxf_sha,
                         }
                     )
-                else:
+                if output_hashes and not stale_records:
                     verified_records.append(rev_report_file.name)
             for rel_name, exp_sha in (rev_report_data.get("comment_artifacts") or {}).items():
                 art_p = _resolve_contained_secondary_path(
@@ -1651,6 +1929,7 @@ def run_unified_acceptance(
                         }
                     )
         except Exception as exc:
+            rev_report_data = None
             stale_records.append({"record": rev_report_file.name, "code": "CORRUPT_REVISION_REPORT", "error": str(exc)})
 
     comm_report_file = _discover_companion_file(base_dir, ("comment-report.json", "comments/comment-report.json"))
@@ -1682,6 +1961,8 @@ def run_unified_acceptance(
             prior_acc_candidate,
             expected_target_dxf=dxf_path,
             expected_editability_rules=editability_rules,
+            expected_quality_rules=quality_rules,
+            expected_baseline_dxf=baseline_dxf,
         )
         if not fresh_check["fresh"]:
             stale_records.append(
@@ -1742,10 +2023,14 @@ def run_unified_acceptance(
     # -------------------------------------------------------------------------
     # Check 2: Geometry Structure & Dimension Truth (`geometry_and_dimension_truth`)
     # -------------------------------------------------------------------------
-    dxf_has_errors, dxf_error_count, dxf_fix_count, health_score, dimension_issues, legacy_status, legacy_counts = (
-        _get_cached_dxf_audit_summary(dxf_path, dxf_sha, doc)
+    dxf_has_errors, dxf_error_count, dxf_fix_count, health_score, audit_issues, legacy_status, legacy_counts = (
+        _get_cached_dxf_audit_summary(
+            dxf_path, dxf_sha, doc,
+            include_topology=bool(quality and (quality.reject_gaps_on or quality.reject_duplicates_on)),
+        )
     )
-    tampered_issues = [issue.to_dict() for issue in dimension_issues]
+    tampered_issues = [issue.to_dict() for issue in audit_issues
+                       if issue.code in {"TAMPERED_DIMENSION_TEXT", "EXPLODED_DIMENSION_FRAGMENT"}]
     unverified_dims: list[dict[str, Any]] = list(pre_audit_unverified_dims)
     assoc_mismatches = list(pre_audit_assoc_mismatches)
 
@@ -1841,7 +2126,7 @@ def run_unified_acceptance(
     # -------------------------------------------------------------------------
     resolved_baseline: Path | None = None
     inferred_allowed_handles: set[str] | None = (
-        {str(h) for h in authorized_handles} if authorized_handles is not None else None
+        {str(h).upper() for h in authorized_handles} if authorized_handles is not None else None
     )
     revision = rev_report_data if isinstance(rev_report_data, dict) else {}
     recorded_source = revision.get("source_path") or revision.get("source_dxf_path")
@@ -1911,15 +2196,40 @@ def run_unified_acceptance(
                 resolved_baseline = cp_found
                 before_sha = exp_sha_l
                 break
-    if inferred_allowed_handles is None and authorized_region_box is None:
-        pres = revision.get("preservation") or {}
-        if "changed_handles" in pres:
-            inferred_allowed_handles = {str(h) for h in pres["changed_handles"]}
-        elif "touched_handles" in revision:
-            inferred_allowed_handles = {
-                str(h) for key in ("touched_handles", "created_handles", "deleted_handles")
-                for h in (revision.get(key) or [])
-            }
+    scope_source = "explicit" if inferred_allowed_handles is not None else "region"
+    # Retain historic light-tier comparisons only for the exact recorded pair.
+    # Post-edit lists are never a substitute for a formal project's authorization.
+    recorded_pair = bool(
+        rev_report_file and rev_report_file.name in verified_records and recorded_sha and before_sha
+        and str(recorded_sha).lower() == before_sha and revision.get("output_path")
+        and revision.get("status", "passed") in ("applied", "passed") and not revision.get("dry_run")
+    )
+    if not recorded_pair:
+        revision = {}
+    recorded_plan = revision.get("planned_additions")
+    if recorded_plan is not None:
+        # A supplied window can only narrow the plan. Without
+        # independent authorization only light comparisons can use the plan.
+        recorded_handles = {h.upper() for h in revision["authorized_handles"]}
+        if inferred_allowed_handles is not None:
+            inferred_allowed_handles = {h.upper() for h in inferred_allowed_handles} & recorded_handles
+            # A standalone list of original handles grants no new entities.
+            if planned_additions is None:
+                planned_additions = []
+        elif tier == "light" or authorized_region_box is not None:
+            inferred_allowed_handles = recorded_handles
+            planned_additions = recorded_plan
+            scope_source = "recorded_plan"
+    elif (tier == "light" and recorded_pair and inferred_allowed_handles is None
+            and authorized_region_box is None):
+        pres = revision.get("preservation")
+        recorded = pres.get("changed_handles") if isinstance(pres, dict) else None
+        groups = ([recorded] if recorded is not None else
+                  [revision.get(key, []) for key in ("touched_handles", "created_handles", "deleted_handles")]
+                  if "touched_handles" in revision else [])
+        if groups and all(isinstance(group, list) and all(isinstance(h, str) for h in group) for group in groups):
+            inferred_allowed_handles = {h for group in groups for h in group}
+            scope_source = "legacy_hash_bound_report"
 
     if unsafe_baseline_path:
         checks.append(
@@ -1970,9 +2280,31 @@ def run_unified_acceptance(
             "sha256": before_sha,
             "size": resolved_baseline.stat().st_size,
         }
-        before_doc = read_dxf_readonly_cached(resolved_baseline)
+        before_doc = read_dxf_readonly_cached(resolved_baseline, _expected_sha256=before_sha)
+        allowed_new: set[str] = set()
+        addition_errors: list[dict[str, Any]] = []
+        if planned_additions is not None:
+            if scope_source != "recorded_plan":
+                allowed_new, addition_errors = match_planned_additions(before_doc, doc, planned_additions)
+            if recorded_plan is not None and (scope_source == "recorded_plan" or planned_additions != recorded_plan):
+                try:
+                    recorded_new, recorded_errors = match_planned_additions(before_doc, doc, recorded_plan)
+                    addition_errors.extend(recorded_errors)
+                    allowed_new = recorded_new if scope_source == "recorded_plan" else allowed_new & recorded_new
+                except ValueError as exc:
+                    allowed_new.clear()
+                    addition_errors.append({"code": "invalid_recorded_addition_plan", "detail": str(exc)})
+            # A supplied old handle cannot authorize a future entity with that number.
+            inferred_allowed_handles = {
+                h.upper() for h in (inferred_allowed_handles or ()) if h.upper() in before_doc.entitydb
+            } | allowed_new
+        structure_errors = structural_changes(
+            before_doc, doc, resolved_baseline, dxf_path, tolerance=tolerance, permitted_additions=allowed_new,
+            permitted_changes=inferred_allowed_handles,
+        )
         eff_region_box: Sequence[float] | None = authorized_region_box
-        if eff_region_box is None and revision.get("enforce_region_box_preservation") and revision.get("region_box"):
+        if (eff_region_box is None and revision.get("enforce_region_box_preservation")
+                and (tier == "light" or authorized_handles is not None)):
             eff_region_box = revision.get("region_box")
 
         out_box_ok = True
@@ -1991,14 +2323,18 @@ def run_unified_acceptance(
         if eff_region_box is not None:
             from cad_skill_core.revision.post_verify import find_legitimate_group_callout_sync_handles
 
-            if inferred_allowed_handles is None:
-                inferred_allowed_handles = _handles_within_box(before_doc, eff_region_box) | _handles_within_box(
-                    doc, eff_region_box
-                )
-            inferred_allowed_handles |= find_legitimate_group_callout_sync_handles(
-                before_doc, doc, eff_region_box
+            # Geometry-only checks do not see every display change. Combine
+            # both constraints even when the caller supplied no report.
+            window_handles = _handles_within_box(before_doc, eff_region_box) | _handles_within_box(
+                doc, eff_region_box
             )
-            if out_box_ok:
+            window_handles.update(find_legitimate_group_callout_sync_handles(before_doc, doc, eff_region_box))
+            window_handles = {h.upper() for h in window_handles}
+            if inferred_allowed_handles is None:
+                inferred_allowed_handles = window_handles
+            else:
+                inferred_allowed_handles &= window_handles | allowed_new
+            if out_box_ok and planned_additions is None:
                 sb_tmp = snapshot_modelspace(before_doc)
                 sa_tmp = snapshot_modelspace(doc)
                 sb_ci = {str(k).upper(): v for k, v in sb_tmp.items()}
@@ -2023,7 +2359,7 @@ def run_unified_acceptance(
                 set(),
                 tolerance,
             )
-            if not raw_diff:
+            if not raw_diff and not structure_errors:
                 checks.append(
                     {
                         "id": "modification_scope_untouched",
@@ -2045,11 +2381,13 @@ def run_unified_acceptance(
                         "category": "scope_isolation",
                         "required_for_tier": True,
                         "applicable": True,
-                        "status": "pending_confirmation",
+                        "status": "failed" if any(i["code"] == "DXF_DUPLICATE_HANDLE" for i in structure_errors)
+                        else "pending_confirmation",
                         "summary_zh": (
-                            f"检测到 {len(raw_diff)} 个图元相对基线发生变化，但缺少授权修改范围（authorized_handles 或 revision-plan）以确认是否误伤。"
+                            f"相对基线有 {len(raw_diff)} 个模型图元、{len(structure_errors)} 项结构差异，需复核图纸身份和授权修改范围。"
                         ),
-                        "evidence": {"baseline_sha256": before_sha, "unscoped_changes": raw_diff},
+                        "evidence": {"baseline_sha256": before_sha, "unscoped_changes": raw_diff,
+                                     "structural_changes": structure_errors},
                         "missing_evidence": ["authorized_handles_or_revision_plan"],
                     }
                 )
@@ -2063,6 +2401,7 @@ def run_unified_acceptance(
             }
             unexpected = compare_untouched(snap_before, snap_after, exact_allowed, tolerance)
             local_rev = _analyze_documents_batched(before_doc, doc, tolerance=tolerance)
+            pitch_crossings = _preserved_pitch_intersections(before_doc, doc, local_rev.get("issues", []), tolerance)
             torn_closed_joint_keys: set[int] = set()
             collateral_issues: list[dict[str, Any]] = []
             for idx_iss, iss in enumerate(local_rev.get("issues", [])):
@@ -2076,6 +2415,7 @@ def run_unified_acceptance(
                 iss
                 for idx_iss, iss in enumerate(local_rev.get("issues", []))
                 if idx_iss not in torn_closed_joint_keys
+                and idx_iss not in pitch_crossings
                 and iss.get("introduced", True)
                 and iss.get("code") in {"opened_joint", "removed_connected_edge"}
                 and not _is_joint_bridged_by_arc(doc, iss, tolerance)
@@ -2084,12 +2424,14 @@ def run_unified_acceptance(
                     or iss.get("code") == "opened_joint"
                 )
             ]
-            scope_hard_ok = len(unexpected) == 0 and len(collateral_issues) == 0 and out_box_ok
+            scope_hard_ok = not (unexpected or collateral_issues or structure_errors or addition_errors) and out_box_ok
             if not scope_hard_ok:
                 scope_status: CheckStatus = "failed"
                 scope_summary = (
                     f"检测到局部修改误伤非目标图元或闭合轮廓被拉裂：范围外异常变更 {len(unexpected)} 项 "
                     f"({', '.join(('#' + str(u['handle']) + ':' + str(u['change']) if isinstance(u, dict) else '#' + str(u)) for u in unexpected[:6])})"
+                    + (f"，图层、样式、布局等结构异常 {len(structure_errors)} 项" if structure_errors else "")
+                    + (f"，新增对象与计划不符 {len(addition_errors)} 项" if addition_errors else "")
                     + (
                         f"，选区框外几何丢失/异动 {len(out_box_violations)} 处 ({out_box_violations[:3]})"
                         if out_box_violations
@@ -2112,6 +2454,8 @@ def run_unified_acceptance(
             else:
                 scope_status = "passed"
                 scope_summary = f"增量范围核验通过：仅授权范围内的图元更新（共 {len(exact_allowed)} 项），范围外图元零误伤。"
+                if scope_source == "legacy_hash_bound_report":
+                    scope_summary = "与历史报告绑定的两版图纸和变更清单一致。正式交付仍需提供独立授权范围。"
                 scope_missing = []
 
             checks.append(
@@ -2125,10 +2469,16 @@ def run_unified_acceptance(
                     "summary_zh": scope_summary,
                     "evidence": {
                         "baseline_sha256": before_sha,
+                        "scope_source": scope_source,
                         "authorized_handles": sorted(upper_allowed),
+                        "structural_changes": structure_errors,
+                        "planned_additions": planned_additions,
+                        "verified_new_handles": sorted(allowed_new),
+                        "addition_mismatches": addition_errors,
                         "unexpected_mutations": unexpected,
                         "out_of_box_geometry_violations": out_box_violations,
                         "collateral_review_issues": [*collateral_issues, *joint_warnings],
+                        "preserved_pitch_intersections": [local_rev["issues"][i] for i in sorted(pitch_crossings)],
                         "joint_topology_warnings": joint_warnings,
                         "batched_region_count": local_rev.get("batched_region_count"),
                     },
@@ -2791,42 +3141,58 @@ def run_unified_acceptance(
     # Check 8 (Optional): Cross-Discipline Visual Containment & Redline Diagnostic Gate
     # -------------------------------------------------------------------------
     visual_gate_summary: dict[str, Any] | None = None
-    if visual_gate or emit_redline_dxf_path is not None or emit_redline_png_path is not None:
+    quality_visual = None
+    quality_visual_id = "visual_containment_gate"
+    automatic = visual_gate or emit_redline_dxf_path is not None or emit_redline_png_path is not None
+    project_visual = quality is not None and quality.needs_visual_gate and doc.units == 4
+    if automatic or project_visual:
         from cad_skill_core.inspection.visual_gate import run_visual_containment_gate
 
-        visual_gate_summary = run_visual_containment_gate(
-            dxf_path,
-            emit_redline_dxf_path=emit_redline_dxf_path,
-            emit_redline_png_path=emit_redline_png_path,
-        )
-        vg_passed = bool(visual_gate_summary.get("passed"))
-        vg_cnt = int(visual_gate_summary.get("violation_count", 0))
-        checks.append(
-            {
-                "id": "visual_containment_gate",
-                "title_zh": "跨专业图面越界、标题栏侵入与文字/图块碰撞门禁",
-                "category": "visual_containment",
-                "required_for_tier": True,
-                "applicable": True,
-                "status": "passed" if vg_passed else "failed",
-                "summary_zh": (
-                    "图面已检查区域未检出冲突。"
-                    + ("" if visual_gate_summary.get("inner_border_mm") else "未识别内图框，越界未验证。")
-                    + ("" if visual_gate_summary.get("titleblock_zone_mm") else "未识别标题栏，侵入未验证。")
-                    if vg_passed
-                    else f"检出 {vg_cnt} 项图面越界/标题栏侵入/文字或图块碰撞冲突。"
-                ),
-                "evidence": visual_gate_summary,
-                "missing_evidence": [] if vg_passed else ["zero_visual_containment_violations"],
-            }
-        )
+        diagnostics = dict(emit_redline_dxf_path=emit_redline_dxf_path, emit_redline_png_path=emit_redline_png_path)
+        if automatic:
+            visual_gate_summary = run_visual_containment_gate(dxf_path, **diagnostics)
+            checks.append(_containment_check(visual_gate_summary))
+            quality_visual = visual_gate_summary
+        # A wider project boundary must never relax a separately requested
+        # detected-frame check. Only scan twice if the project overrides a box.
+        if project_visual and quality is not None and (
+            not automatic or quality.inner_border_mm or quality.titleblock_zone_mm
+        ):
+            # Write the requested redline at most once, for the first failing check.
+            if visual_gate_summary and visual_gate_summary.get("redline_diagnostic", {}).get("emitted"):
+                diagnostics = {}
+            quality_visual = run_visual_containment_gate(
+                dxf_path, inner_border=quality.inner_border_mm, titleblock_zone=quality.titleblock_zone_mm,
+                **diagnostics,
+            )
+            check = _containment_check(quality_visual, project=automatic)
+            quality_visual_id = check["id"]
+            checks.append(check)
+            if not automatic:
+                visual_gate_summary = quality_visual
+
+    if quality is not None:
+        observations: list[dict[str, Any]] = []
+        unverified: list[dict[str, Any]] = []
+        project_errors: list[dict[str, Any]] = []
+        if quality.dimensions is not None:
+            project_errors = _cross_check_geometry_associations(
+                doc, abs_tol=quality.dimensions.absolute_mm, rel_tol=quality.dimensions.relative,
+                unverified_out=unverified, verify_mm_display=True, project_observations=observations,
+            )
+        checks.append(drawing_quality_check(
+            doc, quality, quality_binding, bound_artifacts["target_dxf"], issues=audit_issues,
+            dimension_observations=observations, dimension_issues=project_errors, unverifiable=unverified,
+            visual=quality_visual if doc.units == 4 else None, formal=formal, visual_check_id=quality_visual_id,
+        ))
 
     # -------------------------------------------------------------------------
     # Aggregate Verdict
     # -------------------------------------------------------------------------
     # A successful check must still describe the bytes that will be published.
     # This includes edits made while a converter or the visual gate was running.
-    for role in ("target_dxf", "baseline_dxf", "editability_rules", "delivery_evidence"):
+    for role in ("target_dxf", "baseline_dxf", "editability_rules", "quality_rules", "delivery_evidence",
+                 "revision-report.json", "nl-revision-report.json"):
         binding = bound_artifacts.get(role)
         if binding and sha256_file(Path(binding["path"])) != binding["sha256"]:
             raise ValueError(f"{role} changed during acceptance; rerun on a stable copy")
@@ -3039,6 +3405,7 @@ _ALLOWED_ACCEPTANCE_DXF_ROLES = frozenset({"target_dxf", "baseline_dxf"})
 _ALLOWED_ACCEPTANCE_JSON_ROLES = frozenset(
     {
         "editability_rules",
+        "quality_rules",
         "delivery_evidence",
         "revision_report",
         "revision-report.json",
@@ -3065,6 +3432,8 @@ def verify_acceptance_report_freshness(
     *,
     expected_target_dxf: Path | str | None = None,
     expected_editability_rules: Path | str | None = None,
+    expected_quality_rules: Path | str | None = None,
+    expected_baseline_dxf: Path | str | None = None,
 ) -> dict[str, Any]:
     """Verify that every artifact bound in `acceptance-report.json` still has its exact SHA-256."""
     rp: Path | None = None
@@ -3098,11 +3467,17 @@ def verify_acceptance_report_freshness(
     extra_roots: list[Path] = [exp_p.parent] if exp_p is not None else []
 
     mismatches: list[str] = []
-    bound = payload.get("bound_artifacts") or {}
-    if not bound and "target_dxf" in payload:
+    bound = payload.get("bound_artifacts")
+    if "bound_artifacts" not in payload and "target_dxf" in payload:
         bound = {"target_dxf": payload["target_dxf"]}
     if not isinstance(bound, dict) or "target_dxf" not in bound:
         return {"fresh": False, "mismatches": ["target_dxf:missing_binding"]}
+    # Only the bound file is opened and independently verified below. Never
+    # let a substituted top-level summary select a different expected digest.
+    target_info = bound["target_dxf"]
+    if "target_dxf" in payload and not _same_json_evidence(payload["target_dxf"], target_info):
+        mismatches.append("target_dxf:binding_mismatch")
+    target_sha = target_info.get("sha256") if isinstance(target_info, dict) else None
     verified: dict[str, Path] = {}
     explicit_rules = (
         Path(expected_editability_rules).expanduser().resolve()
@@ -3111,6 +3486,14 @@ def verify_acceptance_report_freshness(
     indexed = payload.get("checks_by_id")
     project = indexed.get("project_editability") if isinstance(indexed, dict) else None
     checks = payload.get("checks")
+    freshness = indexed.get("artifact_hash_freshness") if isinstance(indexed, dict) else None
+    hash_rows = [c for c in checks if isinstance(c, dict) and c.get("id") == "artifact_hash_freshness"] if isinstance(checks, list) else []
+    if freshness is not None or hash_rows:
+        evidence = freshness.get("evidence") if isinstance(freshness, dict) else None
+        if (not isinstance(evidence, dict) or not _same_json_evidence(hash_rows, [freshness])
+                or evidence.get("target_dxf_sha256") != target_sha
+                or (payload.get("status") == "passed" and freshness.get("status") != "passed")):
+            mismatches.append("artifact_hash_freshness:binding_mismatch")
     rows = [c for c in checks if isinstance(c, dict) and c.get("id") == "project_editability"] if isinstance(checks, list) else []
     if explicit_rules is not None or rows or project is not None or "editability_rules" in bound:
         if "editability_rules" not in bound:
@@ -3119,6 +3502,25 @@ def verify_acceptance_report_freshness(
                 or project.get("status") not in ("passed", "failed", "pending_confirmation")
                 or (payload.get("status") == "passed" and project.get("status") != "passed")):
             mismatches.append("project_editability:invalid_check")
+
+    expected_inputs = {
+        key: Path(value).expanduser().resolve()
+        for key, value in (("editability_rules", expected_editability_rules),
+                           ("quality_rules", expected_quality_rules), ("baseline_dxf", expected_baseline_dxf))
+        if value is not None
+    }
+    if "baseline_dxf" in expected_inputs and "baseline_dxf" not in bound:
+        mismatches.append("baseline_dxf:missing_binding")
+    quality = indexed.get("drawing_quality") if isinstance(indexed, dict) else None
+    quality_rows = [c for c in checks if isinstance(c, dict) and c.get("id") == "drawing_quality"] if isinstance(checks, list) else []
+    if "quality_rules" in expected_inputs or quality_rows or quality is not None or "quality_rules" in bound:
+        if "quality_rules" not in bound:
+            mismatches.append("quality_rules:missing_binding")
+        if (not isinstance(quality, dict) or not _same_json_evidence(quality_rows, [quality])
+                or quality.get("status") not in ("passed", "failed", "pending_confirmation")
+                or quality.get("required_for_tier") is not True
+                or (payload.get("status") == "passed" and quality.get("status") != "passed")):
+            mismatches.append("drawing_quality:invalid_check")
 
     expected_target_sha: str | None = sha256_file(exp_p) if exp_p is not None else None
 
@@ -3143,8 +3545,9 @@ def verify_acceptance_report_freshness(
 
         raw_p_str = info["path"]
         role_extra_roots: list[Path] = list(extra_roots)
-        if role_str == "editability_rules" and explicit_rules is not None:
-            role_extra_roots.append(explicit_rules.parent)
+        expected_input = expected_inputs.get(role_str)
+        if expected_input is not None:
+            role_extra_roots.append(expected_input.parent)
         if (
             required_ext == ".json"
             and role_str == "drawing_spec"
@@ -3164,8 +3567,8 @@ def verify_acceptance_report_freshness(
         if p is None or p.suffix.lower() != required_ext:
             mismatches.append(f"{role_str}:unsafe_path")
             continue
-        if role_str == "editability_rules" and explicit_rules is not None and p != explicit_rules:
-            mismatches.append("editability_rules:unexpected_path")
+        if expected_input is not None and p != expected_input:
+            mismatches.append(f"{role_str}:unexpected_path")
             continue
 
         if not p.is_file():
@@ -3219,6 +3622,27 @@ def verify_acceptance_report_freshness(
             except (OSError, TypeError, ValueError):
                 mismatches.append("formal_dwg_pdf_delivery:invalid_delivery_evidence")
 
+    if isinstance(quality, dict) and "quality_rules" in verified and "target_dxf" in verified:
+        evidence = quality.get("evidence")
+        if (not isinstance(evidence, dict)
+                or evidence.get("rules_sha256") != bound["quality_rules"]["sha256"]
+                or evidence.get("target_sha256") != bound["target_dxf"]["sha256"]):
+            mismatches.append("drawing_quality:binding_mismatch")
+        else:
+            # A hash of the order alone does not establish which effective
+            # thresholds and layer constraints were recorded in the report.
+            try:
+                rules, binding = load_quality_rules(verified["quality_rules"])
+                effective = rules.model_dump(by_alias=True, exclude_defaults=True, exclude_none=True)
+                if (binding["sha256"] != evidence["rules_sha256"]
+                        or not _same_json_evidence(evidence.get("rules"), effective)):
+                    mismatches.append("drawing_quality:rules_mismatch")
+            except (OSError, TypeError, ValueError):
+                mismatches.append("drawing_quality:invalid_rules")
+            if quality.get("status") == "passed" and (
+                    evidence.get("findings") != [] or evidence.get("pending") != [] or quality.get("missing_evidence") != []):
+                mismatches.append("drawing_quality:inconsistent_result")
+
     if isinstance(project, dict) and "editability_rules" in verified:
         evidence = project.get("evidence")
         if (not isinstance(evidence, dict)
@@ -3247,13 +3671,9 @@ def verify_acceptance_report_freshness(
                     or dwg["sha256"] != evidence.get("delivered_dwg_sha256")):
                 mismatches.append("project_editability:delivered_dwg_mismatch")
 
-    if exp_p is not None:
-        assert expected_target_sha is not None
-        target_info = payload.get("target_dxf") or bound.get("target_dxf")
-        rec_target_sha = str(target_info.get("sha256", "") if isinstance(target_info, dict) else "").lower()
-        if not rec_target_sha or rec_target_sha != expected_target_sha.lower():
-            if "target_dxf:sha256_changed" not in mismatches:
-                mismatches.append("target_dxf:sha256_changed")
+    if (expected_target_sha is not None and str(target_sha).lower() != expected_target_sha.lower()
+            and "target_dxf:sha256_changed" not in mismatches):
+        mismatches.append("target_dxf:sha256_changed")
 
     return {
         "fresh": len(mismatches) == 0,

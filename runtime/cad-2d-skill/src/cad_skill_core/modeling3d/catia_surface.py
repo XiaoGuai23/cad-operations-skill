@@ -23,7 +23,7 @@ _MAX_DISTANCE_PAIRS = 2_000_000
 _MAX_CONE_DEGENERACIES = 32
 
 
-def _pole_edge_uv(face, edge, mesh, nodes, pole_v, surface, *, sphere_point=None):
+def _pole_edge_uv(face, edge, mesh, nodes, pole_v, surface, *, sphere_point=None, cone_vertex=None):
     """Bind both coincident nodes to the actual degenerate edge of this triangulation."""
     from OCP.BRep import BRep_Tool
     from OCP.BRepTools import BRepTools
@@ -51,12 +51,63 @@ def _pole_edge_uv(face, edge, mesh, nodes, pole_v, surface, *, sphere_point=None
     # both mesh endpoints and both endpoints of the native UV line.
     stored = _edge_parameters(face, edge)
     apex = surface.Cone().Apex().Coord()
-    if (pole_v not in (v1, v2) or any(
-            abs(u - x) > 2 * math.ulp(x) or v != y
-            or surface.Value(u, v).Coord() != apex or surface.Value(x, y).Coord() != apex
-            for (u, v), (x, y) in zip(uv, stored, strict=True))):
-        raise ValueError("Degenerate STEP triangle lacks consistent pole parameters")
-    return u1, u2
+    if pole_v in (v1, v2) and all(
+            abs(u - x) <= 2 * math.ulp(x) and v == y
+            and surface.Value(u, v).Coord() == apex and surface.Value(x, y).Coord() == apex
+            for (u, v), (x, y) in zip(uv, stored, strict=True)):
+        return u1, u2
+
+    # At a zero-radius origin the cone's V is signed distance along a
+    # generator. Permit one rounded trim endpoint below the apex only if
+    # mesh and stored UV agree exactly. Never change a mesh coordinate.
+    if (cone_vertex is not None and surface.Cone().RefRadius() == 0.
+            and v1 < v2 == pole_v == 0. and uv == stored
+            and sorted(u for u, _ in uv) == [u1, u2] and sorted(v for _, v in uv) == [v1, v2]):
+        tolerance = BRep_Tool.Tolerance_s(cone_vertex)
+        limit = min(tolerance, 2 * min(map(math.ulp, apex)), 1e-12)
+        if (math.isfinite(tolerance) and -v1 <= limit and all(
+                surface.Value(u, v).Coord() == apex if v == pole_v
+                else math.dist(surface.Value(u, v).Coord(), apex) <= limit
+                for u, v in uv) and _cone_tip_sides_match(face, mesh, nodes, cone_vertex)):
+            return u1, u2
+    raise ValueError("Degenerate STEP triangle lacks consistent pole parameters")
+
+
+def _cone_tip_sides_match(face, mesh, nodes, vertex):
+    """Corroborate both pole UVs against the two adjacent trim edges."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepTools import BRepTools
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    tips = {int(i) + 1 for i in nodes}
+    seen = set()
+    edges = TopExp_Explorer(face, TopAbs_EDGE)
+    while edges.More():
+        side = TopoDS.Edge_s(edges.Current())
+        edges.Next()
+        if BRep_Tool.Degenerated_s(side):
+            continue
+        first, last = TopExp.FirstVertex_s(side), TopExp.LastVertex_s(side)
+        if not (first.IsSame(vertex) or last.IsSame(vertex)):
+            continue
+        poly = BRep_Tool.PolygonOnTriangulation_s(side, mesh, face.Location())
+        if poly is None or poly.NbNodes() < 2 or first.IsSame(last):
+            return False
+        tip, far = poly.Node(1), poly.Node(poly.NbNodes())
+        if last.IsSame(vertex):
+            tip, far = far, tip
+        if tip not in tips or tip in seen or far in tips or not 1 <= far <= mesh.NbNodes():
+            return False
+        u, v = mesh.UVNode(tip).Coord()
+        x, y = mesh.UVNode(far).Coord()
+        left, right, low, high = BRepTools.UVBounds_s(face, side)
+        if not (u == x and v == low and left <= u <= right and right-left <= 2 * math.ulp(u)
+                and 0. < y < math.inf and 0. < high < math.inf):
+            return False
+        seen.add(tip)
+    return seen == tips
 
 
 def _edge_parameters(face, edge):
@@ -142,10 +193,11 @@ def _cone_triangles(face, surface, mesh, points, indices, triangles):
     vertices = TopExp_Explorer(pole_edges[0], TopAbs_VERTEX)
     ends = []
     while vertices.More():
-        ends.append(BRep_Tool.Pnt_s(TopoDS.Vertex_s(vertices.Current())).Coord())
+        ends.append(TopoDS.Vertex_s(vertices.Current()))
         vertices.Next()
     tip = (points == apex).all(axis=1)
-    if ends != [apex, apex] or tip.sum() != 2:
+    if (len(ends) != 2 or not ends[0].IsSame(ends[1])
+            or BRep_Tool.Pnt_s(ends[0]).Coord() != apex or tip.sum() != 2):
         raise ValueError("STEP cone lacks exact apex geometry")
 
     rows = indices[bad]
@@ -154,7 +206,8 @@ def _cone_triangles(face, surface, mesh, points, indices, triangles):
             or len(np.unique(np.sort(rows, axis=1), axis=0)) != len(rows)
             or (rows == np.roll(rows, -1, axis=1)).any()):
         raise ValueError("Invalid degenerate STEP cone triangles")
-    u1, u2 = _pole_edge_uv(face, pole_edges[0], mesh, np.flatnonzero(tip), v0, surface)
+    u1, u2 = _pole_edge_uv(face, pole_edges[0], mesh, np.flatnonzero(tip), v0, surface,
+                           cone_vertex=ends[0])
     uv = {i: mesh.UVNode(int(i) + 1).Coord() for i in np.unique(rows)}
     transform = face.Location().Transformation()
     if (any(not np.isfinite(p).all() or mesh.Node(int(i) + 1).Transformed(transform).Coord() != tuple(points[i])

@@ -5,21 +5,19 @@ from __future__ import annotations
 from functools import lru_cache
 import os
 from pathlib import Path, PureWindowsPath
-import re
 from typing import TYPE_CHECKING, Sequence
 
 import ezdxf
 from fontTools.ttLib import TTFont
 from matplotlib.font_manager import findfont
 
+from .dxf_text import dxf_glyph_runs, dxf_glyph_text
+
 if TYPE_CHECKING:
     from .models import ResolvedFont
 
-_MTEXT_ESCAPE_RE = re.compile(r"\\[A-Za-z][^;]*;|[{}]")
 
-
-@lru_cache(maxsize=64)
-def _cached_font_codepoints(font_path_str: str) -> frozenset[int]:
+def _read_font_codepoints(font_path_str: str) -> frozenset[int]:
     p = Path(font_path_str)
     if not p.is_file():
         return frozenset()
@@ -34,6 +32,9 @@ def _cached_font_codepoints(font_path_str: str) -> frozenset[int]:
     return frozenset(cps)
 
 
+_cached_font_codepoints = lru_cache(maxsize=64)(_read_font_codepoints)
+
+
 def _font_covers_text(font_path: Path, chars: set[str]) -> bool:
     if not chars:
         return font_path.is_file()
@@ -41,6 +42,15 @@ def _font_covers_text(font_path: Path, chars: set[str]) -> bool:
     if not cps:
         return False
     return all(ord(ch) in cps for ch in chars if ch.isprintable() and not ch.isspace())
+
+
+def _text_style_name(doc, entity) -> str:
+    if entity.dxftype() == "DIMENSION":
+        name = entity.dxf.get("dimstyle", "Standard") or "Standard"
+        if name in doc.dimstyles:
+            return str(doc.dimstyles.get(name).dxf.get("dimtxsty", "Standard") or "Standard")
+        return "Standard"
+    return str(entity.dxf.get("style", "Standard") or "Standard")
 
 
 def _collect_style_used_chars(doc: ezdxf.document.Drawing) -> dict[str, set[str]]:
@@ -54,26 +64,17 @@ def _collect_style_used_chars(doc: ezdxf.document.Drawing) -> dict[str, set[str]
             if dt == "INSERT":
                 for attrib in ent.attribs:
                     style = str(attrib.dxf.get("style", "standard") or "standard").casefold()
-                    chars = {c for c in attrib.plain_text() if c.isprintable() and not c.isspace()}
+                    chars = {c for c in dxf_glyph_text(attrib) if c.isprintable() and not c.isspace()}
                     by_style.setdefault(style, set()).update(chars)
                     all_chars.update(chars)
                 continue
             if dt not in {"TEXT", "MTEXT", "ATTRIB", "ATTDEF", "DIMENSION"}:
                 continue
-            txt = ""
-            sname = "standard"
-            if dt in {"TEXT", "ATTRIB", "ATTDEF"}:
-                sname = str(ent.dxf.get("style", "standard") or "standard").casefold()
-                txt = ent.plain_text()  # include rendered %%c, %%d and %%p control codes
-            elif dt == "MTEXT":
-                sname = str(ent.dxf.get("style", "standard") or "standard").casefold()
-                txt = _MTEXT_ESCAPE_RE.sub("", ent.plain_text() or "")
-            elif dt == "DIMENSION":
-                txt = str(ent.dxf.get("text", "") or "")
-                dimstyle_name = str(ent.dxf.get("dimstyle", "Standard") or "Standard")
-                if dimstyle_name in doc.dimstyles:
-                    ds = doc.dimstyles.get(dimstyle_name)
-                    sname = str(ds.dxf.get("dimtxsty", "standard") or "standard").casefold()
+            txt = dxf_glyph_text(ent)
+            sname = _text_style_name(doc, ent).casefold()
+            if dt == "DIMENSION":
+                # The measurement itself lives in the anonymous dimension block.
+                txt = txt.replace("<>", "")
             if txt:
                 chars = {c for c in txt if c.isprintable() and not c.isspace()}
                 by_style.setdefault(sname, set()).update(chars)
@@ -321,6 +322,111 @@ def resolve_trusted_requested_font(
             except OSError:
                 continue
     return None
+
+
+def _referenced_labels(doc):
+    """Follow layout references without creating virtual entities in a shared DXF."""
+    todo = list(doc.layouts)
+    seen = set()
+    hidden = {layer.dxf.name.casefold() for layer in doc.layers if layer.is_off() or layer.is_frozen()}
+    while todo:
+        block = todo.pop()
+        if block.block_record_handle in seen:
+            continue
+        seen.add(block.block_record_handle)
+        for ent in block:
+            kind = ent.dxftype()
+            if kind not in {"INSERT", "DIMENSION", "TEXT", "MTEXT", "ATTRIB", "ATTDEF"}:
+                continue
+            if not ent.is_alive or ent.dxf.layer.casefold() in hidden or ent.dxf.get("invisible", 0):
+                continue
+            if kind == "INSERT":
+                for attr in ent.attribs:
+                    if not attr.is_invisible and not attr.dxf.get("invisible", 0) and attr.dxf.layer.casefold() not in hidden:
+                        yield attr
+                child = doc.blocks.get(ent.dxf.name)
+                if child is not None:
+                    todo.append(child)
+            elif kind == "DIMENSION":
+                geometry = doc.blocks.get(ent.dxf.get("geometry", ""))
+                if geometry is not None:
+                    todo.append(geometry)
+                else:
+                    yield ent
+            else:
+                if kind == "ATTDEF" and not ent.is_const:
+                    continue
+                if not getattr(ent, "is_invisible", False):
+                    yield ent
+
+
+def inspect_glyph_coverage(doc: ezdxf.document.Drawing) -> dict[str, list[dict]]:
+    """Check original STYLE face-0 cmap coverage only, never bind a substitute.
+
+    This opt-in evidence does not claim a successful render or native SHX
+    verification. Read each font afresh once per inspection to avoid stale
+    path-only cache hits after local font changes.
+    """
+    used = {}
+    pending, findings, observations = [], [], []
+    for entity in _referenced_labels(doc):
+        name = _text_style_name(doc, entity)
+        if entity.dxftype() == "DIMENSION":
+            override = entity.dxf.get("text", "") or ""
+            if not override or "<>" in override:
+                pending.append({"code": "dimension_glyphs_unverified", "handle": entity.dxf.handle, "style": name})
+        for inline, text in dxf_glyph_runs(entity):
+            if entity.dxftype() == "DIMENSION":
+                text = text.replace("<>", "")
+            chars = {c for c in text if c.isprintable() and not c.isspace()}
+            if not chars:
+                continue
+            required, handles = used.setdefault((name.casefold(), inline), (set(), []))
+            required.update(chars)
+            if len(handles) < 10 and entity.dxf.handle not in handles:
+                handles.append(entity.dxf.handle)
+
+    cmaps = {}
+    for (name, inline), (chars, handles) in used.items():
+        style = doc.styles.get(name) if name in doc.styles else None
+        source = str(style.dxf.get("font", "") or "").strip() if style else ""
+        bigfont = str(style.dxf.get("bigfont", "") or "").strip() if style else ""
+        row = {"style": style.dxf.name if style else name, "source_font": source,
+               "bigfont": bigfont, "characters": "".join(sorted(chars)), "sample_handles": handles}
+        if inline:
+            row.update(inline_family=inline.family, inline_style=inline.style)
+            status = "inline_font_unverified"
+        elif bigfont or is_single_byte_shx(source) or is_cjk_bigfont_shx(source):
+            status = "shx_glyphs_unverified"
+        else:
+            # Never probe paths supplied by a drawing, including UNC shares.
+            # A trusted basename match cannot prove an external source path.
+            basename = _shx_basename(source)
+            path = resolve_trusted_requested_font(basename) if basename and ":" not in basename else None
+            if path is None:
+                status = "font_unavailable"
+            elif source != basename and Path(source) != path:
+                row["candidate_font"] = str(path)
+                status = "font_substitution_required"
+            else:
+                row["path"] = str(path)
+                if path not in cmaps:
+                    cmaps[path] = _read_font_codepoints(str(path))
+                cmap = cmaps[path]
+                if not cmap:
+                    status = "font_cmap_unavailable"
+                elif missing := sorted(c for c in chars if ord(c) not in cmap):
+                    row.update(missing_characters="".join(missing),
+                               missing_codepoints=[f"U+{ord(c):04X}" for c in missing])
+                    status = "missing_glyphs"
+                else:
+                    status = "covered"
+        row["status"] = status
+        observations.append(row)
+        if status != "covered":
+            bucket = findings if status == "missing_glyphs" else pending
+            bucket.append({"code": status, **row})
+    return {"observations": observations, "findings": findings, "pending": pending}
 
 
 def build_auto_style_font_map_for_doc(

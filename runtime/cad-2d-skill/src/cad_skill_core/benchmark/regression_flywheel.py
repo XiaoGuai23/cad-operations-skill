@@ -7,8 +7,9 @@ can be recorded in one call and replayed automatically in pytest / CI / MCP.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -634,7 +635,9 @@ def export_acceptance_issue_to_regression_bundle(
     drawing_set_manifest_path: Path | str | None = None,
     comment_ledger_path: Path | str | None = None,
     prior_acceptance_report_path: Path | str | None = None,
+    quality_rules_path: Path | str | None = None,
     expected_failed_checks: Sequence[str] | None = None,
+    resolve_manifest_dxf: Callable[[Path], Path] | None = None,
 ) -> dict[str, Any]:
     """Export an audit/acceptance finding into a self-contained, reproducible acceptance regression bundle.
 
@@ -645,35 +648,64 @@ def export_acceptance_issue_to_regression_bundle(
     - `check-report.json` containing the actual unified acceptance output;
     - `README.md` documenting inputs, exact CLI commands, and expected results.
     """
-    from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
-
     if fixed_filename not in {"fixed.dxf", "fixed-mm.dxf"}:
         raise ValueError("Unsupported regression fixture filename")
     root = Path(bundle_root_dir).expanduser().resolve()
     slug = _slugify_case_id(case_id)
-    bdir = root / slug
+    target = root / slug
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(f"Regression case {slug} already exists. Use a new case ID.")
+    root.mkdir(parents=True, exist_ok=True)
+    # Keep partially built inputs and reports out of the discoverable case list.
+    # A directory rename on this filesystem cannot replace a completed case.
+    with tempfile.TemporaryDirectory(dir=root, prefix=".capture-") as work:
+        staged = Path(work) / "bundle"
+        result = _build_acceptance_bundle(
+            staged, target, title=title, description_zh=description_zh, tier=tier,
+            faulty_dxf_path=faulty_dxf_path, fixed_dxf_path=fixed_dxf_path, fixed_filename=fixed_filename,
+            baseline_dxf_path=baseline_dxf_path, authorized_handles=authorized_handles,
+            drawing_set_manifest_path=drawing_set_manifest_path, comment_ledger_path=comment_ledger_path,
+            prior_acceptance_report_path=prior_acceptance_report_path, quality_rules_path=quality_rules_path,
+            expected_failed_checks=expected_failed_checks, resolve_manifest_dxf=resolve_manifest_dxf,
+        )
+        try:
+            staged.rename(target)
+        except OSError as exc:
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(f"Regression case {slug} already exists. Use a new case ID.") from exc
+            raise
+    return result
+
+
+def _build_acceptance_bundle(
+    bdir: Path, target: Path, *, title: str, description_zh: str, tier: str,
+    faulty_dxf_path: Path | str, fixed_dxf_path: Path | str | None, fixed_filename: str,
+    baseline_dxf_path: Path | str | None, authorized_handles: Sequence[str] | None,
+    drawing_set_manifest_path: Path | str | None, comment_ledger_path: Path | str | None,
+    prior_acceptance_report_path: Path | str | None, quality_rules_path: Path | str | None,
+    expected_failed_checks: Sequence[str] | None, resolve_manifest_dxf: Callable[[Path], Path] | None,
+) -> dict[str, Any]:
+    slug = target.name
     inputs_dir = bdir / "inputs"
-    inputs_dir.mkdir(parents=True, exist_ok=True)
+    inputs_dir.mkdir(parents=True)
 
     f_src = Path(faulty_dxf_path).expanduser().resolve(strict=True)
-    faulty_rel = f"inputs/{f_src.name if f_src.name != 'baseline.dxf' else 'faulty.dxf'}"
+    reserved = {"baseline.dxf", fixed_filename}
+    faulty_rel = "inputs/" + ("faulty.dxf" if f_src.name.casefold() in reserved else f_src.name)
     faulty_dst = bdir / faulty_rel
-    if f_src != faulty_dst:
-        shutil.copy2(f_src, faulty_dst)
+    shutil.copy2(f_src, faulty_dst)
 
     baseline_rel: str | None = None
     if baseline_dxf_path is not None:
         b_src = Path(baseline_dxf_path).expanduser().resolve(strict=True)
         baseline_rel = "inputs/baseline.dxf"
-        if b_src != (bdir / baseline_rel):
-            shutil.copy2(b_src, bdir / baseline_rel)
+        shutil.copy2(b_src, bdir / baseline_rel)
 
     fixed_rel: str | None = None
     if fixed_dxf_path is not None:
         fx_src = Path(fixed_dxf_path).expanduser().resolve(strict=True)
         fixed_rel = f"inputs/{fixed_filename}"
-        if fx_src != (bdir / fixed_rel):
-            shutil.copy2(fx_src, bdir / fixed_rel)
+        shutil.copy2(fx_src, bdir / fixed_rel)
 
     manifest_rel: str | None = None
     if drawing_set_manifest_path is not None:
@@ -686,13 +718,19 @@ def export_acceptance_issue_to_regression_bundle(
             else list((m_data.get("drawings") or {}).values())
         )
         for drw in drawings_iter:
-            orig_p = (m_src.parent / drw["path"]).resolve()
+            path = m_src.parent / drw["path"]
+            orig_p = resolve_manifest_dxf(path) if resolve_manifest_dxf else path.resolve(strict=True)
+            if orig_p.suffix.casefold() != ".dxf":
+                raise ValueError("Each drawing-set input must be a DXF file")
             if orig_p == f_src:
                 drw["path"] = faulty_dst.name
                 drw["sha256"] = sha256_file(faulty_dst)
-            elif orig_p.is_file():
+            else:
                 mate_dst = inputs_dir / orig_p.name
-                if orig_p != mate_dst:
+                if mate_dst.exists():
+                    if sha256_file(mate_dst) != sha256_file(orig_p):
+                        raise ValueError(f"Conflicting drawing-set input filename: {orig_p.name}")
+                else:
                     shutil.copy2(orig_p, mate_dst)
                 drw["path"] = mate_dst.name
                 drw["sha256"] = sha256_file(mate_dst)
@@ -703,8 +741,20 @@ def export_acceptance_issue_to_regression_bundle(
     if comment_ledger_path is not None:
         l_src = Path(comment_ledger_path).expanduser().resolve(strict=True)
         ledger_rel = "inputs/comment-ledger.json"
-        if l_src != (bdir / ledger_rel):
-            shutil.copy2(l_src, bdir / ledger_rel)
+        shutil.copy2(l_src, bdir / ledger_rel)
+
+    quality_rel: str | None = None
+    if quality_rules_path is not None:
+        from cad_skill_core.inspection.drawing_quality import load_quality_rules
+
+        quality_src = Path(quality_rules_path).expanduser().resolve(strict=True)
+        _, quality_binding = load_quality_rules(quality_src)
+        quality_rel = "inputs/quality-rules.json"
+        data = quality_src.read_bytes()
+        if hashlib.sha256(data).hexdigest() != quality_binding["sha256"]:
+            raise ValueError("Quality rules changed during regression export")
+        with (bdir / quality_rel).open("xb") as out:
+            out.write(data)
 
     prior_acc_rel: str | None = None
     if prior_acceptance_report_path is not None:
@@ -716,7 +766,12 @@ def export_acceptance_issue_to_regression_bundle(
         if isinstance(pa_data.get("bound_artifacts"), dict):
             for role_k, info in pa_data["bound_artifacts"].items():
                 if isinstance(info, dict) and "path" in info:
-                    info["path"] = faulty_dst.name if role_k == "target_dxf" else Path(str(info["path"])).name
+                    if role_k == "quality_rules" and quality_rel:
+                        info["path"] = Path(quality_rel).name
+                    elif role_k == "baseline_dxf" and baseline_rel:
+                        info["path"] = Path(baseline_rel).name
+                    else:
+                        info["path"] = faulty_dst.name if role_k == "target_dxf" else Path(str(info["path"])).name
         for chk_item in pa_data.get("checks") or []:
             ev = chk_item.get("evidence")
             if isinstance(ev, dict) and isinstance(ev.get("ledger_origin"), str):
@@ -739,9 +794,11 @@ def export_acceptance_issue_to_regression_bundle(
         "fixed_dxf": fixed_rel,
         "baseline_dxf": baseline_rel,
         "authorized_handles": [str(h) for h in (authorized_handles or [])],
+        "authorized_handles_explicit": authorized_handles is not None,
         "drawing_set_manifest": manifest_rel,
         "comment_ledger": ledger_rel,
         "prior_acceptance_report": prior_acc_rel,
+        **({"quality_rules": quality_rel, "quality_rules_sha256": quality_binding["sha256"]} if quality_rel else {}),
     }
     (bdir / "bundle.json").write_text(json.dumps(bundle_spec, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -763,11 +820,14 @@ def export_acceptance_issue_to_regression_bundle(
 
     # Re-evaluate pass/fail against `expected.json`
     verified = run_acceptance_regression_bundle(bdir)
+    verified["bundle_dir"] = str(target)
     (bdir / "check-report.json").write_text(json.dumps(verified, ensure_ascii=False, indent=2), encoding="utf-8")
 
     cli_parts = [f"python -m cad_skill_core.cli acceptance {faulty_rel} --tier {tier}"]
     if baseline_rel:
         cli_parts.append(f"--baseline {baseline_rel}")
+    if authorized_handles is not None and not authorized_handles:
+        cli_parts.append("--no-authorized-handles")
     for h in bundle_spec["authorized_handles"]:
         cli_parts.append(f"--authorized-handle {h}")
     if manifest_rel:
@@ -776,6 +836,8 @@ def export_acceptance_issue_to_regression_bundle(
         cli_parts.append(f"--ledger {ledger_rel}")
     if prior_acc_rel:
         cli_parts.append(f"--prior-acceptance {prior_acc_rel}")
+    if quality_rel:
+        cli_parts.append(f"--quality-rules {quality_rel}")
     cli_parts.append("--json")
     cli_cmd = " ".join(cli_parts)
 
@@ -795,6 +857,8 @@ def export_acceptance_issue_to_regression_bundle(
         readme_lines.append(f"- 哈希绑定批注账本: `{ledger_rel}`")
     if prior_acc_rel:
         readme_lines.append(f"- 历史验收记录: `{prior_acc_rel}`")
+    if quality_rel:
+        readme_lines.append(f"- 项目图纸质量规则 `{quality_rel}`")
     if fixed_rel:
         readme_lines.append(f"- 修复后对照正例图纸: `{fixed_rel}`")
     readme_lines.extend(
@@ -821,26 +885,6 @@ def export_acceptance_issue_to_regression_bundle(
     return verified
 
 
-def _resolve_portable_prior_acceptance(bdir: Path, rel_path: str) -> Path:
-    """Materialize a temporary copy of `prior-acceptance-report.json` with resolved local paths inside `bdir`."""
-    src = bdir / rel_path
-    data = json.loads(src.read_text(encoding="utf-8"))
-    inputs_dir = bdir / "inputs"
-    if isinstance(data.get("target_dxf"), dict) and "path" in data["target_dxf"]:
-        p = Path(data["target_dxf"]["path"])
-        if not p.is_absolute():
-            data["target_dxf"]["path"] = str((inputs_dir / p.name).resolve())
-    if isinstance(data.get("bound_artifacts"), dict):
-        for info in data["bound_artifacts"].values():
-            if isinstance(info, dict) and "path" in info:
-                p = Path(info["path"])
-                if not p.is_absolute():
-                    info["path"] = str((inputs_dir / p.name).resolve())
-    resolved_tmp = bdir / "inputs" / ".resolved-prior-acceptance.json"
-    resolved_tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    return resolved_tmp
-
-
 def _execute_bundle_internal(bdir: Path, spec: dict[str, Any]) -> dict[str, Any]:
     from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
 
@@ -848,23 +892,30 @@ def _execute_bundle_internal(bdir: Path, spec: dict[str, Any]) -> dict[str, Any]
     base_p = (bdir / spec["baseline_dxf"]) if spec.get("baseline_dxf") else None
     man_p = (bdir / spec["drawing_set_manifest"]) if spec.get("drawing_set_manifest") else None
     led_p = (bdir / spec["comment_ledger"]) if spec.get("comment_ledger") else None
-    prior_tmp: Path | None = None
-    try:
-        if spec.get("prior_acceptance_report"):
-            prior_tmp = _resolve_portable_prior_acceptance(bdir, spec["prior_acceptance_report"])
-
-        faulty_rep = run_unified_acceptance(
-            faulty_p,
-            tier=spec.get("tier", "light"),
-            baseline_dxf=base_p,
-            authorized_handles=spec.get("authorized_handles") or None,
-            drawing_set_manifest=man_p,
-            comment_ledger=led_p,
-            prior_acceptance_report=prior_tmp,
-        )
-    finally:
-        if prior_tmp is not None:
-            prior_tmp.unlink(missing_ok=True)
+    quality_p = None
+    if "quality_rules" in spec or "quality_rules_sha256" in spec:
+        quality_p = bdir / "inputs" / "quality-rules.json"
+        if (spec.get("quality_rules") != "inputs/quality-rules.json" or quality_p.is_symlink()
+                or not quality_p.resolve().is_relative_to(bdir.resolve())
+                or sha256_file(quality_p) != spec.get("quality_rules_sha256")):
+            raise ValueError("Invalid regression bundle quality rules or hash mismatch")
+    # Older v1 bundles stored [] for omitted scope. New bundles distinguish
+    # omission from an instruction that no existing handles may change.
+    handles = spec.get("authorized_handles")
+    if handles == [] and not spec.get("authorized_handles_explicit"):
+        handles = None
+    # The freshness checker resolves paths relative to the report's directory.
+    prior = bdir / spec["prior_acceptance_report"] if spec.get("prior_acceptance_report") else None
+    faulty_rep = run_unified_acceptance(
+        faulty_p,
+        tier=spec.get("tier", "light"),
+        baseline_dxf=base_p,
+        authorized_handles=handles,
+        drawing_set_manifest=man_p,
+        comment_ledger=led_p,
+        quality_rules=quality_p,
+        prior_acceptance_report=prior,
+    )
 
     fixed_rep: dict[str, Any] | None = None
     if spec.get("fixed_dxf"):
@@ -884,8 +935,11 @@ def _execute_bundle_internal(bdir: Path, spec: dict[str, Any]) -> dict[str, Any]
                     if Path(drw["path"]).name == faulty_p.name:
                         drw["path"] = fixed_p.name
                         drw["sha256"] = sha256_file(fixed_p)
-                fixed_man_tmp = bdir / "inputs" / ".fixed-drawing-set.json"
-                fixed_man_tmp.write_text(json.dumps(m_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                with tempfile.NamedTemporaryFile(
+                    "w", encoding="utf-8", dir=bdir / "inputs", prefix=".fixed-", suffix=".json", delete=False,
+                ) as stream:
+                    fixed_man_tmp = Path(stream.name)
+                    json.dump(m_data, stream, ensure_ascii=False, indent=2)
             if led_p is not None and base_p is None:
                 l_data = json.loads(led_p.read_text(encoding="utf-8"))
                 l_data["drawing_sha256"] = sha256_file(fixed_p)
@@ -895,9 +949,10 @@ def _execute_bundle_internal(bdir: Path, spec: dict[str, Any]) -> dict[str, Any]
                 fixed_p,
                 tier=spec.get("tier", "light"),
                 baseline_dxf=base_p,
-                authorized_handles=spec.get("authorized_handles") or None,
+                authorized_handles=handles,
                 drawing_set_manifest=fixed_man_tmp or man_p,
                 comment_ledger=fixed_led_obj if fixed_led_obj is not None else led_p,
+                quality_rules=quality_p,
                 supersede_stale_acceptance=True,
             )
         finally:

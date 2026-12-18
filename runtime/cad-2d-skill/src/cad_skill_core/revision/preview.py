@@ -25,11 +25,11 @@ from ezdxf.addons.drawing.unified_text_renderer import UnifiedTextRenderer
 from ezdxf.colors import RGB
 from ezdxf.fonts import fonts
 from ezdxf.fonts.font_manager import get_ttf_font_face
-from ezdxf.tools.text import MTextContext, MTextParser, TokenType
+from ezdxf.tools.text import MTextContext
 from matplotlib import pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
 
-from cad_skill_core.dxf_safety import decode_r12_labels
+from cad_skill_core.fonts.dxf_text import dxf_text_issues, mtext_glyph_runs, prepare_render_labels
 from cad_skill_core.rendering.deterministic_hatch import (
     DeterministicFrontend, HatchCompatibilityError, HatchTimeoutError,
 )
@@ -42,7 +42,7 @@ from cad_skill_core.rendering.preview import (
 from .common import RevisionError, sha256_file
 
 _WIDTH, _HEIGHT, _DPI = 1120, 840, 140
-_RENDER_VERSION = 'cad-region-renderer/v6'
+_RENDER_VERSION = 'cad-region-renderer/v7'
 _MAX_FOREGROUND_GRAY = 102
 _REVIEW_FOREGROUND = frozenset({
     'TEXT', 'MTEXT', 'ATTRIB', 'ATTDEF', 'DIMENSION', 'LEADER', 'MLEADER', 'MULTILEADER',
@@ -140,6 +140,7 @@ class _VerifiedTextRenderer(UnifiedTextRenderer):
 def _prepare(doc, font_map):
     """Copy before decomposition: virtual entities and renderer caches may mutate."""
     cloned = copy.deepcopy(doc)
+    prepare_render_labels(cloned)
     # Decompose before changing any styles. Native virtual TEXT creation can
     # look up a style by its original font; lazy traversal would create new SHX
     # styles after an earlier entity's style has already been remapped.
@@ -159,6 +160,11 @@ def _prepare(doc, font_map):
     for entity in entities:
         if entity.dxftype() not in {'TEXT', 'ATTRIB', 'ATTDEF', 'MTEXT'}:
             continue
+        if getattr(entity, 'has_embedded_mtext_entity', False):
+            entity = entity.virtual_mtext_entity()
+        for issue in dxf_text_issues(entity):
+            if issue in {'damaged_text', 'invalid_unicode_escape'}:
+                raise RevisionError(f'{issue}: font text contains damaged or invalid glyphs in {entity}')
         style_name = str(entity.dxf.get('style', 'Standard'))
         style = cloned.styles.get(style_name)
         key = style_name.casefold()
@@ -175,16 +181,8 @@ def _prepare(doc, font_map):
         if entity.dxftype() == 'MTEXT':
             ctx = MTextContext()
             ctx.font_face = get_ttf_font_face(path)
-            tokens = MTextParser(entity.text, ctx=ctx)
             chunks = []
-            for token in tokens:
-                if token.type == TokenType.WORD:
-                    text = token.data
-                elif token.type == TokenType.STACK:
-                    text = ''.join(token.data[:2])
-                else:
-                    continue
-                face = token.ctx.font_face
+            for face, text in mtext_glyph_runs(entity.text, ctx):
                 if face == ctx.font_face:
                     chunks.append((style_name, path, text, originals[key]))
                     continue
@@ -202,7 +200,7 @@ def _prepare(doc, font_map):
         if prior != path:
             raise RevisionError(f'same font basename resolves to different files: {prior} and {path}')
         characters = ''.join(dict.fromkeys(usage['characters']))
-        if any(c in characters for c in ('\ufffd', '\u25a1')):
+        if '\ufffd' in characters:
             raise RevisionError(f'font text contains missing glyph replacement markers in {role}')
         try:
             _verify_glyphs(path, characters, role)
@@ -342,7 +340,7 @@ def _validate_label(label):
         raise RevisionError('render label requires 1-64 ASCII letters, digits, underscores or hyphens')
 
 
-def render_regions(doc, regions, output: Path, label: str, *, font_map=None) -> dict:
+def render_regions(doc, regions, output: Path, label: str, *, font_map=None, pdf=False) -> dict:
     """Render ordered bounds or ``{id, bounds}`` regions at one common scale.
 
     Missing/unsupported fonts and missing glyphs raise RevisionError. Explicit
@@ -355,7 +353,7 @@ def render_regions(doc, regions, output: Path, label: str, *, font_map=None) -> 
         prepared = _prepare(doc, font_map)
         player = _record(prepared)
         output.mkdir(parents=True, exist_ok=True)
-        report = _export(player, regions, output, label, False)
+        report = _export(player, regions, output, label, bool(pdf and regions))
         report['font_evidence'] = prepared[2]
         if any(sha256_file(Path(item['path'])) != item['sha256'] for item in prepared[2]):
             raise RevisionError('font changed during preview')
@@ -410,7 +408,7 @@ def preview_file(source, output_dir, *, regions=None, font_map=None, pdf=False, 
         raise RevisionError('preview accepts DXF source files only')
     source_bytes = source.read_bytes()
     digest = hashlib.sha256(source_bytes).hexdigest()
-    doc = decode_r12_labels(read_dxf_snapshot(source_bytes))
+    doc = read_dxf_snapshot(source_bytes)
     output = Path(output_dir).expanduser().resolve()
     if output.exists():
         raise RevisionError('preview output must be a new directory')
