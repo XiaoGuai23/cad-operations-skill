@@ -17,7 +17,7 @@
 <!-- 状态与核心能力徽章墙 -->
 <p>
   <a href="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml"><img src="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml/badge.svg" alt="CI Tests"></a>
-  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.16.0"></a>
+  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.16.1"></a>
   <img src="assets/badges/tests.svg" alt="1,480+ Tests Passed">
   <img src="assets/badges/python.svg" alt="Python 3.11+">
   <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 42 Tools"></a>
@@ -395,6 +395,22 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
 ---
 
 ## 快速开始
+
+### 从 v2.15 升级到 v2.16.1
+
+在原来的 Python 3.11+ 环境中运行 `python -m pip show cad-operations-skill cad-2d-skill`。按已安装的包名**只选一条**升级命令。两个包共用 `cad-skill` 命令和运行模块，请勿在同一环境中混装。
+
+```powershell
+# 原来安装的是 cad-operations-skill
+python -m pip install --upgrade "https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.16.1/cad_operations_skill-2.16.1-py3-none-any.whl"
+
+# 原来安装的是 cad-2d-skill
+python -m pip install --upgrade "https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.16.1/cad_2d_skill-2.16.1-py3-none-any.whl"
+```
+
+用 `cad-skill --version` 确认输出包含 `2.16.1`，然后重启正在使用的 MCP 服务或 Studio。原来的图纸和项目目录无需移动。可编辑安装用户请在干净的源码副本切换至 `v2.16.1`，在原安装目录重新执行 `python -m pip install -e .`。使用 uvx 可直接运行 `uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill.git@v2.16.1 cad-skill --version`。
+
+如果还单独安装了智能体技能指引，请先备份自定义内容，再用原安装工具更新。使用仓库同步脚本时，从新版本源码根目录先运行 `python scripts/sync_agent_skills.py --report --dest "<原技能目录>"`，确认清单后去掉 `--report` 再运行。详见[升级说明](https://github.com/XiaoGuai23/cad-operations-skill/releases/tag/v2.16.1)。 从 v2.15.0 更新指引时，优先使用带有本地 `v2.15.0` 标签的原 Git 仓库。若预览显示 `unverified_legacy`（例如使用源码压缩包）或有冲突，请暂停原地同步，先同步到新的空目录并比对自定义内容。更新后检查 `cad-operations/skill-version.json` 中的版本是否为 `2.16.1`。
 
 ### 0. 一行安装 Skill 或免克隆运行（推荐）
 

@@ -1,6 +1,6 @@
 # Local command examples (CWD-independent `cad-skill` CLI)
 
-All commands below work from **any working directory** once `cad-2d-skill` (`2.16.0`) is installed (via `pip install` wheel or editable install).
+All commands below work from **any working directory** once `cad-2d-skill` (`2.16.1`) is installed (via `pip install` wheel or editable install).
 
 Keep source files read-only and use separate working and output directories. Use code for drafting, projection, revisions, annotations, previews and delivery. For DWG input or export, use LibreDWG by default. If a required converter is missing, request DXF input or deliver the available DXF and report the unverified DWG step.
 

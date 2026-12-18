@@ -9,6 +9,7 @@ matplotlib>=3.10,<4
 fonttools>=4,<5
 reportlab>=4.0,<5
 fastapi>=0.110,<1
+httpx2>=2,<3
 opentelemetry-api<1.46.0
 uvicorn>=0.27,<1
 setuptools>=75

@@ -17,7 +17,7 @@
 <!-- Primary Status & Capability Badges -->
 <p>
   <a href="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml"><img src="https://github.com/XiaoGuai23/cad-operations-skill/actions/workflows/smoke-test.yml/badge.svg" alt="CI Tests"></a>
-  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.16.0"></a>
+  <a href="https://github.com/XiaoGuai23/cad-operations-skill/releases"><img src="assets/badges/release.svg" alt="Release v2.16.1"></a>
   <img src="assets/badges/tests.svg" alt="1,480+ Tests Passed">
   <img src="assets/badges/python.svg" alt="Python 3.11+">
   <a href="references/mcp-server-guide.md"><img src="assets/badges/mcp-tools.svg" alt="MCP 42 Tools"></a>
@@ -395,6 +395,22 @@ Uses a modular **Router + 9 Specialized Companion Skills** architecture for low-
 ---
 
 ## Quick Start
+
+### Upgrade from v2.15 to v2.16.1
+
+Run `python -m pip show cad-operations-skill cad-2d-skill` in the original Python 3.11+ environment. Choose **one** command for the installed distribution. Both provide the same modules and `cad-skill` entry point.
+
+```powershell
+# Existing cad-operations-skill installation
+python -m pip install --upgrade "https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.16.1/cad_operations_skill-2.16.1-py3-none-any.whl"
+
+# Existing cad-2d-skill installation
+python -m pip install --upgrade "https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.16.1/cad_2d_skill-2.16.1-py3-none-any.whl"
+```
+
+Confirm `cad-skill --version` reports `2.16.1`, then restart MCP or Studio. For an editable installation, use a clean checkout of `v2.16.1` and run `python -m pip install -e .` in the original package directory. For uvx, run `uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill.git@v2.16.1 cad-skill --version`.
+
+Update separate agent instructions through your original installer after backing up customizations. For script-based installs, preview with `python scripts/sync_agent_skills.py --report --dest "<existing skills directory>"` from the new checkout and omit `--report` to apply. See the [release notes](https://github.com/XiaoGuai23/cad-operations-skill/releases/tag/v2.16.1). For v2.15.0, use the original Git checkout with the v2.15.0 tag available locally. If the preview reports `unverified_legacy` (for example, in a source ZIP) or conflicts, stop before applying. Sync to a new empty directory and compare your customizations there. Check `cad-operations/skill-version.json` for `2.16.1` after the update.
 
 ### 0. One-Line Skill Install or Zero-Clone `uvx` Run (Recommended)
 
