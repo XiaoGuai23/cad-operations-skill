@@ -559,6 +559,10 @@ def _duplicate_handle_issue(path: Path) -> DWGRoundTripIssue | None:
     for code, value in raw_tags():
         if code == 0:
             record = value.strip().upper()
+        elif code == 331 and record == "SORTENTSTABLE":
+            # Each 331 entity reference is paired with a group 5 sort key.
+            # Only the table's own header handle belongs in the identity set.
+            record = ""
         elif code in (5, 105) and record and record != "SECTION":
             # Skip $HANDSEED, DIMSTYLE arrow names (5), and reference tags.
             if code != (105 if record == "DIMSTYLE" else 5):
