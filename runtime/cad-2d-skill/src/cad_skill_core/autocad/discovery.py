@@ -316,7 +316,10 @@ def _trusted_identity(path: Path) -> ExecutableIdentity:
             AutoCADErrorDetail(
                 "untrusted-executable",
                 f"invalid Autodesk Authenticode signature for {path}: "
-                f"status={signature.status}, publisher={signature.publisher}",
+                f"status={signature.status}, publisher={signature.publisher}. "
+                "Native export blocked. Continue with DXF only, or select a verified "
+                "AutoCAD installation via CAD_INSTALL_ROOT. Repair the installation "
+                "from Autodesk media and rerun cad-skill drivers --json.",
                 path,
             )
         )

@@ -208,3 +208,76 @@ def test_orthographic_consistency_detects_height_and_depth_mismatches_and_suppor
     report = inspect_drawing(spec, out, finalized, standard, fonts)
     assert report.passed
 
+
+
+@pytest.mark.parametrize("scale", ["1:1", "1:2"])
+def test_overhang_alignment_and_reopened_dxf_projection(tmp_path, scale):
+    from types import SimpleNamespace
+
+    from cad_skill_core.geometry.entities import CircleEntity, LineEntity, PolylineEntity
+
+    entities, groups = [], {}
+
+    def add_view(name, x, y, width, height, axis):
+        start = len(entities)
+        entities.append(PolylineEntity(
+            kind="polyline", layer="OUTLINE", source_id="src", closed=True,
+            vertices=[(x, y), (x + width, y), (x + width, y + height), (x, y + height)],
+        ))
+        entities.append(LineEntity(
+            kind="line", layer="CENTER", source_id="src",
+            start=(axis, y), end=(axis, y + height),
+        ))
+        if name == "front":
+            entities.append(CircleEntity(
+                kind="circle", layer="OUTLINE", source_id="src",
+                center=(20., 12.), radius=3.,
+            ))
+        if name == "top":
+            entities.append(LineEntity(
+                kind="line", layer="CENTER", source_id="src",
+                start=(0., 20.), end=(90.09, 20.),
+            ))
+        if name == "left":
+            entities.append(LineEntity(
+                kind="line", layer="HIDDEN", source_id="src",
+                start=(10., y - 4.), end=(10., y + height),
+            ))
+        groups[name] = list(range(start, len(entities)))
+
+    add_view("front", 0., 0., 75.58, 30., 37.92)
+    add_view("top", 6.66, 0., 75.58, 49.41, 44.58)
+    add_view("left", 0., 5., 49.41, 30., 15.)
+    spec = _build_spec_from_part(SimpleNamespace(
+        views=list(groups), parameters={}, entities=entities,
+        view_entity_indices=groups, dimensions=[],
+    ), scale=scale)
+    standard, fonts = load_standard(PROFILE_PATH), _fonts()
+    path = tmp_path / "projection.dxf"
+    doc = ezdxf.readfile(write_dxf(spec, standard, fonts, path).path)
+    plan = apply_annotations(doc, plan_layout(spec, standard), spec, standard, fonts)
+    doc.saveas(path)
+    doc = ezdxf.readfile(path)
+    views = {v.name: v for v in plan.views}
+
+    def entity(name, index):
+        return doc.entitydb[views[name].source_handles[index]]
+
+    assert entity("top", 1).dxf.start.x == pytest.approx(entity("front", 1).dxf.start.x)
+    assert entity("left", 0)[0][1] == pytest.approx(entity("front", 0)[0][1])
+    report = inspect_drawing(spec, path, plan, standard, fonts)
+    assert report.passed, report.issues
+    for name, index in (("front", 2), ("top", 1)):
+        feature = entity(name, index)
+        feature.translate(1., 0., 0.)
+        doc.saveas(path)
+        report = inspect_drawing(spec, path, plan, standard, fonts)
+        assert any(i.code == "SEMANTIC_ORTHOGRAPHIC_PROJECTION" for i in report.issues)
+        feature.translate(-1., 0., 0.)
+    # Move a complete view after layout. Source dimensions still agree.
+    for handle in views["top"].source_handles:
+        doc.entitydb[handle].translate(6.66, 0., 0.)
+    doc.saveas(path)
+    report = inspect_drawing(spec, path, plan, standard, fonts)
+    assert not report.passed
+    assert any(i.code == "SEMANTIC_ORTHOGRAPHIC_PROJECTION" for i in report.issues)

@@ -18,6 +18,7 @@ from cad_skill_core.fonts.style_map import (
     resolved_font_style_pair,
 )
 from cad_skill_core.geometry.dxf_writer import GenerationResult
+from cad_skill_core.geometry.entities import CircleEntity, LineEntity
 from cad_skill_core.geometry.parametric import verify_orthographic_consistency
 from cad_skill_core.layout.annotations import (
     _planar_arc_extents,
@@ -553,6 +554,56 @@ def _semantic_issues(
             spec.geometry.entities,
             spec.geometry.view_entity_indices,
         )
+        # Compare actual sheet coordinates after DXF serialization. A whole
+        # view can move without changing any source widths or heights.
+        outlines = {
+            view.name: _union(
+                item.bounds for handle in view.source_handles
+                if (item := measured_by_handle.get(handle)) is not None
+                and item.bounds is not None and item.entity.dxf.layer == "OUTLINE"
+            )
+            for view in plan.views
+        }
+        front = outlines.get("front")
+        if front is not None:
+            for name, axis in (("top", 0), ("bottom", 0), ("left", 1), ("right", 1)):
+                other = outlines.get(name)
+                if other is None:
+                    continue
+                delta = tuple(other[i] - front[i] for i in (axis, axis + 2))
+                if max(map(abs, delta)) > 1e-3:
+                    ortho_violations.append(
+                        f"DXF front/{name} {'XY'[axis]} outline misalignment: "
+                        f"min delta={delta[0]:.6g}, max delta={delta[1]:.6g} mm"
+                    )
+        # Check individual axes and circles against their own transform.
+        # Different views need not expose the same number of holes or axes.
+        for view in plan.views:
+            if view.name not in {"front", "top", "bottom", "left", "right"}:
+                continue
+            tx, ty = view.translation
+            for index, handle in zip(view.source_indices, view.source_handles):
+                item = measured_by_handle.get(handle)
+                if item is None or not 0 <= index < len(spec.geometry.entities):
+                    continue
+                source = spec.geometry.entities[index]
+                if isinstance(source, LineEntity) and source.layer == "CENTER":
+                    x = (source.start[0] + source.end[0]) / 2
+                    y = (source.start[1] + source.end[1]) / 2
+                elif isinstance(source, CircleEntity) and source.layer in {"OUTLINE", "HIDDEN", "CENTER"}:
+                    x, y = source.center
+                else:
+                    continue
+                if item.bounds is None:
+                    continue
+                x0, y0, x1, y1 = item.bounds
+                dx = (x0 + x1) / 2 - (x * view.scale + tx)
+                dy = (y0 + y1) / 2 - (y * view.scale + ty)
+                if max(abs(dx), abs(dy)) > 1e-3:
+                    ortho_violations.append(
+                        f"DXF {view.name} {source.kind} {handle} center shifted "
+                        f"by ({dx:.6g}, {dy:.6g}) mm"
+                    )
         all_source_handles = tuple(
             handle for view in plan.views for handle in view.source_handles
         )

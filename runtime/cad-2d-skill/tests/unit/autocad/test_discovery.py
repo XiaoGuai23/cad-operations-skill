@@ -232,6 +232,7 @@ def test_forged_2023_product_strings_with_bad_signature_are_rejected(
 
     assert error.value.detail.code == "untrusted-executable"
     assert error.value.detail.path == fake_installation.core_console_exe.resolve()
+    assert "DXF only" in error.value.detail.message
 
 
 def test_signature_verifier_unavailable_fails_closed(fake_installation, monkeypatch):

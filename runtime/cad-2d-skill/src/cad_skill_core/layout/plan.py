@@ -251,6 +251,28 @@ def _place_views(spec: DrawingSpec, scale: Decimal, gap: float, printable: Bound
         sources["front"] = (front_source[0], ymin, front_source[2], ymax)
         sources["left"] = (side_source[0], ymin, side_source[2], ymax)
     sizes = {name: _view_size(spec, name, sources[name], scale) for name in names}
+    # Reserve the maximum leading overhang in each projection direction.
+    # Collision checks still include all geometry, including CENTER and HIDDEN.
+    padding = {name: [0.0, 0.0] for name in names}
+    if "front" in names:
+        for axis, family in enumerate((("front", "top", "bottom"), ("front", "left", "right"))):
+            offsets = {}
+            for name in family:
+                source = sources.get(name)
+                if source is None:
+                    continue
+                outlines = [spec.geometry.entities[i] for i in groups[name]
+                            if spec.geometry.entities[i].layer == "OUTLINE"]
+                if outlines:
+                    box = _exact_group_bounds(outlines)
+                    offsets[name] = ((box.min_x, box.min_y)[axis] - source[axis]) * float(scale)
+            if "front" in offsets:
+                leading = max(offsets.values())
+                for name, value in offsets.items():
+                    padding[name][axis] = leading - value
+    for name, (dx, dy) in padding.items():
+        width, height = sizes[name]
+        sizes[name] = width + dx, height + dy
     placed: dict[str, Bounds] = {}
     front_right_pad = 14.0 * sum(
         1 for d in spec.dimensions if (d.owner_view in {None, "front"}) and d.orientation == "vertical"
@@ -331,6 +353,8 @@ def _place_views(spec: DrawingSpec, scale: Decimal, gap: float, printable: Bound
                 item
                 for item in (*pref, *_grid(printable, sizes[name], gap))
                 if _valid(item, (*protected, *placed.values()), printable, gap)
+                and ("front" not in placed or name != "left" or item.min_y == placed["front"].min_y)
+                and ("front" not in placed or name != "bottom" or item.min_x == placed["front"].min_x)
             ),
             None,
         )
@@ -339,6 +363,10 @@ def _place_views(spec: DrawingSpec, scale: Decimal, gap: float, printable: Bound
         placed[name] = candidate
 
     placed = _balance_placed_views(placed, spec, printable, protected, gap, front_right_pad)
+    # Remove the temporary reservation before deriving actual view transforms.
+    for name, (dx, dy) in padding.items():
+        box = placed[name]
+        placed[name] = Bounds(box.min_x + dx, box.min_y + dy, box.max_x, box.max_y)
     return tuple(_view_layout(name, placed[name], sources[name], exact_sources[name], groups[name], scale, language=spec.sheet.title_block_language) for name in names)
 
 
