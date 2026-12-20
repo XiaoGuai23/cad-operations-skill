@@ -542,6 +542,8 @@ cad-skill drawing-time task/output/drawing.dxf --drawing-duration "02:15:00" --j
 
 The check reads the saved file and exits with code 1 on a mismatch. ASCII DXF works directly. DWG verification requires the verified LibreDWG 0.15 Win64 bundle. Custom times are user-supplied drawing properties. Saving the file again in CAD may increase the duration.
 
+For byte-for-byte DXF comparisons, set the same `SOURCE_DATE_EPOCH` (Unix seconds) in each build process. Explicit drawing times take precedence for that job. Leave the variable unset for normal automatic timing.
+
 ### Check an order and review a revision
 
 Use a [project quality file](references/unified-acceptance-and-delivery.md#项目图纸质量规则) to check dimensions, layer contents, title fields and layout. The [sample](examples/drawing-quality.json) targets the public plate example. Set the tolerances and layer names for your own order. For delivery, use a separate editability file to check the reopened DWG.

@@ -542,6 +542,8 @@ cad-skill drawing-time task/output/drawing.dxf --drawing-duration "02:15:00" --j
 
 核对命令直接读取文件，指定值不匹配时返回退出码 1。ASCII DXF 可直接核验，DWG 需要经过校验的 LibreDWG 0.15 Win64 工具包。自定义值只代表用户指定的图纸属性。后续在 CAD 中保存可能继续增加累计时长。
 
+需要逐字节比较重复构建的 DXF 时，可为这些构建进程设置相同的 `SOURCE_DATE_EPOCH`（Unix 时间戳，单位为秒）。本次明确指定的图纸时间优先。日常出图时保持该环境变量未设置即可自动计时。
+
 ### 按项目要求审图和复核改动
 
 可从[规则示例](examples/drawing-quality.json)复制一份订单配置，按图纸要求设置公差、图层、图签、显示尺寸和 PDF 页数。详见[项目图纸质量规则](references/unified-acceptance-and-delivery.md#项目图纸质量规则)。正式交付时，另用可编辑性规则检查重新读取的 DWG。

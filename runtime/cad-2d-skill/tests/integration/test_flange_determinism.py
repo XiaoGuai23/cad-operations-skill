@@ -9,7 +9,11 @@ def test_full_flange_pipeline_hashes_and_manifest_match_across_fresh_processes(t
     root = Path(__file__).resolve().parents[2]
     outputs = []
     for seed in (11, 29, 47, 83):
-        env = dict(os.environ, PYTHONHASHSEED=str(seed), PYTHONPATH=str(root / "src"))
+        # Keep the build clock constant while varying the process hash seed.
+        env = dict(
+            os.environ, PYTHONHASHSEED=str(seed), PYTHONPATH=str(root / "src"),
+            SOURCE_DATE_EPOCH="1704067200",
+        )
         result = subprocess.run(
             [sys.executable, "-W", "error", "-m", "tests.integration.flange_determinism_probe", str(tmp_path / str(seed)), str(seed)],
             cwd=root, env=env, capture_output=True, text=True, check=True, timeout=60,

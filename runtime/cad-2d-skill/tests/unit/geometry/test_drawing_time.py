@@ -120,6 +120,15 @@ def test_no_cross_job_defaults_on_error_or_concurrent_jobs(tmp_path):
         assert list(pool.map(job, [25, 36])) == [25, 36]
 
 
+def test_explicit_delivery_time_overrides_build_clock_for_one_job(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1704067200")
+    with drawing_time(created_at=DATE, drawing_duration="01:15:00") as requested:
+        save_dxf(ezdxf.new("R2018"), tmp_path / "custom.dxf")
+    save_dxf(ezdxf.new("R2018"), tmp_path / "next.dxf")
+    assert read_times(tmp_path / "custom.dxf") == requested
+    assert read_times(tmp_path / "next.dxf").created_utc == datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+
 class Tty(io.StringIO):
     def isatty(self):
         return True
