@@ -51,6 +51,23 @@ def _pavement(model: bool, spec: dict, tmp_path: Path) -> Path:
 
 
 @pytest.mark.parametrize("model", [False, True], ids=["sheet", "model"])
+@pytest.mark.parametrize("font", [None, "hztxt.shx"])
+def test_pavement_exports_use_the_current_drawing_time(tmp_path, model, font):
+    from cad_skill_core.drawing_time import drawing_time
+    from cad_skill_core.drawing_time_io import read_times
+
+    spec = {"layers": [{"name": "基层", "thickness": 150}]}
+    if font:
+        spec["font"] = font
+    with drawing_time(created_at="2024-05-21 14:22:18+08:00", drawing_duration="00:23:45") as chosen:
+        path = _pavement(model, spec, tmp_path)
+    content = path.read_bytes()
+    assert b"CREATED_BY_EZDXF" not in content and b"WRITTEN_BY_EZDXF" not in content
+    assert read_times(path) == chosen
+    assert not ezdxf.readfile(path).audit().has_errors
+
+
+@pytest.mark.parametrize("model", [False, True], ids=["sheet", "model"])
 @pytest.mark.parametrize("exaggeration", [1, 5, 12.5])
 def test_pavement_dimension_scale_survives_reopen_and_wrong_cache_fails(
     tmp_path: Path, model: bool, exaggeration: float,

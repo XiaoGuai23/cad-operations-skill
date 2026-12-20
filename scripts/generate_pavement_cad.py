@@ -339,16 +339,13 @@ class DXF:
                 if data["location"] is not None:
                     ov.set_location(data["location"], leader=True)
                 ov.render()
-        if self.font is None:
-            self._apply_default_font(doc)
-        doc.saveas(path)
+        self._save_model(doc, path)
         reopened = ezdxf.readfile(path)
         auditor = reopened.audit()
         if auditor.has_errors:
             raise RuntimeError(f"DXF audit failed with {len(auditor.errors)} error(s)")
 
-    @staticmethod
-    def _apply_default_font(doc: Any) -> None:
+    def _save_model(self, doc: Any, path: Path) -> None:
         # Prefer this checkout over a different installed version. The standalone
         # generator remains usable with ezdxf alone and in stdlib-only R12 mode.
         src = Path(__file__).resolve().parents[1] / "runtime" / "cad-2d-skill" / "src"
@@ -356,11 +353,23 @@ class DXF:
         if local:
             sys.path.insert(0, str(src))
         try:
-            from cad_skill_core.fonts.style_map import apply_generated_style_fonts
-        except ImportError as exc:
-            warnings.warn(f"Cannot verify CNSTYLE glyph coverage: {exc}", stacklevel=2)
-        else:
-            apply_generated_style_fonts(doc, ["CNSTYLE"])
+            if self.font is None:
+                try:
+                    from cad_skill_core.fonts.style_map import apply_generated_style_fonts
+                except ImportError as exc:
+                    warnings.warn(f"Cannot verify CNSTYLE glyph coverage: {exc}", stacklevel=2)
+                else:
+                    apply_generated_style_fonts(doc, ["CNSTYLE"])
+            try:
+                from cad_skill_core.dxf_metadata import save_dxf
+            except ModuleNotFoundError as exc:
+                # A standalone copy can run with ezdxf alone. Never mask a
+                # broken dependency or a save failure in the shared writer.
+                if exc.name not in {"cad_skill_core", "cad_skill_core.dxf_metadata"}:
+                    raise
+                doc.saveas(path)
+            else:
+                save_dxf(doc, path)
         finally:
             if local:
                 sys.path.remove(str(src))
