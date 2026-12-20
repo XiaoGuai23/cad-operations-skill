@@ -27,6 +27,7 @@ import tempfile
 from threading import local
 from typing import Any
 
+from cad_skill_core.dxf_metadata import save_dxf
 import ezdxf
 import numpy as np
 
@@ -2536,7 +2537,7 @@ def _heal_2d_dxf_with_patches(
         with tempfile.NamedTemporaryFile(mode="w", suffix=".dxf", dir=out_p.parent, delete=False, encoding="utf-8") as tf_init:
             tmp_init = Path(tf_init.name)
         try:
-            doc.saveas(tmp_init)
+            save_dxf(doc, tmp_init)
             os.replace(tmp_init, out_p)
         finally:
             tmp_init.unlink(missing_ok=True)
@@ -2560,7 +2561,7 @@ def _heal_2d_dxf_with_patches(
         with tempfile.NamedTemporaryFile(mode="w", suffix=".dxf", dir=out_p.parent, delete=False, encoding="utf-8") as tf:
             tmp_f = Path(tf.name)
         try:
-            doc.saveas(tmp_f)
+            save_dxf(doc, tmp_f)
             os.replace(tmp_f, out_p)
         finally:
             tmp_f.unlink(missing_ok=True)

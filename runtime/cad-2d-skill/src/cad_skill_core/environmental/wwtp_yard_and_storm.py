@@ -24,6 +24,7 @@ from typing import Any
 
 import ezdxf
 
+from cad_skill_core.dxf_metadata import save_dxf
 from .wwtp_drawings import _resolve_wwtp_datum_and_defaults
 
 _SAFE_WWTP_STEM_RE = re.compile(r"^[A-Za-z0-9._\-\u4e00-\u9fff]+$")
@@ -3295,7 +3296,7 @@ def generate_wwtp_yard_piping_bundle(
     audit_path = (out_dir / f"{clean_stem}-clash-audit.json").resolve()
     dxf_path.relative_to(out_dir)
     audit_path.relative_to(out_dir)
-    doc.saveas(dxf_path)
+    save_dxf(doc, dxf_path)
     audit_path.write_text(json.dumps(clash_audit, ensure_ascii=False, indent=2), encoding="utf-8")
     reopened = ezdxf.readfile(dxf_path)
     auditor = reopened.audit()
@@ -3471,7 +3472,7 @@ def generate_valve_vault_detail_dxf(
     plan_bbox = [round(px - wt - stub_mm, 2), round(py - wt, 2), round(px + pw + wt + stub_mm, 2), round(py + ph + wt, 2)]
     sec_bbox = [round(sx - wt - stub_mm, 2), round(sy - wt, 2), round(sx + pw + wt + stub_mm, 2), round(sy + sh + wt, 2)]
 
-    doc.saveas(out_path)
+    save_dxf(doc, out_path)
     reopened = ezdxf.readfile(out_path)
     auditor = reopened.audit()
     return {

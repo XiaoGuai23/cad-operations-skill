@@ -17,6 +17,7 @@ import struct
 import tempfile
 from typing import Any
 
+from cad_skill_core.dxf_metadata import save_dxf
 import ezdxf
 from ezdxf.document import Drawing
 from ezdxf.enums import TextEntityAlignment
@@ -3574,7 +3575,7 @@ def reconstruct_tianzheng_file(
     ) as tf:
         tmp_path = Path(tf.name)
     try:
-        doc_tz.saveas(tmp_path)
+        save_dxf(doc_tz, tmp_path)
         os.replace(tmp_path, out_tz)
     finally:
         tmp_path.unlink(missing_ok=True)

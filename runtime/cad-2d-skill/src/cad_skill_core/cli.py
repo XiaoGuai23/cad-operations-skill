@@ -575,6 +575,8 @@ def _parser() -> argparse.ArgumentParser:
             autocad.add_argument("--no-autocad", action="store_false", dest="run_autocad")
             command.set_defaults(run_autocad=False)
             command.add_argument("--autocad-path", type=Path)
+    from .drawing_time_cli import add_time_options
+    add_time_options(commands)
     return parser
 
 
@@ -592,6 +594,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         if exc.code in (None, 0):
             return 0
         raise
+    if not hasattr(arguments, "auto_time"):
+        return _dispatch(arguments)
+
+    from .drawing_time import drawing_time
+    from .drawing_time_cli import cli_choice
+
+    try:
+        created, duration = cli_choice(arguments, interactive=argv is None)
+        with drawing_time(created_at=created, drawing_duration=duration) as requested:
+            if arguments.command == "drawing-time":
+                from .drawing_time_io import check_times, prepare_dxf
+
+                path = arguments.source
+                expected = requested
+                if arguments.out:
+                    expected = prepare_dxf(path, arguments.out, requested, arguments.compensate_from)
+                    path = arguments.out
+                result = check_times(path, expected)
+                print(_stable_json(result) if arguments.as_json else
+                      json.dumps(result, ensure_ascii=False, indent=2))
+                return 1 if result["mismatch"] else 0
+            return _dispatch(arguments)
+    except (ValueError, OSError, OverflowError) as exc:
+        _write_error(str(exc), arguments.as_json)
+        return 2
+
+
+def _dispatch(arguments: argparse.Namespace) -> int:
     if arguments.command == "validate-spec":
         return _validate_spec(arguments.path, arguments.as_json)
     if arguments.command in {"doctor", "review", "check-comments"}:

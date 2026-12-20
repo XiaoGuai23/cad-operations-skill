@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime
 from math import isfinite
 import os
 from pathlib import Path
@@ -15,8 +14,8 @@ import ezdxf
 from ezdxf import bbox, units
 from ezdxf.math import arc_angle_span_deg
 from ezdxf.sections.classes import ClassesSection
-from ezdxf.tools.juliandate import juliandate
 
+from cad_skill_core.dxf_metadata import save_dxf
 from cad_skill_core.fonts.models import ResolvedFont
 from cad_skill_core.schema.models import DrawingSpec
 from cad_skill_core.standards.profile import DrawingStandard
@@ -38,11 +37,6 @@ from .entities import (
     TextEntity,
 )
 from .contours import compile_contour
-
-
-_FIXED_METADATA_DATE = juliandate(datetime(2000, 1, 1, 0, 0))
-_FIXED_METADATA_GUID = "{00000000-0000-0000-0000-000000000000}"
-_FIXED_EZDXF_MARKER = "0.0 @ 2000-01-01T00:00:00.000000+00:00"
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,12 +119,11 @@ def write_dxf(
 def save_dxf_deterministic(
     document: ezdxf.document.Drawing, destination: Path
 ) -> None:
-    """Persist a drawing with audit verification, normalized metadata, and atomic file replacement."""
+    """Persist a drawing with audit verification, export metadata, and atomic file replacement."""
 
     auditor = document.audit()
     if auditor.has_errors:
         raise ValueError(f"DXF document failed ezdxf audit ({len(auditor.errors)} errors)")
-    _configure_deterministic_metadata(document)
     _canonicalize_dxf_class_order(document)
     dest = Path(destination)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -143,7 +136,7 @@ def save_dxf_deterministic(
     ) as tf:
         tmp_path = Path(tf.name)
     try:
-        document.saveas(tmp_path)
+        save_dxf(document, tmp_path)
         os.replace(tmp_path, dest)
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -163,30 +156,6 @@ def _canonicalize_dxf_class_order(document: ezdxf.document.Drawing) -> None:
     )
     classes.clear()
     classes.update(ordered)
-
-
-def _configure_deterministic_metadata(document: ezdxf.document.Drawing) -> None:
-    """Normalize volatile metadata on this document without global ezdxf state."""
-
-    if getattr(document, "_cad_skill_deterministic_metadata", False):
-        return
-
-    update_metadata = document._update_metadata
-
-    def fixed_update_metadata() -> None:
-        update_metadata()
-        document.header["$TDCREATE"] = _FIXED_METADATA_DATE
-        document.header["$TDUCREATE"] = _FIXED_METADATA_DATE
-        document.header["$TDUPDATE"] = _FIXED_METADATA_DATE
-        document.header["$TDUUPDATE"] = _FIXED_METADATA_DATE
-        document.header["$VERSIONGUID"] = _FIXED_METADATA_GUID
-        document.header["$FINGERPRINTGUID"] = _FIXED_METADATA_GUID
-        metadata = document.ezdxf_metadata()
-        metadata["CREATED_BY_EZDXF"] = _FIXED_EZDXF_MARKER
-        metadata["WRITTEN_BY_EZDXF"] = _FIXED_EZDXF_MARKER
-
-    document._update_metadata = fixed_update_metadata
-    document._cad_skill_deterministic_metadata = True
 
 
 def _add_linetypes(document: ezdxf.document.Drawing, standard: DrawingStandard) -> None:

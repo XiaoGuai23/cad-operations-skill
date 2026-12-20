@@ -34,6 +34,7 @@ from ezdxf import bbox
 from ezdxf.lldxf import validator
 import numpy as np
 
+from cad_skill_core.dxf_metadata import save_dxf
 from cad_skill_core.revision.common import sha256_file
 from cad_skill_core.revision.post_verify import resolve_effective_dimlfac
 
@@ -2705,7 +2706,7 @@ def clean_legacy_dxf(
     ) as tf:
         tmp_out = Path(tf.name)
     try:
-        doc.saveas(tmp_out)
+        save_dxf(doc, tmp_out)
         os.replace(tmp_out, out)
     finally:
         tmp_out.unlink(missing_ok=True)

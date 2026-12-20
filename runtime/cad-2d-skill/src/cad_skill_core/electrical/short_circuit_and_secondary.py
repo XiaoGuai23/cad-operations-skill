@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 from typing import Any, Literal
 
+from cad_skill_core.dxf_metadata import save_dxf
 import ezdxf
 
 
@@ -787,7 +788,7 @@ def generate_secondary_control_dxf(
     tb_t2.set_placement((tbx + 6.0, tby + 6.5))
     tb_t2.set_xdata("CAD_TITLEBLOCK", [(1000, "TITLEBLOCK_FIELD")])
 
-    doc.saveas(out_path)
+    save_dxf(doc, out_path)
     reopened = ezdxf.readfile(out_path)
     auditor = reopened.audit()
 
@@ -1959,7 +1960,7 @@ def export_tcc_coordination_plot(
         with tempfile.NamedTemporaryFile(mode="wb", dir=dp.parent, prefix=f".{dp.stem}-", suffix=".dxf", delete=False) as tf:
             tmp_d = Path(tf.name)
         try:
-            doc.saveas(tmp_d)
+            save_dxf(doc, tmp_d)
             aud = ezdxf.readfile(tmp_d).audit()
             audit_err_cnt = len(aud.errors)
             if aud.has_errors:

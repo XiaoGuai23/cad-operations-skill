@@ -529,6 +529,19 @@ cad-skill acceptance output/sld/demo_sld.dxf --tier delivery --delivery-dir outp
 
 ---
 
+### Set and check drawing times
+
+Before each new DWG or DXF delivery or revision, the skill asks for the creation time and total drawing duration. The answers apply to that job and its retries only. Creation times use the computer's local time zone unless you include an offset. Durations can exceed 24 hours.
+
+In an interactive terminal, press Enter to use an automatic value or type `q` to cancel. If you supply one option, the other value stays automatic. Use `--auto-time` for both. Read-only checks, non-interactive calls and `--json` never wait for input.
+
+```text
+cad-skill generate task --created-at "2025-06-01 09:30:00+08:00" --drawing-duration "02:15:00"
+cad-skill drawing-time task/output/drawing.dxf --drawing-duration "02:15:00" --json
+```
+
+The check reads the saved file and exits with code 1 on a mismatch. ASCII DXF works directly. DWG verification requires the verified LibreDWG 0.15 Win64 bundle. Custom times are user-supplied drawing properties. Saving the file again in CAD may increase the duration.
+
 ### Check an order and review a revision
 
 Use a [project quality file](references/unified-acceptance-and-delivery.md#项目图纸质量规则) to check dimensions, layer contents, title fields and layout. The [sample](examples/drawing-quality.json) targets the public plate example. Set the tolerances and layer names for your own order. For delivery, use a separate editability file to check the reopened DWG.

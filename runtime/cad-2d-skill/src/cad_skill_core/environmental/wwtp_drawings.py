@@ -19,6 +19,7 @@ from typing import Any
 
 import ezdxf
 
+from cad_skill_core.dxf_metadata import save_dxf
 from cad_skill_core.revision.common import atomic_write_text, sha256_file
 from cad_skill_core.revision.preview import preview_file
 
@@ -898,7 +899,7 @@ def generate_wwtp_hydraulic_bundle(
     ) as tf_dxf:
         tmp_dxf = Path(tf_dxf.name)
     try:
-        doc.saveas(tmp_dxf)
+        save_dxf(doc, tmp_dxf)
         os.replace(tmp_dxf, dxf_path)
     finally:
         tmp_dxf.unlink(missing_ok=True)

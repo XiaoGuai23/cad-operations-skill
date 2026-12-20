@@ -59,7 +59,8 @@ def test_flange_dxf_contains_expected_geometry_and_layers(tmp_path):
     assert result.extents.max_y == 100.0
 
 
-def test_writer_produces_byte_identical_dxf_in_specification_entity_order(tmp_path):
+def test_writer_produces_byte_identical_dxf_in_specification_entity_order(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1704067200")
     spec = load_spec(SIMPLE_FLANGE_SPEC)
     standard = load_standard(PROFILE_PATH)
 
@@ -70,7 +71,8 @@ def test_writer_produces_byte_identical_dxf_in_specification_entity_order(tmp_pa
     assert [entity.dxftype() for entity in ezdxf.readfile(first.path).modelspace()] == ["CIRCLE"] * 6
 
 
-def test_writer_bytes_are_stable_across_python_hash_seeds(tmp_path):
+def test_writer_bytes_are_stable_across_python_hash_seeds(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1704067200")
     script = """
 from pathlib import Path
 import sys
@@ -109,6 +111,7 @@ write_dxf(
 
 
 def test_overlapping_writes_are_byte_deterministic_and_preserve_ezdxf_options(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1704067200")
     spec = load_spec(SIMPLE_FLANGE_SPEC)
     standard = load_standard(PROFILE_PATH)
     first_at_save = threading.Event()

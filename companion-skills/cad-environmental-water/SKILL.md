@@ -5,6 +5,10 @@ description: Draft or review wastewater treatment plant (WWTP) drawings and run 
 
 # 污水厂制图与复核
 
+**正式出图前询问时间。** 每次新发起的 DWG / DXF 出图或正式修订，先在聊天里合并询问本次图纸的创建时间与累计绘制时长，等用户回答后再出图。两项可分别指定或选自动，未说明时区按本机时间。只问本次尚未说明的项，不沿用上次的值。多图可一次分图询问。同一任务的试绘、检查、重试和预览不重复问。
+
+把此次回答用于当前出图任务。CLI 用 `--created-at "YYYY-MM-DD HH:MM:SS"`（可带 `+08:00`）和 `--drawing-duration "H:MM:SS"`，自动的单项可省略，全自动用 `--auto-time`。Python 用 `from cad_skill_core.drawing_time import drawing_time` 和 `with drawing_time(created_at=..., drawing_duration=...):` 包住该次出图，自动项传 `None`。自定义时用 `cad-skill drawing-time 成品.dwg` 加相同时间参数核对实际文件。
+
 先区分已有图纸和新方案。已有 DXF 或 DWG 需局部改管、改井或改标注时，按 [存量图修订与验收](../cad-revision-and-acceptance/SKILL.md) 建立基线、圈定对象、对照改前改后。给定参数从零出图或做方案比较时，按下表选择模式。室内热水供暖和天正建筑底图转到 [暖通](../cad-hvac-heating/SKILL.md)。
 
 ## 选择任务

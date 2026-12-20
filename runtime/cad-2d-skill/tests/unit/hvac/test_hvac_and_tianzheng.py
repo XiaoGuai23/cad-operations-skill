@@ -428,8 +428,9 @@ def test_tianzheng_dynamic_classes_nonzero_z_cgcs2000_selective_preserve_and_dos
     assert sum(1 for _ in doc_loaded.modelspace().query("ACAD_PROXY_ENTITY")) == 0
 
 
-def test_dehardcoded_custom_3story_model_deterministic_save_mtext_and_empty_set_audit(tmp_path: Path) -> None:
+def test_dehardcoded_custom_3story_model_deterministic_save_mtext_and_empty_set_audit(tmp_path: Path, monkeypatch) -> None:
     """Verify P1-1: zero hardcoded strings on custom 3-story 3.6m DN50/DN25/DN20 model, deterministic atomic save, MTEXT scan, and EMPTY_DRAWING_SET."""
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1704067200")
     risers = [
         RiserGroupNode(
             riser_id="L1",

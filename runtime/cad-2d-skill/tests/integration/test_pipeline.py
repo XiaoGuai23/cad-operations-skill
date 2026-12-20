@@ -531,7 +531,8 @@ def test_invalid_core_artifact_is_a_deterministic_error(tmp_path, monkeypatch):
     assert not any(path.suffix in {".dxf", ".svg", ".png"} for path in result.outputs)
 
 
-def test_equivalent_task_copies_publish_identical_deterministic_evidence(tmp_path):
+def test_equivalent_task_copies_publish_identical_deterministic_evidence(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOURCE_DATE_EPOCH", "1704067200")
     first_task = copy_example("simple-flange", tmp_path / "first")
     second_task = copy_example("simple-flange", tmp_path / "second")
 

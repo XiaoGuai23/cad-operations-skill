@@ -42,6 +42,7 @@ def _compare_live(spec, tmp_path, *, mutate=None, font=None):
     target, expected = tmp_path / "revision.dxf", tmp_path / "live.dxf"
     assert de.export_dxf(revision, target, unicode_font=font) == de.export_dxf(live, expected, unicode_font=font)
     assert _stream(target) == _stream(expected)
+    assert b"EZDXF" not in target.read_bytes().upper()
     return target
 
 

@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 
+from cad_skill_core.dxf_metadata import save_dxf
 from cad_skill_core.autocad.models import _reject_reparse_components, _safe_filename_stem
 from cad_skill_core.autocad.system_tools import trusted_system_directory
 
@@ -877,7 +878,7 @@ def execute_native_cad_job(request: NativeJobRequest) -> NativeJobResult:
             seed_dxf = stage / "seed.dxf"
             doc = ezdxf.new("R2018")
             doc.header["$INSUNITS"] = 4
-            doc.saveas(seed_dxf)
+            save_dxf(doc, seed_dxf)
             staged_in = seed_dxf
             scr = validate_3dsolid_script_allowlist(request.script_text, staged_dwg_name="model3d.dwg")
             sentinel = _SOLID3D_SENTINEL
@@ -1252,7 +1253,7 @@ def _normalize_or_validate_converted_dxf(cand_dxf: Path) -> Path:
 
         doc, _aud = recover.readfile(cand_dxf)
         repaired = cand_dxf.with_name(f"{cand_dxf.stem}.repaired.dxf")
-        doc.saveas(repaired)
+        save_dxf(doc, repaired)
         _validate_dxf_file(repaired)
         return repaired
 
@@ -1482,7 +1483,7 @@ def _write_dwg_candidate(
                 stage_src = src
                 if prepare_converter_input(candidate):
                     stage_src = stg_p / "normalized.dxf"
-                    candidate.saveas(stage_src)
+                    save_dxf(candidate, stage_src)
                 stage_dxf(stage_src, staged_in)
                 encode_dwg(
                     dxf2dwg_exe, staged_in, cand_dwg, env=_minimal_cli_tool_env(stg_p, dxf2dwg_exe),

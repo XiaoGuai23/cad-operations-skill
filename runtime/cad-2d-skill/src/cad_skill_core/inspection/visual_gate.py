@@ -37,6 +37,7 @@ import ezdxf
 from ezdxf import path as ezpath
 from PIL import Image, ImageDraw, ImageFont
 
+from cad_skill_core.dxf_metadata import save_dxf
 from cad_skill_core.dxf_safety import (
     DEFAULT_MAX_ABS_COORD,
     DEFAULT_MAX_DXF_ENTITIES,
@@ -1092,7 +1093,7 @@ def _emit_redline_diagnostic_artifacts(
         ) as tf:
             tmp_dxf = Path(tf.name)
         try:
-            doc.saveas(tmp_dxf)
+            save_dxf(doc, tmp_dxf)
             aud = ezdxf.readfile(tmp_dxf).audit()
             if aud.has_errors:
                 raise RuntimeError(f"Redline diagnostic DXF failed ezdxf.audit() with {len(aud.errors)} errors")

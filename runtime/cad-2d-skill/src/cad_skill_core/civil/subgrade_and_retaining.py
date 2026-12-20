@@ -18,6 +18,7 @@ import math
 from pathlib import Path
 from typing import Any, Literal
 
+from cad_skill_core.dxf_metadata import save_dxf
 import ezdxf
 
 
@@ -1592,7 +1593,7 @@ def draft_retaining_wall_section_dxf(
         dxfattribs={"layer": "TEXT", "style": "RW_ZH", "height": 2.1 * scale_s},
     ).set_placement((tb_x + 5.0 * scale_s, tb_y + 0.14 * tb_h))
 
-    doc.saveas(out_path)
+    save_dxf(doc, out_path)
     reopened = ezdxf.readfile(out_path)
     auditor = reopened.audit()
     dim_cnt = sum(1 for e in reopened.modelspace() if e.dxftype() == "DIMENSION")

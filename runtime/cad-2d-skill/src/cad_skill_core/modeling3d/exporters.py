@@ -19,6 +19,7 @@ from matplotlib import pyplot as plt
 from matplotlib.collections import PolyCollection
 import numpy as np
 
+from cad_skill_core.dxf_metadata import save_dxf
 from cad_skill_core.rendering.preview import _FONT_RENDER_LOCK
 
 from .mesh_kernel import SolidMesh3D, _ear_clip_ring, _signed_area_2d, _triangulate_polygon_with_holes
@@ -231,7 +232,7 @@ def export_3d_dxf(mesh: SolidMesh3D, path: Path, *, layer: str = "SOLID3D") -> P
         mesh_data.vertices = [tuple(float(c) for c in row) for row in mesh.vertices]
         mesh_data.faces = [tuple(int(idx) for idx in row) for row in mesh.faces]
 
-    doc.saveas(dest)
+    save_dxf(doc, dest)
     reopened = ezdxf.readfile(dest)
     auditor = reopened.audit()
     if auditor.has_errors:

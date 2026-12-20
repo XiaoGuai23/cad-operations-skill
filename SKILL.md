@@ -5,6 +5,12 @@ description: Draft, revise and verify CAD drawings across disciplines. 用于机
 
 # CAD Operations (Drafting, 3D Modeling & Revision Router)
 
+**正式出图前询问时间。** 每次新发起的 DWG / DXF 出图或正式修订，先在聊天里合并询问本次图纸的创建时间与累计绘制时长，等用户回答后再出图。两项可分别指定或选自动，未说明时区按本机时间。只问本次尚未说明的项，不沿用上次的值。多图可一次分图询问。同一任务的试绘、检查、重试和预览不重复问。
+
+把此次回答用于当前出图任务。CLI 用 `--created-at "YYYY-MM-DD HH:MM:SS"`（可带 `+08:00`）和 `--drawing-duration "H:MM:SS"`，自动的单项可省略，全自动用 `--auto-time`。Python 用 `from cad_skill_core.drawing_time import drawing_time` 和 `with drawing_time(created_at=..., drawing_duration=...):` 包住该次出图，自动项传 `None`。自定义时用 `cad-skill drawing-time 成品.dwg` 加相同时间参数核对实际文件。
+
+若后端不接受时间参数，用 `cad-skill drawing-time 输入.dxf --out 新副本.dxf` 加本次时间参数，转换新副本。若保存 DWG 增加了秒数，用上轮转换使用的 DXF 和相应 DWG 执行 `cad-skill drawing-time 上轮.dxf --out 校正.dxf --compensate-from 上轮.dwg --drawing-duration "H:MM:SS"`，再转换并直接核验 DWG。只对同一图纸的工作副本操作，不覆盖原件。核对不一致或无法核验时说明实际结果。自定义时长是用户指定值。
+
 Start from the user's source and requested deliverable. Read only the [discipline guide](#2-route-by-discipline--task-9-companion-skills) that applies.
 
 **默认用代码出图，桌面 CAD 只用于用户要求的成品验收。** 二维绘制、三维建模与投影、改图、标注、预览和交付文件生成均走代码。只读原图，保留原始文件的哈希，在独立目录处理工作副本。普通请求不探测桌面 CAD、不连接活动会话、不执行绘图脚本。

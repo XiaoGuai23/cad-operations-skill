@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 
+from cad_skill_core.dxf_metadata import save_dxf
 from ezdxf.entities import Dimension
 from ezdxf.lldxf.tagwriter import TagCollector
 
@@ -289,7 +290,7 @@ def _r12_label_for_save(text: str, encoding: str) -> str:
 def save_revision_candidate(doc, path: Path) -> None:
     """Write a private candidate, preserving R12 handles and editable label values."""
     if doc.dxfversion != "AC1009":
-        doc.saveas(path)
+        save_dxf(doc, path)
         return
     # A reader assigns handles to handle-less R12s. Keep them stable even
     # if subsequent operations add/remove records before a selected entity.
@@ -308,7 +309,7 @@ def save_revision_candidate(doc, path: Path) -> None:
             if encoded != value:
                 restore.append((entity, value))
                 entity.dxf.text = encoded
-        doc.saveas(path)
+        save_dxf(doc, path)
     finally:
         for entity, value in restore:
             entity.dxf.text = value

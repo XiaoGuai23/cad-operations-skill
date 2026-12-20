@@ -529,6 +529,19 @@ cad-skill acceptance output/sld/demo_sld.dxf --tier delivery --delivery-dir outp
 
 ---
 
+### 指定和核对图纸时间
+
+每次正式生成或修订 DWG、DXF 时，技能会先确认创建时间和累计绘制时长。两个值仅用于本次任务，内部试绘和重试共用同一份回答。创建时间默认按电脑本地时区解释，也可以写明偏移量。时长允许超过 24 小时。
+
+交互式命令行中，按回车选择自动，输入 `q` 取消。指定一个参数后，另一项按自动处理。两项都自动时可加 `--auto-time`。只读检查、非交互调用和 `--json` 都不会暂停等待输入。
+
+```text
+cad-skill generate task --created-at "2025-06-01 09:30:00+08:00" --drawing-duration "02:15:00"
+cad-skill drawing-time task/output/drawing.dxf --drawing-duration "02:15:00" --json
+```
+
+核对命令直接读取文件，指定值不匹配时返回退出码 1。ASCII DXF 可直接核验，DWG 需要经过校验的 LibreDWG 0.15 Win64 工具包。自定义值只代表用户指定的图纸属性。后续在 CAD 中保存可能继续增加累计时长。
+
 ### 按项目要求审图和复核改动
 
 可从[规则示例](examples/drawing-quality.json)复制一份订单配置，按图纸要求设置公差、图层、图签、显示尺寸和 PDF 页数。详见[项目图纸质量规则](references/unified-acceptance-and-delivery.md#项目图纸质量规则)。正式交付时，另用可编辑性规则检查重新读取的 DWG。

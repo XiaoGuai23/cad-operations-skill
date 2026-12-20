@@ -5,6 +5,10 @@ description: Use when project briefs, legacy `.doc` / `.docx` specifications (in
 
 # CAD 2D Planner (`v2.16.1`)
 
+**正式出图前询问时间。** 每次新发起的 DWG / DXF 出图或正式修订，先在聊天里合并询问本次图纸的创建时间与累计绘制时长，等用户回答后再出图。两项可分别指定或选自动，未说明时区按本机时间。只问本次尚未说明的项，不沿用上次的值。多图可一次分图询问。同一任务的试绘、检查、重试和预览不重复问。
+
+把此次回答用于当前出图任务。CLI 用 `--created-at "YYYY-MM-DD HH:MM:SS"`（可带 `+08:00`）和 `--drawing-duration "H:MM:SS"`，自动的单项可省略，全自动用 `--auto-time`。Python 用 `from cad_skill_core.drawing_time import drawing_time` 和 `with drawing_time(created_at=..., drawing_duration=...):` 包住该次出图，自动项传 `None`。自定义时用 `cad-skill drawing-time 成品.dwg` 加相同时间参数核对实际文件。
+
 Turn project documents or user requests into a traceable `drawing-spec.json` **before** any 2D mechanical geometry is generated. For revisions of an existing CAD file, plan a targeted local change against the authoritative drawing rather than reconstructing a full specification. Scope is strictly 2D mechanical planning (GB/T or ISO, millimetre, first-angle projection)—never introduce 3D modeling here.
 
 ## Companion reference resolution (portable across Repo, `~/.agents/skills`, and `~/.codex/skills`)

@@ -34,6 +34,7 @@ from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas as rl_canvas
 
+from cad_skill_core.dxf_metadata import save_dxf
 from cad_skill_core.dxf_safety import decode_r12_labels, read_dxf_private as _private_drawing
 from . import _delivery_reuse
 from cad_skill_core.rendering.plot_style_table import (
@@ -4849,7 +4850,7 @@ def _run_opensource_vector_delivery_verification_impl(
                             for m_ln in missing_undeclared_layers:
                                 if m_ln not in norm_doc.layers:
                                     norm_doc.layers.add(m_ln)
-                            norm_doc.saveas(norm_src_p)
+                            save_dxf(norm_doc, norm_src_p)
                             stage_src_dxf = norm_src_p
                         if has_any_dimension_ent:
                             _stage_dxf_for_libredwg(stage_src_dxf, staged_in)
@@ -4911,7 +4912,7 @@ def _run_opensource_vector_delivery_verification_impl(
                             if recovery.has_errors:
                                 raise ValueError(f"DXF recovery reported {len(recovery.errors)} error(s)")
                             final_rb_p = reopen_dir / "readback.repaired.dxf"
-                            parsed_rb.saveas(final_rb_p)
+                            save_dxf(parsed_rb, final_rb_p)
                             _check_delivery_file(raw_rb_done, rb_sha)
                             rb_sha = sha256_file(final_rb_p)
                         final_rb_resolved = final_rb_p.resolve()

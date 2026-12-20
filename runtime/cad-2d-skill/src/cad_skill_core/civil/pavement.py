@@ -10,6 +10,7 @@ from typing import Any
 import ezdxf
 from ezdxf.enums import TextEntityAlignment
 
+from cad_skill_core.dxf_metadata import save_dxf
 from cad_skill_core.fonts.style_map import apply_generated_style_fonts, build_auto_style_font_map
 from cad_skill_core.revision.common import sha256_file
 from cad_skill_core.revision.preview import preview_file
@@ -273,7 +274,7 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
     doc.header["$EXTMAX"] = (420, 297, 0)
     if "font" not in spec:
         apply_generated_style_fonts(doc, ["FANGSONG"])
-    doc.saveas(path)
+    save_dxf(doc, path)
     reopened = ezdxf.readfile(path)
     auditor = reopened.audit()
     if auditor.has_errors:

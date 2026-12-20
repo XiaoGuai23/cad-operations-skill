@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory, mkdtemp
 
 import ezdxf
 
+from cad_skill_core.dxf_metadata import save_dxf
 from cad_skill_core.task import _reject_reparse_chain
 
 
@@ -41,7 +42,7 @@ def publish_projection_dxf(doc: ezdxf.document.Drawing, output: Path) -> Path:
     parent = _output_directory(output.parent)
     with TemporaryDirectory(prefix=".step-hlr-", dir=parent) as temporary:
         staged = Path(temporary) / "views.dxf"
-        doc.saveas(staged)
+        save_dxf(doc, staged)
         errors = ezdxf.readfile(staged).audit().errors
         if errors:
             raise RuntimeError(f"saved HLR DXF failed audit with {len(errors)} error(s)")

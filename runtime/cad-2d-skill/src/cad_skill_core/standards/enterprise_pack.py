@@ -35,6 +35,7 @@ import ezdxf
 from ezdxf import bbox as dxf_bbox
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from cad_skill_core.dxf_metadata import save_dxf
 from .profile import DrawingStandard, load_standard
 from .sample_learner import learn_standard_from_dxf, save_standard_yaml
 
@@ -1922,7 +1923,7 @@ def apply_enterprise_pack_to_dxf(
             encoding="utf-8",
         ) as tf:
             tmp_dxf = Path(tf.name)
-        doc.saveas(tmp_dxf)
+        save_dxf(doc, tmp_dxf)
         reopened = ezdxf.readfile(tmp_dxf)
         auditor = reopened.audit()
         if len(auditor.errors) > 0:

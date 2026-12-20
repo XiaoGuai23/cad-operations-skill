@@ -18,6 +18,7 @@ from typing import Any, Callable, Literal
 from PIL import Image
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, FiniteFloat, ValidationInfo, field_validator
 
+from cad_skill_core.dxf_metadata import save_dxf
 from cad_skill_core.benchmark.cad1k_harness import run_cad1k_benchmark
 from cad_skill_core.benchmark.learning_eval import run_paired_preference_evaluation
 from cad_skill_core.benchmark.regression_flywheel import (
@@ -4315,7 +4316,7 @@ def _handle_reconstruct_tianzheng(
             remove_all_proxies=True,
         )
         doc.audit()
-        doc.saveas(out_dxf)
+        save_dxf(doc, out_dxf)
     else:
         stats = reconstruct_tianzheng_file(src_file, out_dxf, remove_proxies=args.remove_proxies)
 

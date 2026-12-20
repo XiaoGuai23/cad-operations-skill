@@ -3976,8 +3976,10 @@ def _export_dxf_impl(d: Diagram, path: Path, *, unicode_font: str | None = None)
     if tb_entity_indices and "CAD_TITLEBLOCK" not in doc.appids:
         doc.appids.add("CAD_TITLEBLOCK")
 
+    from cad_skill_core.dxf_metadata import save_dxf
+
     skel_buf = io.StringIO()
-    doc.write(skel_buf)
+    save_dxf(doc, skel_buf)
     skel_str = skel_buf.getvalue()
     ent_sec_marker = "\nSECTION\n  2\nENTITIES\n  0\nENDSEC\n"
 
@@ -4128,7 +4130,7 @@ def _export_dxf_impl(d: Diagram, path: Path, *, unicode_font: str | None = None)
         auditor = doc.audit()
         if auditor.has_errors:
             raise RuntimeError(f"Generated SLD DXF failed audit with {len(auditor.errors)} error(s)")
-        doc.saveas(tmp_path)
+        save_dxf(doc, tmp_path)
         os.replace(tmp_path, dest)
         return handles
     finally:

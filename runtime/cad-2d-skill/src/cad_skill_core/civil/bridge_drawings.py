@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 import ezdxf
 
+from cad_skill_core.dxf_metadata import save_dxf
 from cad_skill_core.inspection.rubric_scorer import score_dxf_drawing
 from cad_skill_core.revision.common import sha256_file
 from cad_skill_core.revision.preview import preview_file
@@ -4749,7 +4750,7 @@ def _generate_civil_bridge_dxf_with_doc(
     }
     doc = dispatch[drawing_type](cfg)
     _ensure_sheet_packed_plan_metadata(doc, drawing_type)
-    doc.saveas(dxf_path)
+    save_dxf(doc, dxf_path)
     auditor = doc.audit()
     if auditor.has_errors:
         raise RuntimeError(f"civil DXF audit failed with {len(auditor.errors)} error(s)")
