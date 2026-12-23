@@ -17,6 +17,8 @@ from typing import Any, Mapping
 import ezdxf
 from ezdxf import bbox
 
+from cad_skill_core.inspection.native_editability import inspect_native_editability
+
 
 @dataclass(frozen=True, slots=True)
 class RubricDimensionScore:
@@ -49,6 +51,7 @@ class RubricScoreReport:
     dimensions: tuple[RubricDimensionScore, ...]
     custom_criteria: tuple[CustomCriterionResult, ...]
     recommendations: tuple[str, ...]
+    native_editability: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -75,6 +78,7 @@ def score_dxf_drawing(
     """Compute a deterministic 0-100 engineering quality score for a DXF file."""
     path = Path(dxf_path)
     doc = ezdxf.readfile(path)
+    native_editability = inspect_native_editability(doc)
     msp = doc.modelspace()
     entities = list(msp)
 
@@ -357,6 +361,9 @@ def score_dxf_drawing(
     else:
         final_score = builtin_total
 
+    if not native_editability["passed"]:
+        final_score = min(final_score, 59.0)
+        recommendations.append("原生图元验收失败：移除参考底图并重建可编辑几何。")
     grade, grade_zh = _grade_for_score(final_score)
     return RubricScoreReport(
         total_score=final_score,
@@ -367,6 +374,7 @@ def score_dxf_drawing(
         dimensions=dimensions_tuple,
         custom_criteria=tuple(custom_results),
         recommendations=tuple(recommendations),
+        native_editability=native_editability,
     )
 
 
