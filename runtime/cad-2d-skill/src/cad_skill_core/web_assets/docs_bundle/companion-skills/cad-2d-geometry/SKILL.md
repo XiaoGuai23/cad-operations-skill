@@ -3,7 +3,7 @@ name: cad-2d-geometry
 description: Use when generating new 2D mechanical CAD drawings from scratch or verifying 2D mechanical geometry—parametric parts (flanges, shafts, gears, bearing caps, brackets), composable non-standard FeatureGraphSpec plates/cutouts, orthographic 3-views (front/top/left), full/half sectional views with HATCH, native tolerance dimensions, Ra/GD&T symbols, and BOM tables (机械二维从零制图：标准件与非标特征组合三视图、全剖/半剖视图、尺寸公差标注、粗糙度形位公差、装配明细表与确定性 DXF 出图). Do not use for spec preflight/missing-dimension gating (use cad-2d-planner), existing-drawing surgical edits (use cad-revision-and-acceptance), or 3D/civil/HVAC/electrical/WWTP suites.
 ---
 
-# CAD 2D Geometry (`v2.16.1`)
+# CAD 2D Geometry (`v2.17.0`)
 
 **正式出图前询问时间。** 每次新发起的 DWG / DXF 出图或正式修订，先在聊天里合并询问本次图纸的创建时间与累计绘制时长，等用户回答后再出图。两项可分别指定或选自动，未说明时区按本机时间。只问本次尚未说明的项，不沿用上次的值。多图可一次分图询问。同一任务的试绘、检查、重试和预览不重复问。
 

@@ -27,8 +27,54 @@ from .verify import verify_3d_artifacts, write_audit_3d_reports
 
 
 def load_model3d_spec(path: Path) -> Model3DSpec:
-    raw = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("三维参数存在重复字段，请确认尺寸再生成模型。")
+        return result
+
+    def finite_number(token: str) -> float:
+        from math import isfinite
+
+        number = float(token)
+        if not isfinite(number):
+            raise ValueError("三维参数包含非有限数值。")
+        return number
+
+    raw = json.loads(
+        Path(path).read_text(encoding="utf-8-sig"),
+        object_pairs_hook=unique_fields,
+        parse_constant=finite_number,
+        parse_float=finite_number,
+    )
     return Model3DSpec.model_validate(raw)
+
+
+def _part_history(spec: Model3DSpec, mesh, out: Path) -> tuple[dict, Path | None]:
+    """Offer editable design intent for supported inputs. Never infer features from triangles."""
+    from importlib.util import find_spec
+    from math import isclose
+    from .sw_convert import convert_model3d
+    from .sw_delivery import save_json
+    from .sw_features import compile_features, rebuild
+
+    try:
+        tree = convert_model3d(spec.model_dump(mode="json", exclude_unset=True))
+        active = compile_features(tree)
+        state = "compiled"
+        if find_spec("manifold3d") is not None:
+            part = rebuild(tree)
+            if not (isclose(part.plan["volume_mm3"], mesh.expected_volume_mm3, rel_tol=0.005, abs_tol=1e-7)
+                    and all(isclose(a, b, rel_tol=1e-6, abs_tol=1e-5)
+                            for a, b in zip(part.plan["bounds"], mesh.expected_bbox_mm))):
+                return {"status": "skipped", "reason": "重建结果与原始体积或包围盒不一致。"}, None
+            state = "rebuilt"
+        path = save_json(out / "part.swmodel.json", tree)
+    except FileExistsError:
+        return {"status": "skipped", "reason": "已有同名工作树，已保留。"}, None
+    except (ValueError, OverflowError, RuntimeError) as exc:
+        return {"status": "skipped", "reason": str(exc)[:320]}, None
+    return {"status": state, "file": path.name, "active_features": len(active)}, path
 
 
 def run_3d_task(
@@ -107,6 +153,11 @@ def run_3d_task(
         audit_json_path,
         audit_md_path,
     ]
+    history = {"status": "skipped"}
+    if audit_report.status == "passed":
+        history, project = _part_history(spec_3d, mesh, out)
+        if project:
+            published_files.append(project)
     artifacts = [
         {
             "name": p.name,
@@ -210,6 +261,7 @@ def run_3d_task(
         },
         "sheet_2d": sheet_2d_summary,
         "native_cad": native_cad_summary,
+        "feature_tree": history,
         "capabilities": probe_3d_capabilities(skip_native=not run_native_cad),
         "artifacts": artifacts,
         "iso_png_path": iso_png_path,

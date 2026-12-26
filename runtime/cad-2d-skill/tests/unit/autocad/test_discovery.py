@@ -99,7 +99,7 @@ def test_doctor_finds_2021_in_program_files(tmp_path, monkeypatch, autocad_2023_
         return "AutoCAD", "R24.0.47.0"
 
     monkeypatch.setattr("cad_skill_core.autocad.discovery._read_version_metadata", metadata)
-    report = check_environment()
+    report = check_environment(skip_native=False)
     assert report["capabilities"]["dwg_pdf"]["status"] == "available"
     assert report["native_discovery"]["version"] == "2021"
     assert report["cad_drivers"]["drivers"]["autocad"]["status"] == "available"

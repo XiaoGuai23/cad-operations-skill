@@ -1,8 +1,19 @@
 # Local command examples (CWD-independent `cad-skill` CLI)
 
-All commands below work from **any working directory** once `cad-2d-skill` (`2.16.1`) is installed (via `pip install` wheel or editable install).
+All commands below work from **any working directory** once `cad-2d-skill` (`2.17.0`) is installed (via `pip install` wheel or editable install).
 
 Keep source files read-only and use separate working and output directories. Use code for drafting, projection, revisions, annotations, previews and delivery. For DWG input or export, use LibreDWG by default. If a required converter is missing, request DXF input or deliver the available DXF and report the unverified DWG step.
+
+## Mechanical sheets and approved references
+
+Run `cad-cn` on a new, template-free sheet to prepare the eight Chinese layers. Use the actual source dimensions and labels for the job. When a frame was supplied, draw on its copy and preserve its layer, viewport and plot conventions.
+
+```powershell
+cad-cn plate.dxf --generated --out prepared --minimum 3
+cad-skill acceptance framed-plate.dxf --frame this-job-frame.dxf --dimension-baseline approved.dxf --tier delivery --driver opensource --delivery-dir delivery --json
+```
+
+Omit `--dimension-baseline` if the input has no approved native dimensions. `--minimum` alone checks a lower bound. `--frame` verifies the template already used to draw the sheet. Keep the source and references independent of the output directory. See [Chinese drawing and template checks](local-drawing.md). Treat a drawing as pending if the requested source comparison cannot be completed.
 
 ## Quick domain commands
 

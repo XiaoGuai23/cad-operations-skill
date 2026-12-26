@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import ctypes
+from functools import lru_cache
 import os
 from pathlib import Path
 import re
@@ -1218,6 +1219,21 @@ def setup_libredwg_converter(
     }
 
 
+@lru_cache(maxsize=4)
+def _windows_cli_candidates(tool_name: str, entries: tuple[str, ...]) -> tuple[str, ...]:
+    """Expand PATH strings only. File existence and link targets can change at any time."""
+    seen: set[str] = set()
+    candidates: list[str] = []
+    for entry in entries:
+        entry = entry.strip('"')
+        key = os.path.normcase(entry)
+        if not os.path.isabs(entry) or key in seen:
+            continue
+        seen.add(key)
+        candidates.append(os.path.join(entry, tool_name + ".exe"))
+    return tuple(candidates)
+
+
 def _find_libredwg_cli(tool_name: str) -> Path | None:
     env_dir = os.environ.get("LIBREDWG_BIN_DIR", "").strip()
     if env_dir:
@@ -1226,7 +1242,15 @@ def _find_libredwg_cli(tool_name: str) -> Path | None:
             cand = base / f"{tool_name}{suffix}"
             if cand.is_file() and cand.suffix.lower() not in _DISALLOWED_CLI_SCRIPT_EXTS:
                 return cand.resolve()
-    found = shutil.which(tool_name, path=None)
+    # On Windows only the native executable is usable. Looking up a bare
+    # command probes every PATHEXT entry (including scripts) in every folder.
+    # Recheck the live filesystem each time; a converter can be replaced
+    # without PATH changing. Never implicitly search the working directory.
+    if os.name == "nt":
+        candidates = _windows_cli_candidates(tool_name, tuple(os.get_exec_path()))
+        found = next(filter(os.path.isfile, candidates), None)
+    else:
+        found = shutil.which(tool_name, path=None)
     if found:
         found_p = Path(found)
         if found_p.is_file() and found_p.suffix.lower() not in _DISALLOWED_CLI_SCRIPT_EXTS:
@@ -1348,10 +1372,14 @@ def convert_dwg_to_dxf_verified(
     # 3. LibreDWG `dwg2dxf` CLI (open-source fallback on PATH / LIBREDWG_BIN_DIR / ~/.cad-operations/tools/libredwg)
     dwg2dxf_exe = _find_libredwg_cli("dwg2dxf")
     if dwg2dxf_exe is not None:
+        from cad_skill_core.revision.common import sha256_file
+        from ._libredwg_dimdec import resolve_dimdec
+
         with tempfile.TemporaryDirectory(prefix="libredwg-", dir=w_root) as stg:
             stg_p = Path(stg)
             staged_in = stg_p / "input.dwg"
             shutil.copyfile(src, staged_in)
+            staged_sha = sha256_file(staged_in)
             cand_dxf = stg_p / "converted.dxf"
             # The minimal output omits block definitions, layouts and tables. It is not an edit baseline.
             try:
@@ -1363,16 +1391,29 @@ def convert_dwg_to_dxf_verified(
                     timeout=timeout_seconds,
                     check=True,
                 )
-                verified_dxf = _normalize_or_validate_converted_dxf(cand_dxf)
+                verified_dxf, dimdec = resolve_dimdec(
+                    staged_in, cand_dxf, dwg2dxf_exe, dwg_sha256=staged_sha,
+                    raw_sha256=sha256_file(cand_dxf), timeout=timeout_seconds,
+                )
+                if dimdec:
+                    _validate_dxf_file(verified_dxf)
+                    if sha256_file(src) != staged_sha or sha256_file(cand_dxf) != dimdec["raw_dxf_sha256"]:
+                        raise ValueError("DWG 或原始回读 DXF 在 DIMDEC 核对期间发生变化")
+                else:
+                    verified_dxf = _normalize_or_validate_converted_dxf(cand_dxf)
             except Exception as exc:
                 failure = str(exc)
             else:
-                published = _publish_output_safe(verified_dxf, out_root / f"{output_stem}.dxf")
+                published = _publish_output_safe(
+                    verified_dxf, out_root / f"{output_stem}.dxf",
+                    expected_sha256=dimdec["decoded_dxf_sha256"] if dimdec else None,
+                )
                 return {
                     "status": "succeeded",
                     "dxf_path": str(published),
                     "driver_id": "libredwg",
                     "dwg_version": dwg_magic,
+                    **({"dimension_precision": dimdec} if dimdec else {}),
                 }
 
     if failure is not None:
@@ -1575,4 +1616,5 @@ def convert_dxf_to_dwg_verified(
                 "status": "failed", "error_code": "verification-failed",
                 "message_zh": f"导出 DWG 的回读或图纸一致性校验失败：{exc}",
             }
-        return {**candidate, "dwg_path": str(published), "roundtrip_verified": True}
+        return {**candidate, "dwg_path": str(published), "roundtrip_verified": True,
+                **({"dimension_precision": reopened["dimension_precision"]} if "dimension_precision" in reopened else {})}

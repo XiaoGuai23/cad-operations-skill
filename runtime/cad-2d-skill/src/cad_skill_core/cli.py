@@ -54,11 +54,14 @@ def _parser() -> argparse.ArgumentParser:
     review.add_argument("--pdf", action="store_true", help="include a numbered side-by-side vector comparison PDF")
     review.add_argument("--json", action="store_true", dest="as_json")
 
-    doctor = commands.add_parser("doctor", help="report CAD capabilities and reuse unchanged native failure evidence")
-    doctor.add_argument("--cache", type=Path)
-    doctor.add_argument("--autocad-path", type=Path)
-    doctor.add_argument("--refresh", action="store_true")
-    doctor.add_argument("--skip-native", action="store_true")
+    doctor = commands.add_parser("doctor", help="check code dependencies and resources without desktop CAD by default")
+    doctor.add_argument("--cache", type=Path, help="optional cache for explicitly requested desktop checks only")
+    doctor.add_argument("--autocad-path", type=Path, help="request a desktop check at this installation")
+    doctor.add_argument("--refresh", action="store_true", help="refresh requested checks without enabling desktop discovery")
+    mode = doctor.add_mutually_exclusive_group()
+    mode.add_argument("--native", action="store_false", dest="skip_native", help="also verify desktop CAD installation identities")
+    mode.add_argument("--skip-native", action="store_true", help="skip desktop discovery even with a configured path")
+    doctor.set_defaults(skip_native=None)
     doctor.add_argument("--json", action="store_true", dest="as_json")
 
     comments = commands.add_parser('check-comments', help='check all active comments and render per-comment evidence')
@@ -233,6 +236,13 @@ def _parser() -> argparse.ArgumentParser:
     val3d.add_argument('path', type=Path)
     val3d.add_argument('--json', action='store_true', dest='as_json')
 
+    sw = commands.add_parser("solidworks", help="rebuild an editable single-part feature tree, optionally create a native SLDPRT")
+    sw.add_argument("path", type=Path, nargs="?", help="a .swmodel.json project or supported model-3d-spec.json")
+    sw.add_argument("--example", choices=("flange", "shaft", "fixture", "slot", "bracket"))
+    sw.add_argument("--out", type=Path, required=True, dest="output_dir", help="a NEW output directory")
+    sw.add_argument("--native", action="store_true", help="also create and verify a new part in an already running SOLIDWORKS (Windows bundle)")
+    sw.add_argument("--json", action="store_true", dest="as_json")
+
     gen3d = commands.add_parser('generate-3d', help='generate and verify watertight 3D CAD models (.stl/.obj/.glb/.dxf) and optional 2D sheet')
     gen3d.add_argument('spec_path', type=Path)
     gen3d.add_argument('--out', type=Path, required=True, dest='output_dir')
@@ -364,6 +374,9 @@ def _parser() -> argparse.ArgumentParser:
     acc_cmd.add_argument('target', type=Path, help='Target .dxf file or task directory.')
     acc_cmd.add_argument('--tier', choices=('light', 'delivery'), default='light')
     acc_cmd.add_argument('--baseline', type=Path, default=None, dest='baseline_dxf')
+    acc_cmd.add_argument('--frame', type=Path, help='Original frame DXF/DWG supplied for this drawing.')
+    acc_cmd.add_argument('--dimension-baseline', type=Path,
+                         help='Independently approved DXF/DWG with the expected native dimensions.')
     scope = acc_cmd.add_mutually_exclusive_group()
     scope.add_argument('--authorized-handle', action='append', default=None, dest='authorized_handles')
     scope.add_argument('--no-authorized-handles', action='store_const', const=[], dest='authorized_handles',
@@ -604,14 +617,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         created, duration = cli_choice(arguments, interactive=argv is None)
         with drawing_time(created_at=created, drawing_duration=duration) as requested:
             if arguments.command == "drawing-time":
-                from .drawing_time_io import check_times, prepare_dxf
+                from .drawing_time_io import check_times, prepare_checked_dxf
 
-                path = arguments.source
-                expected = requested
                 if arguments.out:
-                    expected = prepare_dxf(path, arguments.out, requested, arguments.compensate_from)
-                    path = arguments.out
-                result = check_times(path, expected)
+                    _, result = prepare_checked_dxf(
+                        arguments.source, arguments.out, requested, arguments.compensate_from,
+                        auto_time=arguments.auto_time,
+                    )
+                else:
+                    result = check_times(arguments.source, requested)
                 print(_stable_json(result) if arguments.as_json else
                       json.dumps(result, ensure_ascii=False, indent=2))
                 return 1 if result["mismatch"] else 0
@@ -636,6 +650,15 @@ def _dispatch(arguments: argparse.Namespace) -> int:
         return _mcp_command(arguments)
     if arguments.command in {'checkpoint', 'live-session'}:
         return _session_and_checkpoint_command(arguments)
+    if arguments.command == "solidworks":
+        from .modeling3d.sw_delivery import run_command
+        try:
+            result = run_command(arguments)
+        except (OSError, ValueError, OverflowError, RuntimeError) as exc:
+            _write_error(str(exc), arguments.as_json)
+            return 2
+        print(_stable_json(result) if arguments.as_json else json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["status"] == "passed" else 1
     if arguments.command in {'validate-3d-spec', 'generate-3d', 'project-step', 'boolean-step', 'project-3d'}:
         return _phase3_command(arguments)
     if arguments.command in {'drivers', 'setup-dwg', 'verify-roundtrip'}:
@@ -811,7 +834,7 @@ def _diagnostic_command(arguments):
             return 1
         if (result.get('resources') or {}).get('missing'):
             return 1
-        if getattr(arguments, 'autocad_path', None) is not None and (result.get('native_discovery') or {}).get('status') in {'blocked', 'unavailable', 'failed'}:
+        if (result.get('native_discovery') or {}).get('status') in {'blocked', 'unavailable', 'failed'}:
             return 1
         return 0
     if arguments.command == 'review':
@@ -1648,6 +1671,8 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
             dxf_target,
             tier=arguments.tier,
             baseline_dxf=arguments.baseline_dxf,
+            frame=getattr(arguments, "frame", None),
+            dimension_baseline=getattr(arguments, "dimension_baseline", None),
             authorized_handles=arguments.authorized_handles,
             authorized_region_box=arguments.authorized_box,
             drawing_set_manifest=arguments.drawing_set_manifest,

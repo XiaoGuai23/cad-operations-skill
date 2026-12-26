@@ -1099,6 +1099,29 @@ def _fast_entity_digest_record(ent: Any) -> tuple[str, bytes]:
     return rec["t"], prefix + rec_bytes
 
 
+def _remember_graph_digest(file_sha: str, record: dict[str, Any]) -> None:
+    _DXF_GRAPH_DIGEST_SHA_CACHE[file_sha] = dict(record)
+    if len(_DXF_GRAPH_DIGEST_SHA_CACHE) > 64:
+        _DXF_GRAPH_DIGEST_SHA_CACHE.pop(next(iter(_DXF_GRAPH_DIGEST_SHA_CACHE)), None)
+
+
+def _standalone_delivery_graph(path: Path, file_sha: str, parsed: Any) -> dict[str, Any]:
+    """Index a fresh, byte-bound private delivery parse before plotting.
+
+    This is internal to the large-sheet reader. Do not pass caller-provided
+    drawings: only that reader verifies the buffer against the source digest.
+    """
+    cached = _DXF_GRAPH_DIGEST_SHA_CACHE.get(file_sha)
+    if cached is not None:
+        return dict(cached)
+    result = compute_dxf_entity_graph_digest(parsed)
+    if not result["xref_count"]:
+        if sha256_file(path) != file_sha:
+            raise ValueError("DXF changed while computing the delivery entity graph")
+        _remember_graph_digest(file_sha, result)
+    return result
+
+
 def compute_dxf_entity_graph_digest(
     dxf_path_or_doc: Path | str | ezdxf.document.Drawing,
     *,
@@ -1296,9 +1319,7 @@ def compute_dxf_entity_graph_digest(
         "entity_graph_sha256": digest_sha256,
     }
     if live_file_sha is not None and xref_count == 0 and xref_block_defs == 0:
-        _DXF_GRAPH_DIGEST_SHA_CACHE[live_file_sha] = dict(result_dict)
-        if len(_DXF_GRAPH_DIGEST_SHA_CACHE) > 64:
-            _DXF_GRAPH_DIGEST_SHA_CACHE.pop(next(iter(_DXF_GRAPH_DIGEST_SHA_CACHE)))
+        _remember_graph_digest(live_file_sha, result_dict)
     return result_dict
 
 

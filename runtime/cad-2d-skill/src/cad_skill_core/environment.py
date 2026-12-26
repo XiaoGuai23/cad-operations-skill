@@ -62,7 +62,13 @@ def _probe_native(configured):
                 'cad_drivers': drivers_matrix}
 
 
-def check_environment(*, cache=None, autocad_path=None, package_root=None, refresh=False, skip_native=False):
+def check_environment(*, cache=None, autocad_path=None, package_root=None, refresh=False, skip_native=None):
+    """Inspect code and assets. Request desktop discovery with a path or skip_native=False."""
+    if skip_native is None:
+        skip_native = autocad_path is None
+    if skip_native:
+        # A native failure cache belongs exclusively to desktop diagnostics.
+        cache = autocad_path = None
     pkg_dir = Path(__file__).resolve().parent
     root = Path(package_root) if package_root is not None else pkg_dir
     configured = Path(autocad_path).expanduser().resolve() if autocad_path is not None else None
@@ -113,7 +119,7 @@ def check_environment(*, cache=None, autocad_path=None, package_root=None, refre
     fingerprint = hashlib.sha256(json.dumps(state, sort_keys=True).encode('utf-8')).hexdigest()
     now = time.time()
     reused = False
-    native = {'status': 'not_requested', 'reason': 'Native discovery explicitly skipped.'}
+    native = {'status': 'not_requested', 'reason': 'Desktop CAD discovery not requested.'}
     if not skip_native:
         stamp = previous.get('checked_at') if previous else None
         saved = previous.get('native') if previous else None
@@ -139,7 +145,9 @@ def check_environment(*, cache=None, autocad_path=None, package_root=None, refre
               'native_discovery': native,
               'cad_drivers': native.get('cad_drivers', {'status': native['status']}),
               'native_export_tested': False,
-              'retry': 'Use --refresh after repairing configuration/certificates; changed executable/resource fingerprints retry automatically. Failure cache expires after 24 hours.'}
+              'retry': ('Use setup-dwg --check-only for LibreDWG tools. Use doctor --native for desktop diagnostics.'
+                        if skip_native else
+                        'Use doctor --native --refresh to recheck desktop CAD. Failure cache expires after 24 hours.')}
     if cache is not None and not skip_native and not reused:
         payload = {'schema': SCHEMA, 'checked_at': now, 'fingerprint': fingerprint, 'native': native}
         cache.parent.mkdir(parents=True, exist_ok=True)

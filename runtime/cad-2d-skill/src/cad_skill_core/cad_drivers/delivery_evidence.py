@@ -3721,11 +3721,27 @@ def verify_delivery_evidence_freshness(
                         or type(styles.get("readback_styles")) is not int
                         or styles["readback_styles"] != styles["source_styles"] or styles.get("changes") != []):
                     mismatches.append("dxf_readback_equivalence:invalid_text_style_check")
+            reopened = checks["dwg_reopen_audit"]
+            precision = geometry.get("dimension_precision", {}) if isinstance(geometry, dict) else {}
+            if isinstance(geometry, dict) and "dimension_precision" in geometry and (
+                not isinstance(precision, dict) or precision.get("changes") != []
+            ):
+                mismatches.append("dxf_readback_equivalence:invalid_dimension_precision")
+            elif "dimdec_evidence_sha256" in reopened or "dwg_evidence" in precision:
+                from ._libredwg_dimdec import valid_saved_evidence
+
+                if not opensource or not valid_saved_evidence(precision, reopened, bound.get("delivered_dwg")):
+                    mismatches.append("dxf_readback_equivalence:invalid_dimdec_evidence")
         if opensource and not mismatches:
             # Earlier reports could use the source document in place of the
             # readback and only tested a newly added line. Keep valid file
             # bindings but require a new probe before accepting those claims.
             reopened = checks["dwg_reopen_audit"]
+            dwg = bound.get("delivered_dwg")
+            if "readback_dwg_sha256" in reopened and (
+                not isinstance(dwg, dict) or reopened["readback_dwg_sha256"] != dwg.get("sha256")
+            ):
+                mismatches.append("dwg_reopen_audit:dwg_sha256_mismatch")
             if "conversion_reused" not in reopened:
                 missing_proof.append("conversion_reused")
             elif type(reopened["conversion_reused"]) is not bool:

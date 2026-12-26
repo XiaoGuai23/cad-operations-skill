@@ -175,6 +175,9 @@ def _edit_geometry_check(report: DWGRoundTripReport) -> dict[str, Any]:
             "readback_styles": len(after["used_text_styles"]),
             "changes": [i.details for i in report.issues if i.code == "ROUNDTRIP_TEXT_STYLE_CHANGED"],
         },
+        "dimension_precision": {
+            "changes": [i.details for i in report.issues if i.code == "ROUNDTRIP_DIMENSION_PRECISION_CHANGED"],
+        },
     }
 
 
@@ -271,7 +274,7 @@ def _viewport_signature(entity) -> dict[str, Any]:
     }
 
 
-def _dimension_display(dim, used_styles: set[str]) -> list[Any]:
+def _dimension_display(dim, used_styles: set[str], precision: dict | None = None) -> list[Any]:
     """Compare how a dimension plots now and what regeneration will measure.
 
     A DIMENSION can retain the same definition points and '<>' text while
@@ -279,6 +282,12 @@ def _dimension_display(dim, used_styles: set[str]) -> list[Any]:
     Compare effective values so an equivalent copied style remains valid.
     """
     style = dim.override()
+    decimals = int(style.get("dimdec", 2))
+    if precision is not None:
+        precision[str(dim.dxf.handle)] = {
+            "style": dim.dxf.dimstyle, "value": decimals,
+            "explicit": "dimdec" in style.dimstyle_attribs or style.dimstyle.dxf.hasattr("dimdec"),
+        }
     block = dim.get_geometry_block()
     # Regeneration and the cached label can use different text styles.
     used_styles.add(str(style.get("dimtxsty") or "Standard").casefold())
@@ -290,7 +299,7 @@ def _dimension_display(dim, used_styles: set[str]) -> list[Any]:
     return [
         round(float(style.get("dimlfac", 1.0)), 12),
         round(float(style.get("dimrnd", 0.0)), 12),
-        int(style.get("dimdec", 2)), int(style.get("dimzin", 8)),
+        decimals, int(style.get("dimzin", 8)),
         int(style.get("dimdsep", 44)), int(style.get("dimlunit", 2)),
         style.get("dimpost", "") or "", labels,
     ]
@@ -378,7 +387,7 @@ def _used_text_styles(doc, names: set[str]) -> dict[str, dict[str, Any]]:
     return styles
 
 
-def _edit_record_writer(records: list[str], used_styles: set[str]):
+def _edit_record_writer(records: list[str], used_styles: set[str], precision: dict | None = None):
     """Use the same handle-independent records in both structural audit paths."""
     layer_names: dict[str, tuple[str, str]] = {}
 
@@ -453,7 +462,7 @@ def _edit_record_writer(records: list[str], used_styles: set[str]):
                 geometry.append(spacing)
         elif kind == "DIMENSION":
             geometry = [point(dxf.defpoint), dxf.get("text", "") or "<>", entity.dimtype]
-            geometry.append(_dimension_display(entity, used_styles))
+            geometry.append(_dimension_display(entity, used_styles, precision))
             for name in ("defpoint2", "defpoint3", "defpoint4", "text_midpoint"):
                 if dxf.hasattr(name):
                     geometry.append(point(dxf.get(name)))
@@ -475,7 +484,7 @@ def _edit_record_writer(records: list[str], used_styles: set[str]):
     return append
 
 
-def _edit_geometry_digest(doc, *, used_styles: set[str] | None = None) -> str:
+def _edit_geometry_digest(doc, *, used_styles: set[str] | None = None, precision: dict | None = None) -> str:
     """Compare common editable geometry without relying on handles or serialization order."""
     spaces = [(("layout", layout.name.casefold()), layout) for layout in doc.layouts]
     spaces.extend(
@@ -483,7 +492,7 @@ def _edit_geometry_digest(doc, *, used_styles: set[str] | None = None) -> str:
         for block in doc.blocks if not block.name.startswith("*")
     )
     records: list[str] = []
-    append = _edit_record_writer(records, used_styles if used_styles is not None else set())
+    append = _edit_record_writer(records, used_styles if used_styles is not None else set(), precision)
     for scope, entities in spaces:
         scope_json = json.dumps(scope, separators=(",", ":"))
         if scope[0] == "layout" and entities.is_any_paperspace:
@@ -714,7 +723,9 @@ def _summarize_dxf_structure(
     }
     if compare_edit_geometry:
         used_styles: set[str] = set()
-        summary["edit_geometry_digest"] = _edit_geometry_digest(doc, used_styles=used_styles)
+        precision = {}
+        summary["edit_geometry_digest"] = _edit_geometry_digest(doc, used_styles=used_styles, precision=precision)
+        summary["dimension_precision"] = precision
         summary["used_text_styles"] = _used_text_styles(doc, used_styles)
     if f_sha:
         with _SUMMARY_CACHE_LOCK:
@@ -822,6 +833,23 @@ def verify_dxf_structural_equivalence(
             code="ROUNDTRIP_EDIT_GEOMETRY_CHANGED", severity="error", category="entities",
             message="Drawing units or editable geometry changed during DWG round-trip",
         ))
+        # Handles only locate the mismatch. They never participate in the
+        # geometry digest, which also handles equivalent renumbered drawings.
+        before_precision = before_sum["dimension_precision"]
+        after_precision = after_sum["dimension_precision"]
+        for handle in sorted(before_precision.keys() & after_precision.keys()):
+            old, new = before_precision[handle], after_precision[handle]
+            if old["value"] == new["value"]:
+                continue
+            omitted = "" if new["explicit"] else "（回读 DXF 缺组码 271，使用默认值）"
+            issues.append(DWGRoundTripIssue(
+                code="ROUNDTRIP_DIMENSION_PRECISION_CHANGED", severity="error", category="styles",
+                message=(f"标注 #{handle} 样式 {old['style']} 的 DIMDEC 从 {old['value']} "
+                         f"变为 {new['value']}{omitted}，请复核 DWG 的标注精度。"),
+                details={"style": old["style"], "readback_style": new["style"], "handle": handle,
+                         "field": "DIMDEC", "before": old["value"], "after": new["value"],
+                         "after_explicit": new["explicit"]},
+            ))
 
     # 1. Layer table check
     b_layers: dict[str, dict[str, Any]] = before_sum["layers"]

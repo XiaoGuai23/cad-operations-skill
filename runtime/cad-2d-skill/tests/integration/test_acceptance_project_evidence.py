@@ -35,13 +35,36 @@ def _drawing_and_rules(tmp_path):
     return src, rules
 
 
+@pytest.mark.parametrize("status", ["not-installed", "untrusted"])
+def test_pending_driver_summary_distinguishes_live_and_saved_checks(tmp_path, monkeypatch, status):
+    src, _ = _drawing_and_rules(tmp_path)
+    pending = {"status": "pending_confirmation", "missing_evidence": ["dwg_reopen_audit"],
+               "driver": {"status": status, "reason": "fixture"}}
+    monkeypatch.setattr(ua, "run_formal_delivery_verification", lambda *a, **kw: pending)
+    report = ua.run_unified_acceptance(src, tier="delivery", driver_preference="autocad")
+    formal = report["checks_by_id"]["formal_dwg_pdf_delivery"]
+    assert formal["status"] == "pending_confirmation"
+    assert ("身份校验未通过" in formal["summary_zh"]) == (status == "untrusted")
+    assert "签名" not in formal["summary_zh"]
+    saved = src.with_name("delivery-evidence.json")
+    saved.write_text(json.dumps(pending), encoding="utf-8")
+    monkeypatch.setattr(ua, "verify_delivery_evidence_freshness", lambda *a, **kw: {
+        "fresh": True, "status": pending["status"], "missing_evidence": pending["missing_evidence"]})
+    monkeypatch.setattr(ua, "run_formal_delivery_verification", lambda *a, **kw: pytest.fail("live check"))
+    report = ua.run_unified_acceptance(src, tier="light")
+    formal = report["checks_by_id"]["formal_dwg_pdf_delivery"]
+    assert formal["status"] == "pending_confirmation"
+    assert formal["evidence"]["driver"] == pending["driver"]
+    assert "已保存" in formal["summary_zh"] and "未重新探测" in formal["summary_zh"]
+
+
 @pytest.mark.parametrize("explicit_main", [False, True])
 def test_libredwg_preserves_first_floating_view_and_source_bytes(tmp_path, explicit_main):
     from ezdxf.lldxf.const import VSF_VIEWPORT_ZOOM_LOCKING
     from cad_skill_core.cad_drivers.native_ops import convert_dxf_to_dwg_verified, convert_dwg_to_dxf_verified
     from cad_skill_core.dxf_safety import read_dxf_readonly_cached, readonly_dxf_parse_scope
 
-    probe = probe_dwg_converter_status(prefer_libredwg=True)
+    probe = probe_dwg_converter_status(libredwg_only=True)
     if not probe["ready"] or probe["active_driver"] != "libredwg":
         pytest.skip("Requires a LibreDWG writer and reader")
     doc = ezdxf.new("R2018")
@@ -126,7 +149,7 @@ def test_console_cannot_omit_populated_chinese_layout_or_repeat_case_aliases(tmp
 
 
 def test_cached_delivery_has_to_match_explicit_sheet_order_and_count(tmp_path):
-    if not probe_dwg_converter_status()["ready"]:
+    if not probe_dwg_converter_status(libredwg_only=True)["ready"]:
         pytest.skip("Requires a DWG writer and reader")
     src, rules = _drawing_and_rules(tmp_path)
     doc = ezdxf.readfile(src)
@@ -209,7 +232,7 @@ def test_cached_delivery_has_to_match_explicit_sheet_order_and_count(tmp_path):
 
 
 def test_legacy_readback_proof_and_unruled_delivery_freshness(tmp_path):
-    if not probe_dwg_converter_status(prefer_libredwg=True)["export_ready"]:
+    if not probe_dwg_converter_status(libredwg_only=True)["export_ready"]:
         pytest.skip("Requires a DWG writer and reader")
     src, _ = _drawing_and_rules(tmp_path)
     saved = src.parent / "accepted.json"
@@ -502,7 +525,7 @@ def test_libredwg_project_readback_stays_on_the_selected_driver(tmp_path, monkey
 
 
 def test_real_layer_properties_bound_after_delivery_and_tamper(tmp_path):
-    if not probe_dwg_converter_status()["ready"]:
+    if not probe_dwg_converter_status(libredwg_only=True)["ready"]:
         pytest.skip("Requires a DWG writer and reader")
     pytest.importorskip("matplotlib")
     src, rules = _drawing_and_rules(tmp_path)
@@ -595,7 +618,7 @@ def test_mcp_rejects_external_blank_or_ignored_project_rules(tmp_path, tool):
 
 @pytest.mark.parametrize("visual", [False, True])
 def test_http_real_delivery_exposes_only_published_task_files(tmp_path, visual):
-    if not probe_dwg_converter_status().get("export_ready"):
+    if not probe_dwg_converter_status(libredwg_only=True).get("export_ready"):
         pytest.skip("DWG conversion tools unavailable")
     pytest.importorskip("matplotlib")
     src, rules = _drawing_and_rules(tmp_path)

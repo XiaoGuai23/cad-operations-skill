@@ -1535,6 +1535,9 @@ def create_mcp_http_app(
     def web_showcase(lang: str | None = None) -> HTMLResponse:
         return HTMLResponse(content=render_showcase_html(initial_lang=lang or "zh"), headers=_HTML_SECURITY_HEADERS)
 
+    from .sw_studio import register_solidworks
+    register_solidworks(app, sandbox, _HTML_SECURITY_HEADERS)
+
     @app.get("/studio", response_class=HTMLResponse)
     def web_studio(zone: str | None = None, tab: str | None = None) -> HTMLResponse:
         html = render_studio_html(initial_zone=zone, initial_tab=tab)

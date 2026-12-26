@@ -220,6 +220,7 @@
         syncM2DFormVisibility();
       } else if (activeTab === "model3d") {
         body.innerHTML = `
+          <a class="mode-btn" href="/solidworks" target="_blank" rel="noopener" style="display:block;padding:10px;text-decoration:none">SOLIDWORKS 工作树 · 编辑草图与特征 ↗</a>
           <div class="sec-title">三维参数化水密实体 (.STEP/.GLB/.STL) + 3D→2D 国标工程图联动</div>
           <div class="field full">
             <label>三维零件族 (与二维 1:1 全对齐，自动导出工业 .STEP)</label>

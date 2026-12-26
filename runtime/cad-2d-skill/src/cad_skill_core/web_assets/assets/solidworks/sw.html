@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2036%2036%22%3E%3Crect%20width%3D%2236%22%20height%3D%2236%22%20rx%3D%228%22%20fill%3D%22%23142238%22%2F%3E%3Cpath%20d%3D%22M3%2010%2018%202%2033%2010%2033%2026%2018%2034%203%2026Z%22%20fill%3D%22%2355a5ff%22%2F%3E%3Cpath%20d%3D%22M3%2010%2018%2018%2018%2034%203%2026Z%22%20fill%3D%22%238cd8ff%22%2F%3E%3Cpath%20fill%3D%22%23f3f8ff%22%20d%3D%22M3%2010%2018%202%2033%2010%2033%2018%2018%2026%203%2018Z%22%2F%3E%3Cellipse%20fill%3D%22%23244890%22%20cx%3D%2218%22%20cy%3D%2214%22%20rx%3D%227.7%22%20ry%3D%225%22%2F%3E%3Cpath%20d%3D%22M11.5%2016.7Q18%2011%2024.5%2016.7A7.7%205%200%200%201%2011.5%2016.7%22%20fill%3D%22%23457bd3%22%2F%3E%3C%2Fsvg%3E">
+<title>参数化零件 · CAD Studio</title>
+<style>/*__CSS__*/</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <a href="/studio?zone=mech&amp;tab=model3d" class="brand-link" aria-label="返回 CAD Studio 三维工作区" title="返回 CAD Studio 三维工作区">
+      <svg class="brand-mark" viewBox="0 0 36 36" aria-hidden="true"><path d="M3 10 18 2 33 10 33 26 18 34 3 26Z" fill="#55a5ff"/><path d="M3 10 18 18 18 34 3 26Z" fill="#8cd8ff"/><path fill="#f3f8ff" fill-rule="evenodd" d="M3 10 18 2 33 10 33 18 18 26 3 18ZM10.3 14a7.7 5 0 1 0 15.4 0 7.7 5 0 1 0-15.4 0Z"/><ellipse fill="#244890" cx="18" cy="14" rx="7.7" ry="5"/><path d="M11.5 16.7Q18 11 24.5 16.7A7.7 5 0 0 1 11.5 16.7" fill="#457bd3"/></svg>
+      <span>CAD Studio</span>
+    </a>
+    <span class="product">零件建模</span>
+  </div>
+  <button class="part-name" id="rename" data-act="rename" title="重命名零件"><i data-ico="part"></i><span id="partName">未命名零件</span><span id="unsaved" hidden>●</span><i data-ico="edit"></i></button>
+  <div class="top-actions">
+    <a class="return" href="/studio?zone=mech&amp;tab=model3d"><i data-ico="back"></i>返回工作台</a>
+    <button class="primary native" data-act="native" id="native" disabled><i data-ico="model"></i><span>生成 SLDPRT</span></button>
+  </div>
+</header>
+<nav class="toolbar" aria-label="建模工具">
+  <button data-act="examples" id="examples" aria-expanded="false" aria-haspopup="true"><i data-ico="new"></i>新建<i data-ico="down"></i></button>
+  <button data-act="import" title="导入工作树 JSON 或旧版三维参数文件"><i data-ico="folder"></i>导入</button>
+  <button data-act="save" id="save" title="保存可编辑的 .swmodel.json 工作树  Ctrl+S" disabled><i data-ico="save"></i><span>保存<span class="long-label">工作树</span></span></button>
+  <span class="separator"></span>
+  <button class="icon" data-act="undo" title="撤销  Ctrl+Z" aria-label="撤销" id="undo" disabled><i data-ico="undo"></i></button>
+  <button class="icon" data-act="redo" title="重做  Ctrl+Y" aria-label="重做" id="redo" disabled><i data-ico="redo"></i></button>
+  <span class="separator"></span>
+  <button class="boss" data-act="add-boss" id="addBoss" disabled><i data-ico="boss"></i>拉伸凸台</button>
+  <button class="cut" data-act="add-cut" id="addCut" disabled><i data-ico="cut"></i>拉伸切除</button>
+  <span class="separator"></span>
+  <button data-act="build" id="build" title="应用当前编辑并重建  Ctrl+B" disabled><i data-ico="rebuild"></i>重建</button>
+  <span class="spacer"></span>
+  <button data-act="formats" id="formats" aria-expanded="false" aria-haspopup="true" disabled><i data-ico="download"></i>导出<i data-ico="down"></i></button>
+  <button data-act="more" id="more" aria-expanded="false" aria-haspopup="true" aria-label="更多建模工具" title="更多建模工具"><i data-ico="dots"></i></button>
+</nav>
+<main class="workspace" id="workspace">
+  <aside class="tree-panel panel" id="left" aria-label="零件特征树">
+    <div class="panel-head"><h2>特征树</h2><span class="count" id="count">0</span><span class="spacer"></span>
+      <button class="icon" id="expand" data-act="expand" title="展开全部特征" aria-label="展开全部特征"><i data-ico="expand"></i></button>
+      <button class="icon close-panel" data-act="close-panel" aria-label="关闭特征树"><i data-ico="close"></i></button>
+    </div>
+    <div id="tree" class="tree" role="tree" aria-label="特征、草图与尺寸"></div>
+    <section class="timeline" aria-label="回滚">
+      <div class="timeline-head"><i data-ico="history"></i><span>回滚</span><button id="toEnd" data-act="to-end" hidden>恢复至末尾</button><span class="spacer"></span><span id="stageLabel" class="number">—</span></div>
+      <input type="range" id="timeline" min="1" max="1" value="1" step="1" aria-label="回滚至第几步" disabled>
+      <div class="stops" id="stops" aria-hidden="true"></div>
+    </section>
+    <div class="tree-tools">
+      <button data-act="up" id="moveUp" disabled title="上移特征"><i data-ico="upArr"></i>上移</button>
+      <button data-act="down" id="moveDown" disabled title="下移特征"><i data-ico="downArr"></i>下移</button>
+      <button data-act="suppress" id="suppress" disabled title="压缩此特征"><i data-ico="hide"></i><span>压缩</span></button>
+      <button data-act="delete" id="delete" disabled class="danger-text" title="删除特征"><i data-ico="trash"></i>删除</button>
+    </div>
+  </aside>
+  <section class="viewport" id="viewport" aria-label="三维视口">
+    <div class="grid-dots" id="dots"></div>
+    <canvas id="mesh" aria-label="三维模型。拖动旋转，右键平移，滚轮缩放，双击复位。" tabindex="0"></canvas>
+    <div class="view-bar">
+      <div class="seg view-group" aria-label="视图">
+        <button data-view="iso" class="selected" aria-pressed="true"><i data-ico="cube"></i>等轴测</button>
+        <button data-view="front" aria-pressed="false">前视</button><button data-view="top" aria-pressed="false">俯视</button><button data-view="side" aria-pressed="false">右视</button>
+      </div>
+      <div class="seg render-group">
+        <button class="icon" data-act="style" id="style" aria-haspopup="true" aria-expanded="false" title="显示样式" aria-label="显示样式"><i data-ico="shade"></i><i data-ico="down"></i></button>
+        <button class="icon selected" data-act="labels" id="labels" aria-pressed="true" aria-label="尺寸标注" title="显示或隐藏尺寸标注"><i data-ico="measure"></i></button>
+        <button class="icon" data-act="grid" id="grid" aria-pressed="true" aria-label="点阵" title="显示或隐藏点阵"><i data-ico="grid"></i></button>
+      </div>
+    </div>
+    <div class="zoom-bar seg">
+      <button class="icon" data-act="zoom-in" aria-label="放大" title="放大"><i data-ico="plus"></i></button>
+      <button class="icon" data-act="zoom-out" aria-label="缩小" title="缩小"><i data-ico="minus"></i></button>
+      <button class="icon" data-act="fit" aria-label="适合窗口" title="适合窗口  F"><i data-ico="fit"></i></button>
+    </div>
+    <button class="dimension" id="dimension" data-act="dimension" title="编辑尺寸" hidden></button>
+    <div class="viewport-flags"><button class="rollflag" id="rollflag" data-act="to-end" hidden></button></div>
+    <div id="placeholder" class="placeholder"><i data-ico="cube"></i><span>正在读取示例零件…</span></div>
+    <div class="view-foot"><span>拖动旋转</span><span>右键平移</span><span>滚轮缩放</span></div>
+    <div id="problem" role="alert" hidden><i data-ico="alert"></i><div><b></b><p></p></div><button class="icon" data-act="dismiss" aria-label="关闭提示"><i data-ico="close"></i></button></div>
+  </section>
+  <aside class="property-panel panel" id="right" aria-label="特征参数">
+    <div class="panel-head"><h2>特征参数</h2><span class="spacer"></span><span class="subtle unit-tag">单位 mm</span>
+      <button class="icon close-panel" data-act="close-panel" aria-label="关闭参数面板"><i data-ico="close"></i></button>
+    </div>
+    <form id="editor" autocomplete="off" novalidate></form>
+    <div class="apply-bar">
+      <button class="icon" data-act="reset" id="cancelEdit" disabled title="放弃尚未应用的修改" aria-label="放弃修改"><i data-ico="reset"></i></button>
+      <button class="primary" data-act="apply" id="apply" disabled><i data-ico="check"></i><span>应用并重建</span></button>
+    </div>
+  </aside>
+  <button class="scrim" id="scrim" aria-label="收起侧栏" data-act="close-panel" hidden></button>
+</main>
+<div class="mobile-switch">
+  <button data-act="tree"><i data-ico="tree"></i>特征树</button>
+  <button data-act="close-panel"><i data-ico="cube"></i>模型</button>
+  <button data-act="props"><i data-ico="settings"></i>特征参数</button>
+</div>
+<footer class="status-bar">
+  <div id="status" role="status" aria-live="polite" class="status working"><span></span><b>加载中</b></div>
+  <span class="separator"></span><span id="bounds" class="number">—</span>
+  <span class="spacer"></span>
+  <span id="volume" class="number"></span><span id="surface" class="number"></span>
+  <button class="help" data-act="help" title="操作说明和快捷键"><i data-ico="help"></i>帮助</button>
+</footer>
+<div class="menu" id="menu" hidden></div>
+<input type="file" id="file" accept=".json,application/json" hidden>
+<div role="status" aria-live="polite" class="toast" id="toast" hidden></div>
+<dialog id="dialog" aria-labelledby="dlgTitle">
+  <form method="dialog" id="dialogForm">
+    <div class="dlg-head"><h2 id="dlgTitle"></h2><button value="cancel" aria-label="取消" type="button" data-act="cancel-dialog" class="icon"><i data-ico="close"></i></button></div>
+    <div id="dlgBody"></div>
+    <p id="dlgError" class="bad" hidden></p>
+    <div class="dlg-actions"><button type="button" data-act="cancel-dialog" id="dlgCancel">取消</button><button value="ok" class="primary" id="dlgConfirm">确定</button></div>
+  </form>
+</dialog>
+<script>/*__JS__*/</script>
+</body>
+</html>

@@ -1,0 +1,73 @@
+Windows 64 位 DWG 转换组件 | 第三方许可、源代码与校验
+
+本目录提供 GNU LibreDWG 及其 Windows 依赖的上游源码和许可证。
+源码供查看、修改与重新构建，安装和运行时无需解压。请在复制或再分发
+二进制组件时一并保留对应源码、版权声明和许可文件。各组件按各自的
+许可条款分发，相关权利、条件和无担保声明以随附的完整许可文本为准。
+
+一、GNU LibreDWG 0.15
+
+适用文件包括 dwg2dxf.exe、dxf2dwg.exe、dwgread.exe 和 libredwg-0.dll。
+Copyright (C) 2009, 2010, 2015, 2018-2026 Free Software Foundation, Inc.
+许可为 GNU GPL 第 3 版或任一后续版本（GPL-3.0-or-later）。
+随附 GPL-3.0.txt、LibreDWG-README.txt、LibreDWG-AUTHORS.txt。
+源码包 libredwg-0.15.tar.xz 含程序源代码、构建配置、INSTALL 和 COPYING。
+版本标签 0.15 对应提交 a8f182c481137408f413fed77194ef3e1d40c193。
+
+README 引用的四份构建文件也按该提交保留原始内容，文件名对应如下。
+build-main.yml.txt      → .github/workflows/main.yml
+build-msys2.bat.txt     → build-aux/msys2.bat
+build-smoke.sh.txt      → build-aux/smoke.sh
+build-appveyor.yml.txt  → .appveyor.yml
+https://github.com/LibreDWG/libredwg/tree/a8f182c481137408f413fed77194ef3e1d40c193
+
+上游发布说明和校验值
+https://github.com/LibreDWG/libredwg/releases/tag/0.15
+
+Windows 原始发行压缩包与 SHA-256
+https://github.com/LibreDWG/libredwg/releases/download/0.15/libredwg-0.15-win64.zip
+d1470a554df855d6adc6423e6e6dc564ff1ac64506d552c34816ce6b454e23da
+
+同次发布的源码压缩包与 SHA-256
+https://github.com/LibreDWG/libredwg/releases/download/0.15/libredwg-0.15.tar.xz
+fa24ad4798fcb68ac3432bc6658f037a58d094bde764fa2ca32d86a25266b48d
+
+二、GNU libiconv 1.18
+
+对应 libiconv-2.dll，提供字符编码转换功能。
+Copyright (C) 1999-2024 Free Software Foundation, Inc.
+库采用 GNU LGPL 第 2.1 版或任一后续版本（LGPL-2.1-or-later）。
+完整库许可见 LGPL-2.1.txt。其他工具和文件按各自文件头或源码包中的
+COPYING、COPYING.LIB 分发。
+
+随附 mingw-w64-libiconv-1.18-1.src.tar.zst，含上游源码、MSYS2
+构建配方 PKGBUILD 以及补丁。外层源包及 SHA-256 如下。
+https://repo.msys2.org/mingw/sources/mingw-w64-libiconv-1.18-1.src.tar.zst
+d40dc594479c0fba9aa492c5cbf63dd81a7cc4b91cc1d93619bb43c622d04709
+
+包内 libiconv-1.18.tar.gz 与 GNU 官方源码逐字节一致。
+https://ftp.gnu.org/gnu/libiconv/libiconv-1.18.tar.gz
+3b08f5f4f9b4eb82f151a7040bfd6fe6c6fb922efe4b1659c66ea933276965e8
+
+三、PCRE2 10.47 与 SLJIT
+
+对应 libpcre2-8-0.dll、libpcre2-16-0.dll。
+PCRE2 许可为 BSD-3-Clause WITH PCRE2-exception。
+可选的 SLJIT 即时编译器采用 BSD-2-Clause。
+版权声明和完整条款见 PCRE2-LICENCE.md、SLJIT-LICENSE.txt。
+
+随附 mingw-w64-pcre2-10.47-1.src.tar.zst，含上游源码和 MSYS2 构建配方。
+https://repo.msys2.org/mingw/sources/mingw-w64-pcre2-10.47-1.src.tar.zst
+d1af57f4346ec9542f1d191c94c470340f6268bfa732718f6db1b89d75fd6502
+
+包内 pcre2-10.47.tar.bz2 和上游发布信息
+https://github.com/PCRE2Project/pcre2/releases/tag/pcre2-10.47
+https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.47/pcre2-10.47.tar.bz2
+47fe8c99461250d42f89e6e8fdaeba9da057855d06eb7fc08d9ca03fd08d7bc7
+
+四、材料核对范围
+
+可用 PowerShell 命令 Get-FileHash -Algorithm SHA256 -LiteralPath 文件名
+核对对应压缩包。Windows 版 LibreDWG 二进制文件的版本以官方发布包为准。
+两个配套库的版本依据 DLL 版本资源或内嵌版本字符串确认。MSYS2 源包提供
+这些版本的 MinGW 构建资料，未进行二进制逐字节重编译验证。

@@ -1,0 +1,383 @@
+"""Build the Windows x64 offline installer. Only official, hash-pinned archives are used."""
+from __future__ import annotations
+import argparse
+import ast
+import concurrent.futures
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import urllib.request
+import uuid
+from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
+
+HERE = Path(__file__).resolve().parent
+CSC = Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+PYTHON = "python-3.12.10-embed-amd64.zip"
+LIBRE = "libredwg-0.15-win64.zip"
+REPO_URL = "https://github.com/XiaoGuai23/cad-operations-skill"
+GNU="https://github.com/LibreDWG/libredwg/releases/download/0.15/"
+MINGW="https://repo.msys2.org/mingw/sources/"
+EXTRA = [
+    (PYTHON,"https://www.python.org/ftp/python/3.12.10/","4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"),
+    (LIBRE,GNU,"d1470a554df855d6adc6423e6e6dc564ff1ac64506d552c34816ce6b454e23da"),
+    ("libredwg-0.15.tar.xz", GNU,"fa24ad4798fcb68ac3432bc6658f037a58d094bde764fa2ca32d86a25266b48d"),
+    ("mingw-w64-libiconv-1.18-1.src.tar.zst",MINGW,"d40dc594479c0fba9aa492c5cbf63dd81a7cc4b91cc1d93619bb43c622d04709"),
+    ("mingw-w64-pcre2-10.47-1.src.tar.zst",MINGW,"d1af57f4346ec9542f1d191c94c470340f6268bfa732718f6db1b89d75fd6502"),
+]
+SCRIPTS = ("cad_cn.py", "_libredwg_bylayer.py")
+CLI_NOTE = (
+    "**Windows 整合包。** 在 PowerShell 先设 {q}$cad = Join-Path $env:LOCALAPPDATA 'CAD-Skill'{q}。"
+    "用 {q}& \"$cad\\cad-skill.exe\" --bundle-info{q} 确认实际运行版本和指引差异。"
+    "下文所有 {q}cad-skill{q} 命令用 {q}& \"$cad\\cad-skill.exe\"{q}，"
+    "中文出图检查 {q}cad-cn{q} 用 {q}& \"$cad\\cad-cn.exe\"{q}，Python 脚本用 {q}& \"$cad\\python-cad.exe\"{q}。"
+    "后续参数保持原样。使用完整路径，避免调用其他版本。无需安装 Python 或修改 PATH。"
+).format(q=chr(96))
+
+def digest(path: Path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f,"sha256").hexdigest()
+
+def json_text(data):
+    return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+
+def contains_build_path(data, private_roots):
+    # Allow documented placeholders such as C:\Users\<you>, not literal local
+    # profiles. Normalize JSON-escaped and Windows path separators alike.
+    flat=re.sub(rb"[\\/]+",b"/",data).lower()
+    if re.search(rb"[a-z]:/users/[^<%$\s/]",flat):
+        return True
+    return any(root.as_posix().lower().encode("utf8")+b"/" in flat for root in private_roots)
+
+def read(name):
+    return json.loads((HERE/name).read_text("utf-8-sig"))
+
+def put(path,data):
+    path.parent.mkdir(exist_ok=True,parents=True)
+    path.write_bytes(data.encode("utf-8") if isinstance(data,str) else data)
+
+def get(cache, offline, record):
+    filename,url,expected = record
+    if Path(filename).name != filename or not url.startswith("https://"):
+        raise ValueError("Invalid dependency record")
+    dest=cache/filename
+    if not dest.is_file():
+        if offline:
+            raise FileNotFoundError(dest)
+        print("Downloading", filename,flush=True)
+        tmp=cache/(filename+"."+uuid.uuid4().hex+".part")
+        for i in range(3):
+            try:
+                with urllib.request.urlopen(url,timeout=150) as response, tmp.open("wb") as out:
+                    if not response.url.startswith("https://"):
+                        raise ValueError("Not HTTPS")
+                    shutil.copyfileobj(response,out)
+                break
+            except OSError:
+                if i==2:raise
+                time.sleep(2+i)
+        if digest(tmp)!=expected:
+            raise ValueError("Unexpected hash for "+filename)
+        tmp.replace(dest)
+    if digest(dest)!=expected:
+        raise ValueError("Unexpected hash for "+filename)
+    return dest
+
+def dependencies(cache,offline):
+    data=read("dependencies.lock.json")
+    cache.mkdir(exist_ok=True,parents=True)
+    records=[(n,url+n,h) for n,url,h in EXTRA]+[(r["file"],r["url"],r["sha256"]) for r in data]
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        list(pool.map(lambda r:get(cache,offline,r),records))
+    return data
+
+def archive_into(path,dest,*,wheel=False):
+    with ZipFile(path) as z:
+        for info in z.infolist():
+            if info.is_dir():continue
+            name=info.filename
+            parts=PurePosixPath(name).parts
+            if name.startswith("/") or ".." in parts or "\\" in name or ":" in name:
+                raise ValueError(f"Invalid archive member {name}")
+            if wheel and (parts[0].endswith(".data") or name.endswith(".pth")):
+                # No editable installs, path hooks or pip script wrappers.
+                if parts[0].endswith(".data") and parts[1] in ("purelib","platlib"):
+                    parts=parts[2:]
+                elif name.endswith(".pth") or parts[1:3]==("data","share"):
+                    continue
+                else:
+                    raise ValueError(f"Unexpected wheel layout {name}")
+            target=dest.joinpath(*parts)
+            if target.exists():
+                raise ValueError(f"Duplicated archive member {name}")
+            put(target,z.read(info))
+
+def clean_guide(doc):
+    text=doc.read_text("utf-8")
+    fence=chr(96)*3
+    title="### "+chr(96)+"mcpServers"+chr(96)
+    a=text.index(fence+"json",text.index(title))
+    b=text.index(fence,a+len(fence))
+    text=text[:a]+(
+        "安装目录提供 mcp-example.json。只将其中所需的入口合并到客户端设置，勿覆盖已有配置。"
+        "给每个项目使用独立工作目录。整合包不会自动注册 MCP 服务。\n\n"
+    )+text[b+len(fence):]
+    a=text.index(fence+"powershell",a)
+    b=text.index(fence,a+len(fence))
+    text=text[:a]+fence+'powershell\n& "$env:LOCALAPPDATA\\CAD-Skill\\cad-skill.exe" mcp-http --host 127.0.0.1 --port 8765 --workspace "本项目工作目录"\n'+text[b:]
+    put(doc,text)
+
+def load_sync(repo):
+    spec=importlib.util.spec_from_file_location("sync",repo/"scripts/sync_agent_skills.py")
+    mod=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+def assemble_skills(repo,payload,version):
+    sync=load_sync(repo)
+    dest=payload/"skills"
+    names=sync._stage_skills(repo,dest)
+    prefs=read("preferences.json")
+    if set(prefs)!={name+"/SKILL.md" for name in names} or len(names)!=10:
+        raise ValueError("Please review the skill list before packaging")
+    for key,preference in prefs.items():
+        file=dest/key
+        doc=file.read_text("utf-8")
+        head=re.search(r"^# [^\n]+\n",doc,re.M)
+        if not head: raise ValueError("Missing title "+key)
+        rest=doc[head.end():].lstrip()
+        notes="" if "**Windows 整合包" in doc else CLI_NOTE+"\n\n"
+        if "**本机出图偏好" not in doc and "local-drawing.md" not in doc:
+            notes+=preference+"\n\n"
+        put(file,doc[:head.end()]+"\n"+notes+rest)
+    router=dest/"cad-operations"
+    bundle_id=f"CAD-Skill-{version}-Win64"
+    put(router/"skill-version.json",json_text(dict(name="cad-operations",version=version,
+        mcp_service_version=version,source_repository=REPO_URL,distribution="Windows x64 offline",
+        bundle_id=bundle_id)))
+    clean_guide(router/"references/mcp-server-guide.md")
+    for name in SCRIPTS:
+        put(router/"scripts"/name,(HERE/"overlay/scripts"/name).read_bytes())
+    if "cad-cn.exe" not in (router/"references/local-drawing.md").read_text("utf-8"):
+        raise ValueError("Missing Windows guide in references/local-drawing.md")
+    inv=sync._inventory(dest,names)
+    if any("private" in k.split("/") or "__pycache__" in k.split("/") for k in inv):
+        raise RuntimeError("Unexpected private material")
+    put(payload/"skills.json",json_text({"entries":inv,"version":version,"schema":1,"bundle_id":bundle_id,
+                                         "local_overrides":{}}))
+    put(payload/"legacy.json",json_text(read("legacy.json")))
+    print(f"{len(names)} skills, {len(inv)} manifest entries",flush=True)
+
+def runtime(repo,payload,cache,wheels,project):
+    version=project["version"]
+    py=payload/"py"
+    pkgs=py/"pkgs"
+    archive_into(cache/PYTHON,py)
+    put(py/"python312._pth","python312.zip\r\n.\r\npkgs\r\n")
+    for entry in wheels:
+        archive_into(cache/entry["file"],pkgs,wheel=True)
+    src=repo/"runtime/cad-2d-skill/src/cad_skill_core"
+    to=pkgs/"cad_skill_core"
+    allowed={".py",".js",".css",".html",".json",".yaml",".md",".png",".gif",".dxf",".j2",".svg"}
+    for f in src.rglob("*"):
+        rel=f.relative_to(src)
+        if any(s.startswith(".") or s=="__pycache__" for s in rel.parts) or not f.is_file():
+            continue
+        if f.resolve()!=f or f.suffix.lower() not in allowed:continue
+        if f.suffix!=".py" and rel.parts[0]!="web_assets":continue
+        put(to/rel,f.read_bytes())
+    if not re.search(r"""__version__\s*=\s*["']"""+re.escape(version)+r"""["']""",(to/"__init__.py").read_text("utf-8")):
+        raise ValueError("Version mismatch")
+    for item in ("cad_cn.py", "cad_drivers/_libredwg_bylayer.py", "modeling3d/sw_features.py",
+                 "modeling3d/sw_delivery.py","mcp/sw_studio.py"):
+        if not (to/item).is_file():
+            raise ValueError("Missing offline feature " + item)
+    clean_guide(to/"web_assets/docs_bundle/references/mcp-server-guide.md")
+    for doc in ("local-drawing.md", "solidworks-mcp.md"):
+        public=(repo/"references"/doc).read_text("utf-8")
+        if (to/"web_assets/docs_bundle/references"/doc).read_text("utf-8")!=public:
+            raise ValueError("Resync docs_bundle/references/"+doc+" before building")
+    dist=pkgs/f"cad_operations_skill-{version}.dist-info"
+    deps="\n".join("Requires-Dist: "+r for r in project["dependencies"])
+    put(dist/"METADATA",f"Metadata-Version: 2.1\nName: cad-operations-skill\nVersion: {version}\n{deps}\n")
+    put(dist/"LICENSE",(repo/"LICENSE").read_bytes())
+    worker=ast.parse((src/"cad_drivers/_libredwg_plot.py").read_text("utf-8"))
+    members=next(ast.literal_eval(stmt.value) for stmt in worker.body if isinstance(stmt,ast.Assign)
+                 and getattr(stmt.targets[0],"id",None)=="_BUNDLE")
+    if len(members)!=7: raise ValueError("Review the new DWG binaries before packaging")
+    with ZipFile(cache/LIBRE) as z:
+        for name,sha in members.items():
+            if Path(name).name!=name:raise ValueError(name)
+            buf=z.read(name)
+            if hashlib.sha256(buf).hexdigest()!=sha:raise ValueError(name)
+            put(payload/"dwg"/name,buf)
+    notices=payload/"licenses"
+    for dependency in ("cryptography","cffi","pycparser"):
+        version_info=next((r for r in wheels if r["name"].lower()==dependency),None)
+        if version_info is None:
+            raise ValueError("Missing locked offline dependency "+dependency)
+        key=dependency+"-"+version_info["version"]
+        source=pkgs/(key+".dist-info")/"licenses"
+        license_files=[p for p in source.glob("LICENSE*") if p.is_file()]
+        if not license_files:
+            raise ValueError("Missing upstream notices for "+key)
+        for item in license_files:
+            put(notices/key/item.name,item.read_bytes())
+    for f in (HERE/"notices").glob("*.txt"):
+        put(notices/"LibreDWG"/f.name,f.read_bytes())
+    put(notices/"LibreDWG/PCRE2-LICENCE.md",(HERE/"notices/PCRE2-LICENCE.md").read_bytes())
+    for name,_,_ in EXTRA[2:]:
+        put(notices/"LibreDWG"/name,(cache/name).read_bytes())
+    put(notices/"CAD-Operations-MIT.txt",(repo/"LICENSE").read_bytes())
+    put(notices/"dependencies.lock.json",json_text(wheels))
+    put(notices/"README.txt","CAD Operations Skill "+version+"\n"+REPO_URL+
+        "\nPython 3.12.10 x64  https://www.python.org/downloads/release/python-31210/\n"+
+        "Python 许可条款见 py/LICENSE.txt。第三方 Python 库的许可和版权声明在 py/pkgs 下相应的 .dist-info 目录内，"+
+        "原始发行文件和摘要列于 dependencies.lock.json。\n"+
+        "DWG 转换组件、授权条款和对应源码详见 LibreDWG/THIRD-PARTY-LibreDWG.txt。\n"+
+        "\n".join(f"{r['name']} {r['version']}   https://pypi.org/project/{r['name']}/{r['version']}/" for r in wheels)+"\n")
+    private_roots=(repo,payload,Path.home(),Path(sys.base_prefix),Path(sys.prefix))
+    for path in (to,payload/"skills"):
+        for f in path.rglob("*"):
+            if f.suffix.lower() in {".json",".md",".py",".yaml",".html",".js"} and f.is_file():
+                if contains_build_path(f.read_bytes(),private_roots):
+                    raise ValueError("Build machine path in "+str(f))
+
+def compile_csharp(out,sources,*opts):
+    args=[str(CSC),"/nologo","/optimize+","/platform:x64","/codepage:65001",
+          "/r:System.dll","/r:System.Drawing.dll","/r:System.Windows.Forms.dll",
+          "/out:"+str(out),*opts,*map(str,sources)]
+    subprocess.run(args,check=True)
+
+def create_icon(work):
+    tmp=work/"IconMain.cs"
+    put(tmp,'class IconMain { public static void Main(string[] a) { Brand.SaveIcon(a[0]); } }')
+    icon=work/"CAD.ico"
+    compile_csharp(work/"make-icon.exe",[tmp,HERE/"Brand.cs"])
+    subprocess.run([str(work/"make-icon.exe"),str(icon)],check=True)
+    return icon
+
+def payload_zip(payload,work):
+    path=work/"data.zip"
+    catalog=work/"files.txt"
+    size=0
+    lines=[]
+    with ZipFile(path,"w",compression=ZIP_DEFLATED,compresslevel=6) as z:
+        for f in sorted(payload.rglob("*")):
+            if not f.is_file():continue
+            name=f.relative_to(payload).as_posix()
+            if f.is_symlink() or any(p.startswith(".") for p in PurePosixPath(name).parts[:1]):
+                raise ValueError(name)
+            data=f.read_bytes()
+            lines.append(hashlib.sha256(data).hexdigest()+" "+name)
+            size+=len(data)
+            z.writestr(name,data,compress_type=ZIP_STORED if f.suffix in (".zip",".xz",".zst",".jpg",".png",".gif") else ZIP_DEFLATED)
+    put(catalog,"\n".join(lines)+"\n")
+    print(f"Payload {len(lines)} files, {size:,} bytes, {path.stat().st_size:,} compressed",flush=True)
+    return path,catalog,size
+
+def check_bridge_contract(payload,work):
+    """Exercise only the simulated entry point. The tests and their stand-ins stay out of the payload."""
+    test=work/"bridge-tests.exe"
+    compile_csharp(test,[HERE/"SwBridge.cs",HERE/"tests/BridgeTests.cs"],"/r:Microsoft.CSharp.dll",
+                   "/r:System.Web.Extensions.dll","/warnaserror+","/main:CadSkill.Native.BridgeTests")
+    sample=work/"bridge-inputs"
+    sample.mkdir()
+    generate=(
+        "import sys, pathlib, json\n"
+        "from cad_skill_core.modeling3d.sw_features import examples, rebuild\n"
+        "for name, tree in examples().items():\n"
+        "    p=pathlib.Path(sys.argv[1])/(name+'.plan.json')\n"
+        "    p.write_text(json.dumps(rebuild(tree).plan,ensure_ascii=False),encoding='utf-8')\n"
+    )
+    env=dict(os.environ,MPLCONFIGDIR=str(work/"mpl"),XDG_CACHE_HOME=str(work/"cache"))
+    subprocess.run([str(payload/"py/python.exe"),"-B","-I","-X","utf8","-c",generate,str(sample)],
+                   cwd=work,check=True,env=env,timeout=180)
+    result=subprocess.run([str(test),str(sample)],cwd=work,capture_output=True,timeout=120)
+    lines=result.stdout.decode("utf-8","replace").splitlines()
+    if result.returncode or not lines or not lines[-1].startswith("OFFLINE SIMULATION ONLY"):
+        raise RuntimeError("Native bridge simulation failed: "+str(lines[-16:])+" "+str(result.stderr[-500:]))
+    print(lines[-1],flush=True)
+
+def finish(payload,work,version,out,validate=False):
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("The Windows package requires a numeric release version")
+    icon=create_icon(work)
+    stamp=work/"Version.cs"
+    put(stamp,'using System.Reflection;\n[assembly: AssemblyVersion("'+version+'.0")]\n'+
+        '[assembly: AssemblyFileVersion("'+version+'.0")]\n'+
+        '[assembly: AssemblyInformationalVersion("'+version+'")]\n')
+    compile_csharp(payload/"launcher.exe",[HERE/"Launcher.cs",stamp],"/win32icon:"+str(icon),"/win32manifest:"+str(HERE/"app.manifest"))
+    bridge=payload/"sw-bridge.exe"
+    compile_csharp(bridge,[HERE/"SwBridge.cs",stamp],"/r:Microsoft.CSharp.dll","/r:System.Web.Extensions.dll",
+                   "/win32icon:"+str(icon),"/win32manifest:"+str(HERE/"app.manifest"))
+    put(payload/"py/pkgs/cad_skill_core/modeling3d/_sw_bundle.py",
+        'BRIDGE_SHA256 = "'+digest(bridge)+'"\n')
+    if validate:
+        subprocess.run([sys.executable,"-I","-B","-X","utf8",str(HERE/"tests/test_install.py")],check=True)
+        check_bridge_contract(payload,work)
+    path,catalog,size=payload_zip(payload,work)
+    info=work/"BuildInfo.cs"
+    put(info,'internal static class BuildInfo { public const string Version="'+version+'";'+
+        'public const string Payload="'+digest(path)+'"; public const string Index="'+digest(catalog)+'";'+
+        'public const long Bytes='+str(size)+'L; }')
+    out.mkdir(exist_ok=True,parents=True)
+    name="CAD-Skill-"+version+"-Win64.exe"
+    dest=out/name
+    temp=work/name
+    compile_csharp(temp,[HERE/"Setup.cs",HERE/"Window.cs",HERE/"Brand.cs",info,stamp],
+          "/target:winexe","/r:System.IO.Compression.dll","/r:System.IO.Compression.FileSystem.dll",
+          "/win32icon:"+str(icon),"/win32manifest:"+str(HERE/"app.manifest"),
+          "/resource:"+str(path)+",payload","/resource:"+str(catalog)+",index")
+    if validate:
+        print("Checking clean install and upgrade in a disposable user directory...",flush=True)
+        subprocess.run([sys.executable,"-I","-B","-X","utf8",str(HERE/"smoke.py"),str(temp)],check=True)
+    draft=out/(name+"."+uuid.uuid4().hex+".tmp")
+    shutil.copyfile(temp,draft)
+    draft.replace(dest)
+    print(dest, digest(dest),flush=True)
+
+def build(args):
+    repo=args.repo.resolve()
+    project=tomllib.loads((repo/"pyproject.toml").read_text("utf-8"))["project"]
+    work=args.work.resolve()
+    work.mkdir(exist_ok=True,parents=True)
+    payload=work/"payload"
+    payload.mkdir(exist_ok=False)
+    wheels=dependencies(args.cache.resolve(),args.offline)
+    assemble_skills(repo,payload,project["version"])
+    runtime(repo,payload,args.cache.resolve(),wheels,project)
+    for name in ("probe.py","studio.py","install.py","Welcome.txt"):
+        put(payload/name,(HERE/name).read_bytes())
+    if not args.stage_only:
+        finish(payload,work,project["version"],args.out.resolve(),validate=True)
+
+def main():
+    ap=argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--repo",type=Path,default=HERE.parents[1])
+    ap.add_argument("--work",type=Path,help="Keep the intermediate files in a new directory")
+    ap.add_argument("--cache",type=Path)
+    ap.add_argument("--out",type=Path)
+    ap.add_argument("--offline",action="store_true")
+    ap.add_argument("--stage-only",action="store_true")
+    args=ap.parse_args()
+    if args.stage_only and args.work is None:ap.error("--stage-only requires --work")
+    args.out=args.out or args.repo/"dist"
+    args.cache=args.cache or args.repo/"build/windows-cache"
+    if args.work:
+        build(args)
+    else:
+        with tempfile.TemporaryDirectory(prefix="cadpkg-") as tmp:
+            args.work=Path(tmp)
+            build(args)
+
+if __name__=="__main__":
+    main()

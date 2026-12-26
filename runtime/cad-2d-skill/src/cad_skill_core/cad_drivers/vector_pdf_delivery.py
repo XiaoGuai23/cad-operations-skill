@@ -3989,6 +3989,34 @@ def _write_replot(
     }
 
 
+def _draw_viewport_edges(doc: Any, layout: Any, ax: Any, non_plot: set[str]) -> None:
+    """The ezdxf frontend projects each model view but omits its paper-space edge."""
+    if not layout.is_any_paperspace:
+        return
+    from cad_skill_core.revision.dwg_ecosystem import extract_paperspace_viewports
+
+    for view in extract_paperspace_viewports(doc, layout.name):
+        name = view["layer"]
+        if name.casefold() in non_plot or name.casefold() == "defpoints":
+            continue
+        layer = doc.layers.get(name) if name in doc.layers else None
+        if layer is not None and (layer.is_off() or layer.is_frozen() or not layer.dxf.plot):
+            continue
+        viewport = doc.entitydb.get(view["handle"])
+        if viewport is None or viewport.dxf.get("invisible", 0):
+            continue
+        if viewport.dxf.get("clipping_boundary_handle", "0") not in ("", "0", None):
+            # A separate clipping entity owns its outline. Never add a second rectangle.
+            continue
+        weight = int(viewport.dxf.get("lineweight", -1))
+        if weight == -1 and layer is not None:
+            weight = int(layer.dxf.get("lineweight", -3))
+        width_mm = weight / 100 if weight >= 0 else 0.25
+        x0, y0, x1, y1 = view["paper_clip_box"]
+        ax.plot([x0, x1, x1, x0, x0], [y0, y0, y1, y1, y0],
+                color="black", linewidth=max(0.05, width_mm * MM_TO_PT), solid_joinstyle="miter")
+
+
 def _export_dxf_matplotlib_pdf(
     dxf_path: Path,
     pdf_path: Path,
@@ -4157,6 +4185,7 @@ def _export_dxf_matplotlib_pdf(
                                     GlyphAwareMatplotlibBackend(ax, adjust_figure=False),
                                     print_cfg,
                                 ))
+                                _draw_viewport_edges(doc_obj, target_layout, ax, extra_np_cf)
                             ax.set_xlim(*xlim)
                             ax.set_ylim(*ylim)
                             ax.set_aspect("equal")
@@ -4303,11 +4332,14 @@ def _run_opensource_vector_delivery_verification_impl(
     started = time.monotonic()
     src = Path(source_dxf).expanduser().resolve(strict=True)
     src_sha = sha256_file(src)
-    src_doc = (
-        _delivery_reuse.private_copy(src, src_sha, "source", _private_drawing, _check_delivery_file)
-        if _delivery_reuse.large_dxf(src)
-        else read_dxf_readonly_cached(src, _expected_sha256=src_sha)
-    )
+    source_graph = None
+    if _delivery_reuse.large_dxf(src):
+        src_doc = _delivery_reuse.private_copy(src, src_sha, "source", _private_drawing, _check_delivery_file)
+        if _delivery_reuse._standalone(src_doc):
+            from cad_skill_core.revision.dwg_ecosystem import _standalone_delivery_graph
+            source_graph = _standalone_delivery_graph(src, src_sha, src_doc)
+    else:
+        src_doc = read_dxf_readonly_cached(src, _expected_sha256=src_sha)
     from .delivery_evidence import _delivery_json_path
     from .native_ops import _checked_output_stem, _publish_output_safe
     from cad_skill_core.revision.common import atomic_write_text
@@ -4340,6 +4372,7 @@ def _run_opensource_vector_delivery_verification_impl(
     dxf_eq_ok = False
     layer_state_check = None
     edit_geometry_check = None
+    dimdec_evidence = None
     editability_ok = False
     editability_probe = None
     editability_pending = not dwg_attempted
@@ -4368,6 +4401,8 @@ def _run_opensource_vector_delivery_verification_impl(
         from . import native_ops as _native_ops_mod
         from . import roundtrip as _rt_mod
         from .libredwg import encode_dwg, nonplot_layers_for_writer, stage_dxf as _stage_dxf_for_libredwg
+        from .bylayer import ByLayerSelection
+        from ._libredwg_dimdec import evidence_digest, resolve_dimdec
 
         def _fast_summarize_for_roundtrip(
             p_dxf: Path, d_obj: Any, expected_sha: str,
@@ -4636,7 +4671,8 @@ def _run_opensource_vector_delivery_verification_impl(
             edit_records: list[str] = []
 
             used_styles: set[str] = set()
-            _append_edit_rec = _rt_mod._edit_record_writer(edit_records, used_styles)
+            precision = {}
+            _append_edit_rec = _rt_mod._edit_record_writer(edit_records, used_styles, precision)
 
             import hashlib as _hashlib_ed
             from cad_skill_core.rendering.vector_scene import _clean_mtext as _rt_clean_mt
@@ -4718,6 +4754,7 @@ def _run_opensource_vector_delivery_verification_impl(
                 "paperspace_layouts": ps_lays,
                 "text_styles": t_styles,
                 "used_text_styles": _rt_mod._used_text_styles(d_obj, used_styles),
+                "dimension_precision": precision,
                 "dim_styles": d_styles,
                 "entity_counts": ent_counts,
                 "total_entities": sum(ent_counts.values()),
@@ -4749,6 +4786,7 @@ def _run_opensource_vector_delivery_verification_impl(
         dwg2dxf_exe = _native_ops_mod._find_libredwg_cli("dwg2dxf") if _is_default_dwg_conv else None
 
         if _is_default_dwg_conv and dxf2dwg_exe is not None and dwg2dxf_exe is not None:
+            bylayer = ByLayerSelection.from_drawing(src_doc)
             dwg_stage_root = work_dir / "dwg"
             reopen_dir = work_dir / "reopen"
             dwg_stage_root.mkdir(parents=True, exist_ok=True)
@@ -4819,6 +4857,7 @@ def _run_opensource_vector_delivery_verification_impl(
                 rb_doc = _delivery_reuse.private_copy(
                     rb_hit_p, rb_sha, "readback", _private_drawing, _check_delivery_file,
                 )
+                bylayer.verify_readback(rb_doc)
                 _check_delivery_file(src, src_sha)
                 published_dwg = _native_ops_mod._publish_output_safe(
                     cand_dwg_p_hit, out_root / f"{stem}.dwg", expected_sha256=dwg_sha
@@ -4862,6 +4901,9 @@ def _run_opensource_vector_delivery_verification_impl(
                             env=_native_ops_mod._minimal_cli_tool_env(dwg_stage_root, dxf2dwg_exe),
                             timeout=120.0, nonplot=nonplot,
                         )
+                        # No later fix-ups: the next hash, readback, cache and
+                        # publication must all refer to exactly these DWG bytes.
+                        bylayer.preserve_candidate(cand_dwg_p, dxf2dwg_exe)
                         hdr_ver = _native_ops_mod._validate_dwg_header(cand_dwg_p)
                         exported_sha = sha256_file(cand_dwg_p)
                         subprocess.run(
@@ -4872,12 +4914,19 @@ def _run_opensource_vector_delivery_verification_impl(
                             timeout=120.0,
                             check=True,
                         )
+                        raw_sha = sha256_file(raw_rb_p)
+                        decoded, dimdec = resolve_dimdec(
+                            cand_dwg_p, raw_rb_p, dwg2dxf_exe, dwg_sha256=exported_sha,
+                            raw_sha256=raw_sha, timeout=120.0,
+                        )
                         return {
                             "status": "succeeded",
                             "cand_dwg": cand_dwg_p,
                             "dwg_sha256": exported_sha,
                             "raw_rb_p": raw_rb_p,
-                            "raw_rb_sha256": sha256_file(raw_rb_p),
+                            "raw_rb_sha256": raw_sha,
+                            "decoded_rb_p": decoded,
+                            "dimdec": dimdec,
                             "dwg_version": hdr_ver,
                         }
                     except Exception as exc_w:
@@ -4894,9 +4943,12 @@ def _run_opensource_vector_delivery_verification_impl(
                 if worker_out.get("status") == "succeeded" and not any(i.code == "DXF_AUDIT_ERRORS" for i in src_audit_issues):
                     # Read the actual export at every size. Matching geometry digests
                     # cannot stand in for a reopened drawing, its layers or its audit.
-                    raw_rb_done = worker_out["raw_rb_p"]
+                    raw_rb_done = worker_out["decoded_rb_p"]
                     dwg_sha = worker_out["dwg_sha256"]
-                    rb_sha = worker_out["raw_rb_sha256"]
+                    dimdec_evidence = worker_out["dimdec"]
+                    rb_sha = dimdec_evidence["decoded_dxf_sha256"] if dimdec_evidence else worker_out["raw_rb_sha256"]
+                    if dimdec_evidence:
+                        _check_delivery_file(worker_out["raw_rb_p"], worker_out["raw_rb_sha256"])
                     _check_delivery_file(worker_out["cand_dwg"], dwg_sha)
                     _check_delivery_file(raw_rb_done, rb_sha)
                     try:
@@ -4906,6 +4958,8 @@ def _run_opensource_vector_delivery_verification_impl(
                             )
                             final_rb_p = raw_rb_done
                         except (OSError, ezdxf.DXFError, UnicodeError):
+                            if dimdec_evidence:
+                                raise  # Never repair a second time after decoding from the DWG.
                             from ezdxf import recover
 
                             parsed_rb, recovery = recover.readfile(raw_rb_done)
@@ -4916,11 +4970,12 @@ def _run_opensource_vector_delivery_verification_impl(
                             _check_delivery_file(raw_rb_done, rb_sha)
                             rb_sha = sha256_file(final_rb_p)
                         final_rb_resolved = final_rb_p.resolve()
+                        bylayer.verify_readback(parsed_rb)
                         _fast_summarize_for_roundtrip(final_rb_resolved, parsed_rb, rb_sha)
                         worker_out["rb_dxf"] = final_rb_resolved
                         worker_out["rb_doc"] = parsed_rb
                     except Exception as exc_rb:
-                        _check_delivery_file(raw_rb_done, worker_out["raw_rb_sha256"])
+                        _check_delivery_file(worker_out["raw_rb_p"], worker_out["raw_rb_sha256"])
                         worker_out = {"status": "failed", "error": str(exc_rb)}
 
                 if any(i.code == "DXF_AUDIT_ERRORS" for i in src_audit_issues):
@@ -5003,6 +5058,8 @@ def _run_opensource_vector_delivery_verification_impl(
                             # Do not bind a replacement made after export or during parsing.
                             _check_delivery_file(cand_dwg_path, dwg_sha)
                             _check_delivery_file(rb_dxf, rb_sha)
+                            if dimdec_evidence:
+                                _check_delivery_file(worker_out["raw_rb_p"], worker_out["raw_rb_sha256"])
                             if rt_cache_key is not None:
                                 _check_delivery_file(Path(dxf2dwg_exe), rt_cache_key[2])
                                 _check_delivery_file(Path(dwg2dxf_exe), rt_cache_key[4])
@@ -5010,7 +5067,7 @@ def _run_opensource_vector_delivery_verification_impl(
                             published_dwg = _native_ops_mod._publish_output_safe(
                                 cand_dwg_path, out_root / f"{stem}.dwg", expected_sha256=dwg_sha
                             )
-                            if rt_cache_key is not None:
+                            if rt_cache_key is not None and not dimdec_evidence:
                                 try:
                                     cached = {
                                         "dwg_bytes": cand_dwg_path.read_bytes(),
@@ -5122,6 +5179,8 @@ def _run_opensource_vector_delivery_verification_impl(
             dwg_reopen_error = err_conv
             dxf_eq_error = err_conv
             editability_error = err_conv
+        if dimdec_evidence and edit_geometry_check is not None:
+            edit_geometry_check["dimension_precision"]["dwg_evidence"] = dimdec_evidence
 
     # 2. Primary `.ctb` vector PDF (ReportLab) + genuinely independent secondary replot PDF (ezdxf + Matplotlib)
     if pdf_info is None:
@@ -5213,11 +5272,21 @@ def _run_opensource_vector_delivery_verification_impl(
                     f"{pdf_cmp.get('status')}; CTB stream readback: {ctb_ver.get('status')}"
                 )
 
+    from cad_skill_core.inspection.native_editability import check_viewport_content
+
+    projection_pages = check_viewport_content(src_doc, rendered_plot_scenes)
+    empty_pages = [p["layout"] for p in projection_pages if p["projected_geometry"] == 0]
+    if empty_pages:
+        pdf_check_status = "failed"
+        pdf_summary = "布局的打印范围内未找到视口投影的模型几何，请核对视口、冻结层与打印窗口。 " + ", ".join(empty_pages)
+
     checks = {
         "dwg_reopen_audit": {
             "id": "dwg_reopen_audit",
             "conversion_reused": conversion_reused,
+            "readback_dwg_sha256": dwg_sha if delivered_dwg is not None and dwg_reopen_ok else None,
             "readback_dxf_sha256": rb_sha if rb_dxf is not None else None,
+            **({"dimdec_evidence_sha256": evidence_digest(dimdec_evidence)} if dimdec_evidence else {}),
             "status": "passed" if dwg_reopen_ok else ("failed" if dwg_attempted else "pending_confirmation"),
             "summary": (
                 "LibreDWG reopened the DWG and the DXF audit passed"
@@ -5263,6 +5332,7 @@ def _run_opensource_vector_delivery_verification_impl(
             "replot_source": str(replot_source),
             "primary_render_reused": bool(pdf_info.get("render_reused")),
             "replot_render_reused": bool((replot_info or {}).get("render_reused")),
+            "viewport_content": projection_pages,
             "outline_font_replacements": (replot_info or {}).get("outline_font_replacements", []),
             "missing_evidence": [] if pdf_check_status == "passed" else ["pdf_independent_replot_compare"],
             "pdf_compare": pdf_cmp,
@@ -5286,6 +5356,7 @@ def _run_opensource_vector_delivery_verification_impl(
         "schema": DELIVERY_EVIDENCE_SCHEMA,
         "status": overall,
         "source_dxf_sha256": src_sha,
+        **({"source_entity_graph": source_graph} if source_graph is not None else {}),
         "preloaded_source_reused": dxf_doc is not None and src_doc is dxf_doc,
         "verification_backend": "opensource_vector_closed_loop",
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

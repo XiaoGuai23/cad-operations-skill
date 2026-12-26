@@ -860,7 +860,7 @@ def test_followup_10_dwg_converter_failure_preserves_error_reason_and_fails_deli
         assert "No DWG binary converter installed" not in ev_mock["checks"][cid]["summary"]
 
     # 2. If real LibreDWG is installed on this host, verify unmocked R2010 ACIS 3DSOLID failure too
-    real_status = probe_dwg_converter_status()
+    real_status = probe_dwg_converter_status(libredwg_only=True)
     if real_status.get("export_ready") and real_status.get("active_driver") == "libredwg":
         ev_real = run_opensource_vector_delivery_verification(dxf_path, tmp_path / "out_real")
         assert ev_real["status"] == "failed"

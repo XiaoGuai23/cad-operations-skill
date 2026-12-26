@@ -37,6 +37,57 @@ def _read(path, digest, role="source"):
     return reuse.private_copy(path, digest, role, plots._private_drawing, plots._check_delivery_file)
 
 
+def test_source_graph_reuse_is_invalidated_by_byte_changes_even_with_same_file_stat(sheet, monkeypatch):
+    import os
+    from cad_skill_core.revision import dwg_ecosystem as graph
+
+    path, digest = sheet
+    monkeypatch.setattr(graph, "_DXF_GRAPH_DIGEST_SHA_CACHE", {})
+    doc = _read(path, digest)
+    initial = graph._standalone_delivery_graph(path, digest, doc)
+    expected = initial["digest_sha256"]
+    initial["digest_sha256"] = "changed-by-caller"
+    doc.modelspace()[0].dxf.end = (50, 50)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(graph, "read_dxf_readonly_cached", lambda *_: pytest.fail("duplicate parse"))
+        assert graph.compute_dxf_entity_graph_digest(path)["digest_sha256"] == expected
+    original = path.stat()
+    payload = path.read_bytes()
+    changed = payload.replace(b"\n0.25\n", b"\n0.75\n", 1)
+    assert payload != changed
+    path.write_bytes(changed)
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert graph.compute_dxf_entity_graph_digest(path)["digest_sha256"] != expected
+
+
+def test_source_graph_never_caches_when_input_changed_during_computation(sheet, monkeypatch):
+    from cad_skill_core.revision import dwg_ecosystem as graph
+
+    path, digest = sheet
+    monkeypatch.setattr(graph, "_DXF_GRAPH_DIGEST_SHA_CACHE", {})
+    doc = _read(path, digest)
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="DXF changed"):
+        graph._standalone_delivery_graph(path, digest, doc)
+    assert digest not in graph._DXF_GRAPH_DIGEST_SHA_CACHE
+
+
+def test_external_reference_never_uses_single_file_graph_cache(sheet, monkeypatch):
+    from cad_skill_core.revision import dwg_ecosystem as graph
+
+    path, _ = sheet
+    doc = ezdxf.readfile(path)
+    doc.add_xref_def("relative-source.dxf", "EXT")
+    doc.saveas(path)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(graph, "_DXF_GRAPH_DIGEST_SHA_CACHE", {})
+    external = _read(path, digest)
+    assert not reuse._standalone(external)
+    record = graph._standalone_delivery_graph(path, digest, external)
+    assert record["xref_count"] == 1
+    assert digest not in graph._DXF_GRAPH_DIGEST_SHA_CACHE
+
+
 def test_private_parse_is_bound_to_the_exact_bytes_even_during_a_temporary_swap(sheet, monkeypatch):
     path, digest = sheet
     original = path.read_bytes()

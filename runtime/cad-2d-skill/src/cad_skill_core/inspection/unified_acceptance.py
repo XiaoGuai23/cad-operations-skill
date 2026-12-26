@@ -70,6 +70,8 @@ from cad_skill_core.revision.common import (
     snapshot_modelspace,
 )
 from cad_skill_core.revision.drawing_set import check_drawing_set, measure_feature
+from cad_skill_core.inspection.native_editability import inspect_native_editability, matches_viewport_evidence
+from cad_skill_core.inspection.sheet_integrity import inspect_sheet_integrity
 from cad_skill_core.inspection.project_editability import load_project_rules, project_editability_check
 from cad_skill_core.inspection.drawing_quality import drawing_quality_check, load_quality_rules
 from cad_skill_core.fonts.dxf_text import decode_dxf_text
@@ -1768,6 +1770,8 @@ def run_unified_acceptance(
     *,
     tier: AcceptanceTier = "light",
     baseline_dxf: Path | str | None = None,
+    frame: Path | str | None = None,
+    dimension_baseline: Path | str | None = None,
     authorized_handles: Sequence[str] | None = None,
     authorized_region_box: Sequence[float] | None = None,
     planned_additions: Sequence[dict[str, Any]] | None = None,
@@ -1807,7 +1811,7 @@ def run_unified_acceptance(
     dxf_path = Path(target_dxf).expanduser().resolve(strict=True)
     _validate_acceptance_outputs(
         output_report_path, emit_redline_dxf_path, emit_redline_png_path, merkle=merkle_manifest,
-        inputs=(dxf_path, baseline_dxf, drawing_set_manifest, comment_ledger, drawing_spec_path,
+        inputs=(dxf_path, baseline_dxf, frame, dimension_baseline, drawing_set_manifest, comment_ledger, drawing_spec_path,
                 prior_acceptance_report, delivery_evidence_path, ctb_path, editability_rules, quality_rules),
     )
     dxf_sha = sha256_file(dxf_path)
@@ -1834,6 +1838,9 @@ def run_unified_acceptance(
         unverified_out=pre_audit_unverified_dims,
         verify_mm_display=tier == "delivery",
     )
+    # A supplied template owns its layer conventions. Corrupt text and
+    # detached dimensions are still checked on every sheet.
+    sheet_errors, sheet_reviews = inspect_sheet_integrity(doc, mechanical=False if frame is not None else None)
 
     bound_artifacts: dict[str, dict[str, Any]] = {
         "target_dxf": {
@@ -1847,6 +1854,15 @@ def run_unified_acceptance(
         bound_artifacts["quality_rules"] = quality_binding
     if project_rules is not None:
         bound_artifacts["editability_rules"] = rule_binding
+
+    references = source_reference_check = delivered_reference_check = None
+    if frame is not None or dimension_baseline is not None:
+        from cad_skill_core.inspection.sheet_references import SheetReferences
+
+        references = SheetReferences(dxf_path, dxf_sha, frame=frame, dimension_baseline=dimension_baseline)
+        bound_artifacts.update(references.bindings)
+        source_reference_check = references.check(doc, dxf_sha)
+        checks.append(source_reference_check)
 
     # -------------------------------------------------------------------------
     # Check 1: Artifact & Review Record Hash Freshness (`artifact_hash_freshness`)
@@ -1963,6 +1979,8 @@ def run_unified_acceptance(
             expected_editability_rules=editability_rules,
             expected_quality_rules=quality_rules,
             expected_baseline_dxf=baseline_dxf,
+            expected_frame=frame,
+            expected_dimension_baseline=dimension_baseline,
         )
         if not fresh_check["fresh"]:
             stale_records.append(
@@ -2020,6 +2038,38 @@ def run_unified_acceptance(
         }
     )
 
+    # Annotation-only reviews are useful for checking text samples and title fields.
+    # Embedded references must still be reported in these reviews.
+    annotation_review = bool(tier == "light" and quality and (
+        quality.dimensions is not None or quality.required_title_fields
+        or quality.reject_damaged_text or quality.require_glyph_coverage
+    ))
+    native = inspect_native_editability(
+        doc, require_geometry=not annotation_review, allow_dimension_sample=tier == "light",
+    )
+    if (annotation_review and quality.reject_damaged_text and not native["native_geometry_count"]
+            and not native["native_entity_counts"].get("DIMENSION")):
+        # A text-only quality sample may contain a literal placeholder ("编号???").
+        # Let the quality checker distinguish uncertain text from definitive damage.
+        sheet_reviews.extend(item for item in sheet_errors if item["code"] == "DAMAGED_SHEET_TEXT")
+        sheet_errors = [item for item in sheet_errors if item["code"] != "DAMAGED_SHEET_TEXT"]
+    checks.append({
+        "id": "native_editability",
+        "title_zh": "原生 CAD 图元与可编辑性",
+        "category": "geometry_truth",
+        "required_for_tier": True,
+        "applicable": True,
+        "status": "passed" if native["passed"] else "failed",
+        "summary_zh": (
+            ("原生标注专项检查通过。未核实零件轮廓。"
+             if not native["native_geometry_count"] else
+             "已核对原生图元。仍需对照源图核实轮廓和尺寸。")
+            if native["passed"] else "存在底图、外部参照、未支持对象或缺少主体几何。请按原件重建并核对图形。"
+        ),
+        "evidence": native,
+        "missing_evidence": [] if native["passed"] else ["native_editable_geometry"],
+    })
+
     # -------------------------------------------------------------------------
     # Check 2: Geometry Structure & Dimension Truth (`geometry_and_dimension_truth`)
     # -------------------------------------------------------------------------
@@ -2057,6 +2107,7 @@ def run_unified_acceptance(
     geom_ok = (
         not dxf_has_errors
         and len(combined_geom_errors) == 0
+        and not sheet_errors
         and not post_ver_failed
     )
     geom_fail_reasons: list[str] = []
@@ -2067,11 +2118,17 @@ def run_unified_acceptance(
         geom_fail_reasons.append(f"标注与真实几何不符/炸开标注 {len(combined_geom_errors)} 处（{first_msg}）")
     if post_ver_failed:
         geom_fail_reasons.append("附加后置几何断言未通过")
+    if sheet_errors:
+        geom_fail_reasons.append(f"图纸文字、尺寸或样式异常 {len(sheet_errors)} 处（{sheet_errors[0]['message_zh']}）")
 
     if not geom_ok:
         geom_status: CheckStatus = "failed"
         geom_summary = "；".join(geom_fail_reasons)
         geom_missing = ["consistent_dimension_and_geometry"]
+    elif sheet_reviews:
+        geom_status = "pending_confirmation"
+        geom_summary = f"图纸样式或尺寸需复核 {len(sheet_reviews)} 处（{sheet_reviews[0]['message_zh']}）"
+        geom_missing = ["sheet_integrity_review"]
     elif unverified_dims:
         geom_status = "pending_confirmation"
         geom_summary = (
@@ -2101,7 +2158,7 @@ def run_unified_acceptance(
     checks.append(
         {
             "id": "geometry_and_dimension_truth",
-            "title_zh": "几何结构与标注真值核验",
+            "title_zh": "几何、标注与出图样式核验",
             "category": "geometry_truth",
             "required_for_tier": True,
             "applicable": True,
@@ -2115,6 +2172,8 @@ def run_unified_acceptance(
                 "legacy_issue_counts": legacy_issue_counts,
                 "dimension_geometry_mismatches": combined_geom_errors,
                 "unverified_dimensions": unverified_dims,
+                "sheet_integrity_errors": sheet_errors,
+                "sheet_integrity_reviews": sheet_reviews,
                 "post_conditions_result": post_ver_payload,
             },
             "missing_evidence": geom_missing,
@@ -2739,7 +2798,13 @@ def run_unified_acceptance(
             project_rules, rule_binding, bound.get("delivered_dwg"), libredwg_only=use_libredwg,
         )
 
-    if existing_deliv is not None and not run_native_delivery:
+    blockers = [key for key, failed in (
+        ("sheet_references", source_reference_check is not None and source_reference_check["status"] != "passed"),
+        ("native_editability", not native["passed"]),
+        ("sheet_integrity", bool(sheet_errors)),
+        ("geometry_and_dimension_truth", bool(combined_geom_errors)),
+    ) if failed]
+    if not blockers and existing_deliv is not None and not run_native_delivery:
         allowed_ev_roots: list[Path] = [base_dir, existing_deliv.parent]
         sub_deliv_cand = base_dir / f"{dxf_path.stem}_delivery"
         if sub_deliv_cand.is_dir() and not sub_deliv_cand.is_symlink():
@@ -2760,6 +2825,10 @@ def run_unified_acceptance(
         if requested_layouts is not None and requested_layouts != raw_deliv_data.get("plot_layouts"):
             fresh_deliv.update(fresh=False, status="failed", reason="delivery layout selection differs")
             fresh_deliv["mismatches"].append("plot_layouts:request_mismatch")
+        if (fresh_deliv["fresh"] and fresh_deliv.get("status") == "passed"
+                and not matches_viewport_evidence(doc, dxf_path, raw_deliv_data)):
+            fresh_deliv.update(fresh=False, status="failed", reason="missing or changed viewport projection")
+            fresh_deliv["mismatches"].append("viewport_content:recheck_required")
         if (
             not fresh_deliv["fresh"]
             and supersede_stale_acceptance
@@ -2770,7 +2839,20 @@ def run_unified_acceptance(
             # `--supersede-stale` triggers fresh formal delivery regeneration instead of deadlocking.
             existing_deliv = None
 
-    if existing_deliv is not None and not run_native_delivery:
+    if blockers:
+        # Two plotters can agree on the same empty frame when both omit a reference.
+        checks.append({
+            "id": "formal_dwg_pdf_delivery",
+            "title_zh": "正式 DWG/PDF 交付",
+            "category": "native_delivery",
+            "required_for_tier": tier == "delivery",
+            "applicable": True,
+            "status": "failed" if tier == "delivery" else "pending_confirmation",
+            "summary_zh": "源图未通过图元或图纸完整性检查，未导出或复用交付文件。",
+            "evidence": {"blocked_before_export": True},
+            "missing_evidence": blockers,
+        })
+    elif existing_deliv is not None and not run_native_delivery:
         bound_artifacts["delivery_evidence"] = {
             "path": str(existing_deliv),
             "sha256": hashlib.sha256(delivery_bytes).hexdigest(),
@@ -2892,6 +2974,8 @@ def run_unified_acceptance(
                 )
                 if project_rules is not None:
                     project_check = check_project_dwg(deliv_rep)
+                if references is not None and deliv_rep.get("status") == "passed":
+                    delivered_reference_check = references.readback(deliv_rep)
         deliv_st = deliv_rep["status"]
         miss_deliv = list(deliv_rep.get("missing_evidence") or [])
         checks.append(
@@ -2946,7 +3030,12 @@ def run_unified_acceptance(
         if "readback_entity_copy" in formal["missing_evidence"]:
             formal["summary_zh"] = "旧交付证据缺少回读对象编辑记录，请重新执行开源交付验收。"
     elif formal["status"] == "pending_confirmation" and evidence.get("driver"):
-        formal["summary_zh"] = "原生 CAD 交付证据待确认。请检查驱动可用性、签名和核验日志。"
+        if existing_deliv is not None and not run_native_delivery:
+            formal["summary_zh"] = "已保存的原生 CAD 交付证据不完整。本次未重新探测桌面 CAD。"
+        elif isinstance(evidence["driver"], dict) and evidence["driver"].get("status") in {"untrusted", "untrusted-executable"}:
+            formal["summary_zh"] = "原生 CAD 程序身份校验未通过，已阻止启动。请查看驱动核验记录。"
+        else:
+            formal["summary_zh"] = "原生 CAD 交付证据待确认。请查看缺失项和驱动核验记录。"
     if "layer_state_check" in formal["missing_evidence"]:
         formal["summary_zh"] = "旧交付证据缺少图层状态比对，请重新执行交付验收。"
     elif "edit_geometry_check" in formal["missing_evidence"]:
@@ -2954,19 +3043,36 @@ def run_unified_acceptance(
     elif "text_style_check" in formal["missing_evidence"]:
         formal["summary_zh"] = "旧交付证据缺少文字样式定义比对，请在新目录重新执行交付验收。"
     if formal["status"] == "failed" and isinstance(evidence.get("checks"), dict):
+        print_check = evidence["checks"].get("pdf_independent_replot_compare")
+        if isinstance(print_check, dict) and any(
+            isinstance(page, dict) and page.get("projected_geometry") == 0
+            for page in (print_check.get("viewport_content") or [])
+        ):
+            formal["summary_zh"] = "打印范围内缺少视口投影的零件，请核对布局、冻结层及打印窗口。"
         equivalence = evidence["checks"].get("dxf_readback_equivalence")
         layer_check = equivalence.get("layer_state_check") if isinstance(equivalence, dict) else None
         changes = layer_check.get("changes") if isinstance(layer_check, dict) else None
         geometry = equivalence.get("edit_geometry_check") if isinstance(equivalence, dict) else None
         styles = geometry.get("text_styles") if isinstance(geometry, dict) else None
+        precision = geometry.get("dimension_precision") if isinstance(geometry, dict) else None
+        precision_changes = precision.get("changes") if isinstance(precision, dict) else None
         if isinstance(changes, list) and changes:
             names = [str(c.get("layer", "")) for c in changes[:5] if isinstance(c, dict)]
             formal["summary_zh"] = (
                 f"DWG 回读发现 {len(changes)} 个图层状态变化（{'、'.join(names)}）。"
                 "请核对打印开关、冻结、锁定、颜色、线型和线宽，修复后重新验收。"
             )
+        elif isinstance(precision_changes, list) and precision_changes and isinstance(precision_changes[0], dict):
+            item = precision_changes[0]
+            extra = "回读缺少显式精度字段。" if item.get("after_explicit") is False else ""
+            formal["summary_zh"] = (
+                f"标注样式 {item.get('style')} 的 DIMDEC 从 {item.get('before')} 变为 {item.get('after')}。"
+                f"{extra}请核对 DWG 中的小数位数及标注显示，不要修改原图精度来通过检查。"
+            )
         elif isinstance(styles, dict) and styles.get("changes"):
             formal["summary_zh"] = "DWG 回读的文字样式发生变化。请核对字库、大字体、字宽、固定字高、倾角和文字方向。"
+        elif isinstance(equivalence, dict) and "DIMDEC" in str(equivalence.get("summary", "")):
+            formal["summary_zh"] = "回读缺少明确的标注精度 DIMDEC，无法确认 DWG 的小数位数。请核对标注样式和转换工具。"
         elif isinstance(equivalence, dict) and "ROUNDTRIP_PAPERSPACE_" in str(equivalence.get("summary", "")):
             formal["summary_zh"] = "DWG 回读的布局发生变化。请核对纸张尺寸、方向、打印范围、比例和视口设置。"
         elif isinstance(equivalence, dict) and "ROUNDTRIP_EDIT_GEOMETRY_CHANGED" in str(equivalence.get("summary", "")):
@@ -2976,6 +3082,11 @@ def run_unified_acceptance(
             # Stale external evidence exposes no trusted DWG binding at this level.
             project_check = check_project_dwg(formal["evidence"])
         checks.append(project_check)
+
+    if references is not None and formal["status"] == "passed":
+        if delivered_reference_check is None:
+            delivered_reference_check = references.readback(evidence)
+        checks.append(delivered_reference_check)
 
     # Check 7: Dimension Provenance & Mating Assumption Confirmation (`dimension_provenance_and_assumptions`)
     # -------------------------------------------------------------------------
@@ -3192,6 +3303,7 @@ def run_unified_acceptance(
     # A successful check must still describe the bytes that will be published.
     # This includes edits made while a converter or the visual gate was running.
     for role in ("target_dxf", "baseline_dxf", "editability_rules", "quality_rules", "delivery_evidence",
+                 "sheet_frame", "dimension_baseline",
                  "revision-report.json", "nl-revision-report.json"):
         binding = bound_artifacts.get(role)
         if binding and sha256_file(Path(binding["path"])) != binding["sha256"]:
@@ -3434,6 +3546,8 @@ def verify_acceptance_report_freshness(
     expected_editability_rules: Path | str | None = None,
     expected_quality_rules: Path | str | None = None,
     expected_baseline_dxf: Path | str | None = None,
+    expected_frame: Path | str | None = None,
+    expected_dimension_baseline: Path | str | None = None,
 ) -> dict[str, Any]:
     """Verify that every artifact bound in `acceptance-report.json` still has its exact SHA-256."""
     rp: Path | None = None
@@ -3506,11 +3620,37 @@ def verify_acceptance_report_freshness(
     expected_inputs = {
         key: Path(value).expanduser().resolve()
         for key, value in (("editability_rules", expected_editability_rules),
+                           ("sheet_frame", expected_frame), ("dimension_baseline", expected_dimension_baseline),
                            ("quality_rules", expected_quality_rules), ("baseline_dxf", expected_baseline_dxf))
         if value is not None
     }
     if "baseline_dxf" in expected_inputs and "baseline_dxf" not in bound:
         mismatches.append("baseline_dxf:missing_binding")
+    reference_roles = ("sheet_frame", "dimension_baseline")
+    for role in reference_roles:
+        if role in expected_inputs and role not in bound:
+            mismatches.append(f"{role}:missing_binding")
+    references = {role: bound[role] for role in reference_roles if role in bound}
+    if references or (isinstance(indexed, dict) and "sheet_references" in indexed):
+        formal_check = indexed.get("formal_dwg_pdf_delivery") if isinstance(indexed, dict) else None
+        reference_checks = {"sheet_references": target_sha}
+        if isinstance(formal_check, dict) and formal_check.get("status") == "passed":
+            formal_evidence = formal_check.get("evidence")
+            files = formal_evidence.get("bound_files") if isinstance(formal_evidence, dict) else None
+            dwg = files.get("delivered_dwg") if isinstance(files, dict) else None
+            reference_checks["delivered_sheet_references"] = dwg.get("sha256") if isinstance(dwg, dict) else None
+        for cid, digest in reference_checks.items():
+            check = indexed.get(cid) if isinstance(indexed, dict) else None
+            evidence = check.get("evidence") if isinstance(check, dict) else None
+            rows = [c for c in checks if isinstance(c, dict) and c.get("id") == cid] if isinstance(checks, list) else []
+            if (not references or not digest or not isinstance(evidence, dict)
+                    or not _same_json_evidence(rows, [check])
+                    or not _same_json_evidence(evidence.get("references"), references)
+                    or evidence.get("drawing_sha256") != digest
+                    or check.get("required_for_tier") is not True
+                    or check.get("status") not in ("passed", "failed", "pending_confirmation")
+                    or (payload.get("status") == "passed" and check.get("status") != "passed")):
+                mismatches.append(f"{cid}:invalid_check")
     quality = indexed.get("drawing_quality") if isinstance(indexed, dict) else None
     quality_rows = [c for c in checks if isinstance(c, dict) and c.get("id") == "drawing_quality"] if isinstance(checks, list) else []
     if "quality_rules" in expected_inputs or quality_rows or quality is not None or "quality_rules" in bound:
@@ -3532,6 +3672,8 @@ def verify_acceptance_report_freshness(
         role_str = str(role)
         if role_str in _ALLOWED_ACCEPTANCE_DXF_ROLES:
             required_ext = ".dxf"
+        elif role_str in reference_roles and Path(info["path"]).suffix.lower() in (".dxf", ".dwg"):
+            required_ext = Path(info["path"]).suffix.lower()
         elif role_str in _ALLOWED_ACCEPTANCE_JSON_ROLES:
             required_ext = ".json"
         else:

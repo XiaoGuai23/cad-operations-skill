@@ -1,5 +1,6 @@
 """Publication and per-operation authority for the cad-revision/v1 entry point."""
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import json
 from pathlib import Path
 
@@ -197,3 +198,23 @@ def test_peer_output_is_never_replaced(drawing, tmp_path):
         results = [item for item in pool.map(attempt, [30, 50]) if item]
     assert len(results) == 1
     assert sha256_file(target / 'drawing.dxf') == results[0]['new_sha256']
+
+
+@pytest.mark.parametrize('code', [errno.ENOTEMPTY, errno.EEXIST])
+def test_peer_commits_during_rename(drawing, tmp_path, monkeypatch, code):
+    source, plan, _, _ = drawing
+    target = tmp_path / 'concurrent'
+    rename = workflow.os.rename
+
+    def publish_peer(stage, dest, *args, **kwargs):
+        if Path(dest) == target:
+            target.mkdir()
+            (target / 'drawing.dxf').write_bytes(b'peer')
+            raise OSError(code, 'output exists')
+        return rename(stage, dest, *args, **kwargs)
+
+    monkeypatch.setattr(workflow.os, 'rename', publish_peer)
+    with pytest.raises(RevisionError, match='output'):
+        workflow.apply_revision(source, plan, target)
+    assert (target / 'drawing.dxf').read_bytes() == b'peer'
+    assert not (target / 'revision-report.json').exists()

@@ -1,9 +1,15 @@
 ---
 name: cad-operations
-description: Draft, revise and verify CAD drawings across disciplines. 用于机械零件与装配图、三维实体放样、抽壳与夹具装配联动变更、桥梁道路、天正暖通、变电站主接线、污水厂给排水，以及 DXF/DWG 局部改图、红线 PDF 销项、项目制图偏好和交付验收。
+description: Draft, revise and verify CAD drawings across disciplines. 用于 SOLIDWORKS 零件建模、工作树与可编辑特征、SLDPRT、机械零件与装配图、三维实体放样、抽壳与夹具装配联动变更、桥梁道路、天正暖通、变电站主接线、污水厂给排水，以及 DXF/DWG 局部改图、红线 PDF 销项、项目制图偏好和交付验收。
 ---
 
 # CAD Operations (Drafting, 3D Modeling & Revision Router)
+
+**Windows 整合包。** 已安装时，在 PowerShell 设 `$cad = Join-Path $env:LOCALAPPDATA 'CAD-Skill'`，用 `& "$cad\cad-skill.exe" --bundle-info` 核对版本、功能和指引。下文 `cad-skill`、`cad-cn` 和 Python 分别用该目录的 `cad-skill.exe`、`cad-cn.exe` 和 `python-cad.exe`，避免混用旧命令。单独安装 Python 包时使用该包所在的环境。普通优化用 `doctor --skip-native`，仅在用户要求排查桌面程序或原生验收时进行相应的身份检查。不要替换 CAD 文件或改动授权。
+
+**当次图框与转绘。** 按[图框与中文出图规则](references/local-drawing.md)逐张匹配本次上传的图框，在其副本上绘制，保留图签、属性、布局和打印设置。无指定模板的新绘和转绘机械图采用八个中文常用层、原配色和随层颜色。局部修订保留范围外内容。
+
+把原图可见的轮廓、孔、各视图及每条尺寸列为核对清单。尺寸应为可编辑标注，重建后核对文字和数值。转绘时检查布局和嵌套块，区分实际图元与参考底图。逐页对照最终 PDF 和源图，并复核同一份交付 DWG。仅有图框、底图或通过结构检查都不足以证明转绘完整，缺少依据的项标为待核实。
 
 **正式出图前询问时间。** 每次新发起的 DWG / DXF 出图或正式修订，先在聊天里合并询问本次图纸的创建时间与累计绘制时长，等用户回答后再出图。两项可分别指定或选自动，未说明时区按本机时间。只问本次尚未说明的项，不沿用上次的值。多图可一次分图询问。同一任务的试绘、检查、重试和预览不重复问。
 
@@ -13,7 +19,9 @@ description: Draft, revise and verify CAD drawings across disciplines. 用于机
 
 Start from the user's source and requested deliverable. Read only the [discipline guide](#2-route-by-discipline--task-9-companion-skills) that applies.
 
-**默认用代码出图，桌面 CAD 只用于用户要求的成品验收。** 二维绘制、三维建模与投影、改图、标注、预览和交付文件生成均走代码。只读原图，保留原始文件的哈希，在独立目录处理工作副本。普通请求不探测桌面 CAD、不连接活动会话、不执行绘图脚本。
+**默认用代码出图。** 二维绘制、三维建模与投影、改图、标注和预览均走代码。只读原图，保留原始文件的哈希，在独立目录处理工作副本。普通请求不探测桌面 CAD、不连接活动会话、不执行绘图脚本。
+
+- **SOLIDWORKS 零件、工作树、特征树与 .SLDPRT** 按[零件建模指引](references/solidworks-mcp.md)从用户尺寸编写或修改 `.swmodel.json`，用 `cad-skill solidworks` 在新目录重建。交付可编辑工程，说明哪些尺寸尚未确认。用户要求原生 SOLIDWORKS 建模或 SLDPRT 时，Windows 整合包可加 `--native` 连接已打开的 SOLIDWORKS 并新建零件。只有原生回读状态为 `verified` 时才能交付为已验证的 SLDPRT。无桌面环境时保留工作树和已生成的交换文件，说明未完成的原生验证。
 
 - DWG 默认用 LibreDWG 读写。缺少所需转换工具时，输入端请用户提供 DXF，输出端交付已有 DXF 并注明 DWG 未生成或未验证。不要自动切换到桌面 CAD。
 - 正式交付显式选择 `--tier delivery --driver opensource`。分别报告代码检查、开源回读和商业 CAD 实测结果。只有用户需要时，才用指定 CAD 验收独立的成品副本，记录软件版本、文件哈希和实测项。发现问题后回到代码或图纸参数修正，重新生成并复验。
@@ -77,7 +85,7 @@ Start from the user's source and requested deliverable. Read only the [disciplin
 | **GB/T Mechanical Sheet, Layer, 2:1 Lineweight & Title Block Rules** (机械国标图幅留边、2:1 粗细线宽、图层颜色、180×56 标题栏、院标 `.cad-pack`) | [cad-gb-standard](companion-skills/cad-gb-standard/SKILL.md) | [Review & Environment](references/review-and-environment.md) |
 | **CAD Fonts, SHX BigFont, Symbols & Garbled-Text Fix** (SHX 大字体 `gbenor/gbcbig`、中文乱码/问号排查、`%%c` 与 `⌀/Φ/Ø` 符号区分、字体授权边界) | [cad-font-annotation](companion-skills/cad-font-annotation/SKILL.md) | [Font Schema](references/font-verification-schema.md) · [Local CAD Drivers](references/local-cad-environment.md) |
 | **Surgical Revision, Checkpoints, P&ID Netlist Audit & Tiered Acceptance** (存量图纸框选扩孔倒角、`modify_where` 批改、红线 PDF 销项、P&ID 工艺管网拓扑审查 `verify_pid_netlist`、快照回滚与 DWG/PDF 验收) | [cad-revision-and-acceptance](companion-skills/cad-revision-and-acceptance/SKILL.md) | [Revision Tools](references/revision-tools.md) · [Tiered Acceptance & P&ID](references/unified-acceptance-and-delivery.md) |
-| **3D Modeling & Projection** (零件、装配、三维转二维) | Use `generate-3d` and `project-3d`. [CATPart, CATProduct and STEP](references/catia-v5-and-step.md) · [SolidWorks 旧接口兼容记录](references/solidworks-mcp.md) | [Command Examples](references/command-examples.md) |
+| **3D Modeling & Projection** (零件、装配、三维转二维) | Use `generate-3d` and `project-3d`. [CATPart, CATProduct and STEP](references/catia-v5-and-step.md) · [SOLIDWORKS 零件与工作树](references/solidworks-mcp.md) | [Command Examples](references/command-examples.md) |
 | **Civil Bridge & Road Pavement** (公路 T 梁/小箱梁、先简支后连续多跨包络、弯斜桥放样、E1/E2 抗震、22/18 张 A3 图册、Word 论文、路面断面) | [cad-civil-bridge-road](companion-skills/cad-civil-bridge-road/SKILL.md) | [Bridge Suite](references/civil-bridge-engineering.md) · [Pavement CAD](references/pavement-structure-cad.md) |
 | **HVAC Heating (`GB/T 50114`) & Tianzheng Proxy Reconstruction** (天正建筑 `PROXYGRAPHICS=0` `ACAD_PROXY_ENTITY` 墙柱门窗动态无损重构、多层/高层热水供暖平面/正面斜二测轴测图/材料表及分层审查) | [cad-hvac-heating](companion-skills/cad-hvac-heating/SKILL.md) | [HVAC & Tianzheng CAD](references/hvac-heating-cad.md) · [MCP Guide](references/mcp-server-guide.md) |
 | **Electrical Substation Primary SLD, Short-Circuit & Secondary Control** (单母/分段/双母/内桥/外桥/3/2 主接线、`IEC 60909` 短路动热稳定、直流防跳二次原理图+端子排) | [cad-electrical-sld](companion-skills/cad-electrical-sld/SKILL.md) | [Electrical Main SLD](references/electrical-main-sld.md) |

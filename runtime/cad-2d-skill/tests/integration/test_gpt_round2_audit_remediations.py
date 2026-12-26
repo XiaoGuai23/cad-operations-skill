@@ -60,7 +60,7 @@ def test_p1_dwg_export_blocks_r2010_empty_3dsolid_and_allows_r2013_r2018_solids(
     assert "vertices=8" in acis_issues[0].message
 
     # Live LibreDWG verification when converter is installed on this host
-    conv_status = probe_dwg_converter_status()
+    conv_status = probe_dwg_converter_status(libredwg_only=True)
     if conv_status.get("ready") and conv_status.get("active_driver") == "libredwg":
         res_10 = convert_dxf_to_dwg_verified(src_r2010, tmp_path / "out_r2010")
         assert res_10["status"] == "failed"

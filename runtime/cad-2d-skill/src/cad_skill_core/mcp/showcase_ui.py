@@ -887,7 +887,8 @@ _SHOWCASE_HTML_TEMPLATE = r"""<!DOCTYPE html>
               <div class="feat-icon" style="color:var(--mech);">🧊</div>
               <div>
                 <h4 data-zh="三维建模与 3D→2D 投影联动" data-en="3D Watertight Modeling &amp; 2D Projection">三维建模与 3D→2D 投影联动</h4>
-                <p data-zh="按参数输出水密流形 .step（AP214）、.stl、.glb 并联动正交投影二维三视图；本机安装 SolidWorks 时支持原生重建保存。" data-en="Export watertight manifold .step (AP214), .stl, and .glb solids paired with projected 2D views; rebuild native SLDPRT/SLDASM via local SolidWorks.">按参数输出水密流形 .step（AP214）、.stl、.glb 并联动正交投影二维三视图；本机安装 SolidWorks 时支持原生重建保存。</p>
+                <p data-zh="导出 STEP、STL 和 GLB。Windows 整合包还可连接已打开的 SOLIDWORKS，按工作树创建原生零件。" data-en="Export STEP, STL and GLB. The Windows bundle can also create parts in a running SOLIDWORKS session.">导出 STEP、STL 和 GLB。Windows 整合包还可连接已打开的 SOLIDWORKS，按工作树创建原生零件。</p>
+                <a class="doc-link" href="/solidworks" data-zh="打开 SOLIDWORKS 工作树 →" data-en="Open the SOLIDWORKS feature tree →">打开 SOLIDWORKS 工作树 →</a>
               </div>
             </div>
             <div class="feat-card">

@@ -110,7 +110,7 @@ def test_pending_delivery_and_unconfigured_cli(tmp_path, capsys):
 
 
 def test_real_dwg_conversion_detects_degraded_delivery(tmp_path, monkeypatch):
-    if not probe_dwg_converter_status()["ready"]:
+    if not probe_dwg_converter_status(libredwg_only=True)["ready"]:
         pytest.skip("DWG writer and reader are required")
     from cad_skill_core.inspection import unified_acceptance as ua
     source, bad = tmp_path / "source.dxf", tmp_path / "bad.dxf"
@@ -151,7 +151,7 @@ def test_dxf_disguised_as_dwg_fails_before_readback(tmp_path):
 
 
 def test_cli_checks_existing_dwg_without_source_dxf(tmp_path, capsys):
-    if not probe_dwg_converter_status()["ready"]:
+    if not probe_dwg_converter_status(libredwg_only=True)["ready"]:
         pytest.skip("DWG writer and reader are required")
     path = tmp_path / "plate.dxf"
     _drawing(path)

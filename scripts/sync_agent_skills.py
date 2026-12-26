@@ -65,7 +65,7 @@ def _read_runtime_version(repo_root: Path = REPO_ROOT) -> str:
                 for target in node.targets:
                     if isinstance(target, ast.Name) and target.id == "__version__" and isinstance(node.value, ast.Constant):
                         return str(node.value.value)
-    return "2.16.1"
+    return "2.17.0"
 
 
 def _win_long_path(p: Path, *, tree: bool = False) -> Path:

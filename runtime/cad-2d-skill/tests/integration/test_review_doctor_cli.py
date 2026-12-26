@@ -42,3 +42,42 @@ def test_doctor_skip_native_is_explicit_and_does_not_write_cache(tmp_path, capsy
     assert result['native_discovery']['status'] == 'not_requested'
     assert result['native_export_tested'] is False
     assert not cache.exists()
+
+
+def test_routine_doctor_never_probes_or_replays_native_errors(tmp_path, monkeypatch, capsys):
+    from cad_skill_core import environment
+    calls = []
+    monkeypatch.setattr(environment, "_candidate_files", lambda p: calls.append("scan") or [])
+    monkeypatch.setattr(environment, "_probe_native", lambda p: calls.append("probe") or {
+        "status": "blocked", "code": "untrusted-executable", "reason": "test signature failure"
+    })
+    monkeypatch.setenv("CAD_INSTALL_ROOT", str(tmp_path))
+    cache = tmp_path / "native.json"
+    # A previous, explicit desktop check must not leak into offline reports.
+    environment.check_environment(cache=cache, skip_native=False)
+    before = cache.read_bytes()
+    calls.clear()
+    for flags in ([], ["--refresh"], ["--skip-native"], ["--refresh", "--skip-native"]):
+        assert main(["doctor", "--cache", str(cache), "--json", *flags]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["native_discovery"]["status"] == "not_requested"
+        assert result["cad_drivers"]["status"] == "not_requested"
+        assert not result["native_export_tested"] and not result["cache_reused"]
+        assert "test signature failure" not in str(result)
+    assert environment.check_environment()["native_discovery"]["status"] == "not_requested"
+    assert calls == [] and cache.read_bytes() == before
+
+
+def test_explicit_native_doctor_reports_the_real_failure(tmp_path, monkeypatch, capsys):
+    from cad_skill_core import environment
+    calls = []
+    monkeypatch.setattr(environment, "_candidate_files", lambda p: [])
+    monkeypatch.setattr(environment, "_probe_native", lambda p: calls.append(p) or {
+        "status": "blocked", "code": "untrusted-executable", "reason": "test signature failure"
+    })
+    for flags in (["--native"], ["--autocad-path", str(tmp_path)]):
+        assert main(["doctor", "--json", "--refresh", *flags]) == 1
+        native = json.loads(capsys.readouterr().out)["native_discovery"]
+        assert native["status"] == "blocked"
+        assert native["reason"] == "test signature failure"
+    assert calls == [None, tmp_path.resolve()]

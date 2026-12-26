@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from copy import deepcopy
+import errno
 import hashlib
 import json
 import os
@@ -552,6 +553,10 @@ def apply_revision(source: Path, plan: dict | Path, output_dir: Path, *, dry_run
                 raise RevisionError('output appeared during revision; refusing to overwrite')
             try:
                 os.rename(publish, output)
-            except FileExistsError as exc:
+            except OSError as exc:
+                # Linux can report ENOTEMPTY when a peer commits between the
+                # existence check and rename. Preserve unrelated I/O failures.
+                if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) and not os.path.lexists(output):
+                    raise
                 raise RevisionError('output appeared during revision; refusing to overwrite') from exc
         return report

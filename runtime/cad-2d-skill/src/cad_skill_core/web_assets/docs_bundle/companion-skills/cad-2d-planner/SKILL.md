@@ -3,7 +3,7 @@ name: cad-2d-planner
 description: Use when project briefs, legacy `.doc` / `.docx` specifications (including OMML equations), PDFs, CSV/TSV tables, or sample drawings must be turned into a validated 2D mechanical drawing plan or DrawingSpec, or when solving GB/T 1800 hole-shaft tolerance fits, 1D tolerance stack-ups, and DFM manufacturability audits before drafting (机械制图前期规划与公差工艺校核：项目书/DOC与DOCX公式表格解析、尺寸三分类预检、缺失配合尺寸追问、GB/T 1800 孔轴公差配合查表、一维尺寸链极值/均方根校核与阶梯轴退刀槽/盲孔 DFM 审查). Do not use for 3D solid modeling, direct DXF entity editing, or civil/HVAC/electrical/WWTP domain drafting.
 ---
 
-# CAD 2D Planner (`v2.16.1`)
+# CAD 2D Planner (`v2.17.0`)
 
 **正式出图前询问时间。** 每次新发起的 DWG / DXF 出图或正式修订，先在聊天里合并询问本次图纸的创建时间与累计绘制时长，等用户回答后再出图。两项可分别指定或选自动，未说明时区按本机时间。只问本次尚未说明的项，不沿用上次的值。多图可一次分图询问。同一任务的试绘、检查、重试和预览不重复问。
 

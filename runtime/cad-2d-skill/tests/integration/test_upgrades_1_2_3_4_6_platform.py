@@ -414,7 +414,8 @@ def test_upgrade_4_modular_studio_assets_60k_spatial_index_osnap_and_http_grip_e
     node_bin = shutil.which("node")
     if node_bin:
         assets_dir = RUNTIME_ROOT / "src/cad_skill_core/web_assets/assets/studio"
-        bench_js = tmp_path / "bench_60k_spatial_osnap.js"
+        # Use CommonJS explicitly, including when a parent workspace uses ES modules.
+        bench_js = tmp_path / "bench_60k_spatial_osnap.cjs"
         bench_js.write_text(
             f"""
             const assert = require('assert');
@@ -464,7 +465,8 @@ def test_upgrade_4_modular_studio_assets_60k_spatial_index_osnap_and_http_grip_e
             """,
             encoding="utf-8",
         )
-        proc = subprocess.run([node_bin, str(bench_js)], capture_output=True, text=True, check=True)
+        proc = subprocess.run([node_bin, str(bench_js)], capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 0, proc.stderr or proc.stdout
         metrics = json.loads(proc.stdout.strip())
         assert metrics["total"] == 59999 and metrics["visible"] < 2500
 

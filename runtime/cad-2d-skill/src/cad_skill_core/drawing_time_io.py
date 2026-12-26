@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
@@ -11,12 +11,13 @@ import shutil
 import subprocess
 import tempfile
 
-from .drawing_time import DrawingTime, date_from_cad, format_duration
+from .drawing_time import DrawingTime, cad_date, date_from_cad, format_duration
 
 _FIELD = re.compile(
-    rb"(?m)^ *9\r?\n(\$TDCREATE|\$TDUCREATE|\$TDINDWG)\r?\n *40\r?\n"
+    rb"(?m)^ *9\r?\n(\$TDU?CREATE|\$TDU?UPDATE|\$TDINDWG)\r?\n *40\r?\n"
     rb" *([+\-0-9.eE]+) *(?=\r?$)"
 )
+_UTC_MARKERS = {"$TDUCREATE": "CREATED_BY_EZDXF", "$TDUUPDATE": "WRITTEN_BY_EZDXF"}
 
 
 def _header(stream):
@@ -38,10 +39,13 @@ def _header(stream):
     return data, fields
 
 
-def _read_dxf(path: Path) -> DrawingTime:
-    with path.open("rb") as stream:
-        _, fields = _header(stream)
-    h = {k: float(v[2]) for k, v in fields.items()}
+def _matching_zone(wall: datetime, utc: datetime) -> bool:
+    # The author's zone need not be the reader's zone.
+    offset = wall - utc.replace(tzinfo=None)
+    return abs(offset) <= timedelta(hours=14) and not offset % timedelta(minutes=1)
+
+
+def _decode_dxf(h: dict[str, float]) -> DrawingTime:
     if "$TDUCREATE" in h and h["$TDUCREATE"] > 0:
         utc = date_from_cad(h["$TDUCREATE"]).replace(tzinfo=timezone.utc)
     elif h.get("$TDCREATE", 0) > 0:
@@ -49,14 +53,64 @@ def _read_dxf(path: Path) -> DrawingTime:
     else:
         utc = None
     if h.get("$TDCREATE", 0) > 0 and h.get("$TDUCREATE", 0) > 0:
-        # TDCREATE belongs to the authoring machine. Its zone need not be
-        # the reader's zone. Prefer the absolute UTC record across machines.
         wall = date_from_cad(h["$TDCREATE"])
-        offset = wall - utc.replace(tzinfo=None)
-        if abs(offset) > timedelta(hours=14) or offset % timedelta(minutes=1):
+        if not _matching_zone(wall, utc):
             raise ValueError("DXF 的本地时间与 UTC 记录不一致，请检查文件时区。")
     seconds = round(h["$TDINDWG"] * 86400) if "$TDINDWG" in h else None
     return DrawingTime(utc, seconds)
+
+
+def _read_dxf(path: Path) -> DrawingTime:
+    with path.open("rb") as stream:
+        _, fields = _header(stream)
+    return _decode_dxf({k: float(v[2]) for k, v in fields.items()})
+
+
+def _recover_template_dates(source: Path, h: dict[str, float]) -> dict[str, tuple[float, str]]:
+    """Recover only a demonstrably stale ezdxf template pair from author metadata."""
+    if not all(h.get(k, 0) > 0 for k in ("$TDCREATE", "$TDUPDATE", *_UTC_MARKERS)):
+        return {}
+    if _matching_zone(date_from_cad(h["$TDCREATE"]), date_from_cad(h["$TDUCREATE"])):
+        return {}
+    from ezdxf import DXFError
+    from ezdxf.sections.headervars import HEADER_VAR_MAP
+    from .dxf_safety import read_dxf_private
+
+    if any(h[key] != HEADER_VAR_MAP[key].default for key in _UTC_MARKERS):
+        return {}
+    # ezdxf resets TDCREATE on load. Use the original header for both local
+    # wall times and the embedded, offset-aware markers for the UTC instants.
+    stamps = {}
+    walls = {}
+    try:
+        meta = read_dxf_private(source).ezdxf_metadata()
+        for key, marker in _UTC_MARKERS.items():
+            stamp = datetime.fromisoformat(meta.get(marker, "").partition(" @ ")[2])
+            if stamp.tzinfo is None:
+                return {}
+            stamps[key] = stamp.astimezone(timezone.utc).replace(tzinfo=None, microsecond=0)
+            walls[key] = date_from_cad(h[key.replace("TDU", "TD")])
+    except (DXFError, ValueError, OverflowError):
+        return {}
+    if stamps["$TDUUPDATE"] < stamps["$TDUCREATE"] or walls["$TDUUPDATE"] < walls["$TDUCREATE"]:
+        return {}
+    # The authoring library samples the header and metadata clocks separately.
+    # Permit a one-second tick only when the other pair proves the exact zone.
+    exact = [k for k in stamps if _matching_zone(walls[k], stamps[k])]
+    if not exact:
+        return {}
+    reference = exact[0]
+    offset = walls[reference] - stamps[reference]
+    recovered = {}
+    for key, stamp in stamps.items():
+        aligned = walls[key] - offset
+        if abs(aligned - stamp) > timedelta(seconds=1):
+            return {}
+        evidence = _UTC_MARKERS[key]
+        if aligned != stamp:
+            evidence = f"{key.replace('TDU', 'TD')} + timezone from {_UTC_MARKERS[reference]}"
+        recovered[key] = (cad_date(aligned), evidence)
+    return recovered
 
 
 def _read_dwg(path: Path) -> DrawingTime:
@@ -115,10 +169,19 @@ def read_times(path: Path) -> DrawingTime:
 
 
 def prepare_dxf(source: Path, target: Path, choice: DrawingTime,
-                measured_dwg: Path | None = None) -> DrawingTime:
+                measured_dwg: Path | None = None, *, auto_time: bool = False) -> DrawingTime:
+    expected, _ = prepare_checked_dxf(source, target, choice, measured_dwg, auto_time=auto_time)
+    return expected
+
+
+def prepare_checked_dxf(source: Path, target: Path, choice: DrawingTime,
+                        measured_dwg: Path | None = None, *, auto_time: bool = False
+                        ) -> tuple[DrawingTime, dict]:
     """Use a new file for each pass. Never change the source or overwrite output."""
     if any(p.suffix.lower() != ".dxf" for p in (source, target)):
         raise ValueError("写入时间需要 ASCII DXF 原件和新的 .dxf 输出路径。")
+    if auto_time and choice != DrawingTime():
+        raise ValueError("--auto-time 不能和自定义时间一起使用。")
     if measured_dwg is not None:
         if measured_dwg.suffix.lower() != ".dwg" or choice.duration_seconds is None:
             raise ValueError("校正需要上一轮转换的 DWG 和目标绘制时长。")
@@ -132,19 +195,37 @@ def prepare_dxf(source: Path, target: Path, choice: DrawingTime,
         choice = replace(choice, duration_seconds=adjusted)
     with source.open("rb") as src:
         data, fields = _header(src)
+        original = {k: float(v[2]) for k, v in fields.items()}
+        corrections = _recover_template_dates(source, original) if auto_time else {}
         updates = choice.header_values()
+        updates.update({key: value for key, (value, _) in corrections.items()})
         if "$TDUCREATE" not in fields and b"AC1009" in data[:2048]:
             updates.pop("$TDUCREATE", None)
         for name, value in updates.items():
             if name not in fields:
                 raise ValueError(f"DXF 头部缺少字段 {name}")
+        candidate = _decode_dxf(original | updates)
+        if corrections:
+            choice = candidate
         for name in sorted(updates, key=lambda k: fields[k].start(2), reverse=True):
             a, b = fields[name].span(2)
             data = data[:a] + f"{updates[name]:.14f}".encode("ascii") + data[b:]
-        with target.open("xb") as dst:
-            dst.write(data)
-            shutil.copyfileobj(src, dst)
-    return choice
+        # Only clean up after exclusive creation succeeds. Never unlink an
+        # existing target (including the source itself) on FileExistsError.
+        dst = target.open("xb")
+        try:
+            with dst:
+                dst.write(data)
+                shutil.copyfileobj(src, dst)
+            report = check_times(target, choice)
+            if report["mismatch"]:
+                raise ValueError("新 DXF 的时间与目标值不一致。")
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+    if corrections:
+        report["time_corrections"] = {key: evidence for key, (_, evidence) in corrections.items()}
+    return choice, report
 
 
 def check_times(path: Path, requested: DrawingTime) -> dict:

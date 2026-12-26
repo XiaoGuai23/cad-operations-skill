@@ -7,8 +7,8 @@
 日常建模、投影、改图和预览都在文件上完成。工作台启动时不探测桌面 CAD。DWG 导入、导出和开源回读使用 LibreDWG，缺少相应工具时可继续使用 DXF。仅在用户要求验收时，用指定 CAD 检查单独的成品副本。下文的实时会话和重画接口为旧客户端保留。
 
 > **组件版本与兼容边界说明**
-> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.16.1`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
-> - **MCP 服务端版本** `serverInfo.version` 与运行时一致，本版为 `2.16.1`。`/mcp` 使用 JSON-RPC 2.0，提供 42 项工具，可通过 `--domain` 按专业裁剪。初始化默认协商 MCP `2025-06-18`，也支持 `2025-03-26` 和 `2024-11-05`。
+> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.17.0`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
+> - **MCP 服务端版本** `serverInfo.version` 与运行时一致，本版为 `2.17.0`。`/mcp` 使用 JSON-RPC 2.0，提供 42 项工具，可通过 `--domain` 按专业裁剪。初始化默认协商 MCP `2025-06-18`，也支持 `2025-03-26` 和 `2024-11-05`。
 
 ---
 
@@ -22,17 +22,17 @@
 {
   "mcpServers": {
     "cad-operations-skill": {
-      "command": "D:\\Python312\\python.exe",
+      "command": "C:\\Projects\\cad-operations-skill\\.venv\\Scripts\\python.exe",
       "args": [
         "-B",
         "-m",
         "cad_skill_core.cli",
         "mcp-stdio",
         "--workspace",
-        "D:\\CAD-Workspace\\cad-operations-skill\\output\\mcp_workspace"
+        "C:\\Projects\\cad-operations-skill\\output\\mcp_workspace"
       ],
       "env": {
-        "PYTHONPATH": "D:\\CAD-Workspace\\cad-operations-skill\\runtime\\cad-2d-skill\\src"
+        "PYTHONPATH": "C:\\Projects\\cad-operations-skill\\runtime\\cad-2d-skill\\src"
       }
     }
   }
@@ -46,8 +46,8 @@
 启动命令：
 
 ```powershell
-$env:PYTHONPATH="D:\CAD-Workspace\cad-operations-skill\runtime\cad-2d-skill\src"
-D:\Python312\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --port 8765
+$env:PYTHONPATH="C:\Projects\cad-operations-skill\runtime\cad-2d-skill\src"
+C:\Projects\cad-operations-skill\.venv\Scripts\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --port 8765
 ```
 
 ### 核心 HTTP 端点

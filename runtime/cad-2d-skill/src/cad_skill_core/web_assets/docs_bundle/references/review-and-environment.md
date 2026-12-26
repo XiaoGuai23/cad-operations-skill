@@ -6,7 +6,10 @@
 
 ```text
 python -m cad_skill_core doctor --skip-native --json
+cad-skill setup-dwg --check-only --json
 ```
+
+日常优化时，CLI、Python 和 MCP 的默认自检均不探测桌面 CAD，也不使用历史原生失败缓存。单独使用 `--refresh` 不会开启原生检查。原生诊断指定 `--native` 或 `--autocad-path`，Python 和 MCP 显式传 `skip_native=False`。普通检查不运行 `drivers`、`live-session` 和 `native_regression`。旧报告仅反映历史检查结果。
 
 分别报告 DXF 编辑、局部检查与渲染、DWG/PDF 文件核验及原生夹点实测。跳过探测时记录“未探测”，不能据此推断已安装或缺失。DWG 默认用 LibreDWG 读写。缺少工具时，输入端请提供 DXF，输出端保留可用 DXF 并注明 DWG 未生成或未验证。不要为完成格式转换接管活动会话。
 
@@ -19,11 +22,11 @@ python -m cad_skill_core doctor --skip-native --json
 开源回读和 PDF 比对通过只能说明对应文件检查通过。商业 CAD 未实测的项目保持未验证。只有用户需要排查原生验收环境时才执行以下预检。此命令不启动 AutoCAD，无法证明许可证、打印机或交互行为可用。
 
 ```text
-python -m cad_skill_core doctor --cache output/cad-environment.json --json
+python -m cad_skill_core doctor --native --cache output/cad-environment.json --json
 ```
 
 原生发现失败会保存原因；程序文件、配置或配套资源改变后重新检查。同一指纹下
-24 小时内复用失败证据，避免反复尝试。修复证书、安装或环境后可用 `--refresh`
+24 小时内复用失败证据，避免反复尝试。修复证书、安装或环境后可用 `doctor --native --refresh`
 强制重查。成功发现不免除每次原生启动前的现有签名/身份检查。
 `--autocad-path PATH` 指定安装；`--skip-native` 显式跳过原生发现，不能据此称环境通过。
 该后端当前验证 AutoCAD 2023；其他版本应走已核实可用的对应路径，不能猜兼容。

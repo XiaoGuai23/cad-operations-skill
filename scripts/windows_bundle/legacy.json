@@ -1,0 +1,86 @@
+{
+  "cad-2d-geometry/SKILL.md": [
+    "0236c70c8c6a434f60785233adcf408a6ddb913b38c9fc13ab6fccd135d794e2",
+    "337ad88b5fd6a14eea780d897c2662bff667971ddbf209ad01e27b023a762bd1",
+    "5e1f39b6731292c5ac83b558c00f1ac02062d59fa44f3e2ae6b816c78cb89a44"
+  ],
+  "cad-2d-planner/SKILL.md": [
+    "0cd0f0a87b50cb4338e1c5f5303071fb5e3c98f2eff2f22fdd8b25bf1cb4ac06",
+    "2c635bcf38a1ba727e16305d3c51302f1f6b0e2fd7253892a655965d5b8f034b",
+    "1a9a2ebfdaa362f09b07b34155e903fb61e656af5a3d793ecf1a1c3adb119eaf"
+  ],
+  "cad-civil-bridge-road/SKILL.md": [
+    "2e7a9bf2feea509a336fbb2a91bcc021cec4f5f7d7449b7499d89e5f17e6e278",
+    "9a8c37456bdd9ef2d45dbfb6284d0f4e118d69ee8ed8a3d6736c012f0a4557fc",
+    "06de8212153c1489a4b5993cedb2cceef961ae253636b97a3a7ec8363953ba4c"
+  ],
+  "cad-electrical-sld/SKILL.md": [
+    "4fb438d8a8d2ca89829fa6109649b80c9d7bd1a1c1ad3374855deab166163969",
+    "dfce58acf10ecc828ad50833b4292871bc6dad06867b5db2a761317d79ebafc0",
+    "4297b4fc3b67c9bf86c16ad843804e7d8c214d5f5f547c7f155a8b1fb2bd45f1"
+  ],
+  "cad-environmental-water/SKILL.md": [
+    "0c78246313975220b154539916af3b5347f5b0649e5672e1529f4513702d9b47",
+    "be8d37ebe4d279c9fd00a58a83cef302b244bd6240a8c63c8b486991c8a9d5b1",
+    "213a768a47c5c9cd25bf43a3ab69758835c539101b6ce756b3992581375007af"
+  ],
+  "cad-font-annotation/SKILL.md": [
+    "67c25de37810c8705742587d0ada77864ddbe27f9b4f15539688b0b8f4901deb",
+    "bad979ac2f1615ba39724d326f5aebc2137215126525d21ef6e2ecec8985bab1",
+    "217786d7f9aa09c48d094501d0daa0474ffa4fdc10b7460b855d02ece6c69e79"
+  ],
+  "cad-gb-standard/SKILL.md": [
+    "838514f57b7fd3d801e15a8046114db98508c6643d260a6dd5138778044ebfe9",
+    "cfe21bf1ff07c2fe35076252d71a55114012c24122d46e0eeecdb2e99d66c2f4",
+    "11be8afe746ac6293e932f172f233f2738de8dc54fa1012d3dc2fa9b4d4d8cc7"
+  ],
+  "cad-hvac-heating/SKILL.md": [
+    "5b0654170b90c775da8bd94a975aecfab07c7f11964657cbdca314fb3b551fbe",
+    "f41e04cc86d4b8720ee2d09fd67b63e199905c7ce5fdcd91725ebf4972fd9f1a",
+    "4241dd071894cfab27671816aa7b0df61a90d441c60f18bd535edea6e38bc138"
+  ],
+  "cad-operations/SKILL.md": [
+    "8a0d366afdc82ba366832158435b06efe83489eee0a652abdf34ac36a1c7d8e8",
+    "bed655a91082e146e34c8001e4ba10565fba86b8ae078859e09ae685d25cedec",
+    "f1649c2755709ffb964fb6ab8551c57a0a9d6963fb90d07b38fb78318c09c007",
+    "34159c92e1176522a14450b9223e3cfefd0a0def7636741b771cdc31c6eeeea2"
+  ],
+  "cad-operations/references/circular-and-dimension-link.md": [
+    "068dc0a876895fb90986649c7caefa7da7991b06b9678d9802bd2a10f94131f6",
+    "c47f4e11d1658aa831ddeb926a6ed088209a84aea0f5fdc4a839255da523779f"
+  ],
+  "cad-operations/references/local-drawing.md": [
+    "586f084e382469747b5f63ada624b9895472e89c992bc46ecceef31252b5587b",
+    "40169999e688282d3338b46d077ba3f452f67fb8d7df9beba4171e6873ef277a"
+  ],
+  "cad-operations/references/review-and-environment.md": [
+    "08fd769e27fc01031eb00521244f673fd117cfc56a3485daf46464156f1112f2",
+    "1b9b8e4451f3b3066b05e84a97c09163c0547742101e1b7ad587d10b3961e5fd"
+  ],
+  "cad-operations/scripts": [
+    "directory"
+  ],
+  "cad-operations/scripts/_libredwg_bylayer.py": [
+    "ced739db70251dd5cb08de60de41887cfc6c7f5fc9cc8b50a1d2830d11d8247f"
+  ],
+  "cad-operations/scripts/cad_cn.py": [
+    "318d476a34f9d27bfbe481356e3641fc87e2c409c83321eb079ed35ab3eb87c2"
+  ],
+  "cad-revision-and-acceptance/SKILL.md": [
+    "2f78f5f23097e618f290d8fa43dcfac5ec9ba79151b1f963a9cf31f834cdbb12",
+    "ebf96fe921ac5572d7d887602d34156c1c19b44569f373671b1a2ee03fad559a",
+    "780b51a3c980c33ae89b38a568bab7a7ed7cc31979f6ae5b4c96153f04f2b756"
+  ],
+  "cad-operations/skill-version.json": [
+    "0a9e33baa6a0e18b5619dacbc73eabb44589503feb3b907c3b8d3f67082fa1c5",
+    "e9a8728f5a86f0e3221e453491e24667a05f4a8fd34ca2b97f4a4d629198f8cd"
+  ],
+  "cad-operations/references/mcp-server-guide.md": [
+    "87ec0d5d23618ee24a16ec6fbd86144253e82eddde60766bc6a6479bfc5a2605",
+    "7d382ed51271faf37a13bc581b9651dcb7a814278d7221dba0ff53b6efcdd87a"
+  ],
+  "cad-operations/references/solidworks-mcp.md": [
+    "b67a29c7ce90d7dfa72f85cc387b1814ebd4d39cf53bf34adc2a7cf56d14c44b",
+    "3715c0789978a22333e7c64678f757397fbe6cdc80413470f7165f2284f0b3a2"
+  ]
+}

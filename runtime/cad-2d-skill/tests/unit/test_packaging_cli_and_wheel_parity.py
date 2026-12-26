@@ -179,6 +179,10 @@ def test_dual_pyproject_requirements_gitignore_and_built_wheel_contents(tmp_path
     sub_toml = tomllib.loads((RUNTIME_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     assert root_toml["project"]["version"] == sub_toml["project"]["version"] == cad_skill_core.__version__
+    assert root_toml["project"]["scripts"] == sub_toml["project"]["scripts"] == {
+        "cad-skill": "cad_skill_core.cli:main",
+        "cad-cn": "cad_skill_core.cad_cn:main",
+    }
     assert root_toml["project"]["dependencies"] == sub_toml["project"]["dependencies"]
     assert root_toml["project"]["optional-dependencies"] == sub_toml["project"]["optional-dependencies"]
     for extra_key in ("step-hlr", "brep", "pdf-diff", "windows-com", "dev"):
@@ -219,6 +223,15 @@ def test_dual_pyproject_requirements_gitignore_and_built_wheel_contents(tmp_path
         names = set(zf.namelist())
     assert not any("__pycache__/" in name or name.endswith((".pyc", ".pyo")) for name in names)
     assert "cad_skill_core/environmental/workflows.py" in names
+    for module in (
+        "cad_cn.py", "drawing_time.py", "drawing_time_io.py",
+        "cad_drivers/_libredwg_bylayer.py", "cad_drivers/bylayer.py",
+        "inspection/sheet_integrity.py", "inspection/sheet_references.py",
+        "modeling3d/sw_features.py", "modeling3d/sw_convert.py", "modeling3d/sw_delivery.py",
+        "mcp/sw_studio.py", "web_assets/docs_bundle/references/local-drawing.md",
+    ):
+        assert f"cad_skill_core/{module}" in names
+    assert any(n.startswith("cad_skill_core/web_assets/assets/solidworks/") and n.endswith(".js") for n in names)
     assert "cad_skill_core/web_assets/docs_bundle/examples/wwtp_yard_spec.json" in names
     assert "cad_skill_core/web_assets/docs_bundle/references/catia-v5-and-step.md" in names
     for module in ("catia_part_probe", "catia_input", "catia_surface", "catia_product", "catia_pair",

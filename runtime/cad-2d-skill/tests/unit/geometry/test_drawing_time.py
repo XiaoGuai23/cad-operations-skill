@@ -5,6 +5,7 @@ import io
 import json
 import sys
 import threading
+from types import SimpleNamespace
 
 import ezdxf
 import pytest
@@ -195,6 +196,186 @@ def test_header_only_candidate_and_readback(tmp_path, capsys):
         prepare_dxf(a, b, DrawingTime())
     with pytest.raises(FileExistsError):
         prepare_dxf(a, a, DrawingTime())
+
+
+@pytest.fixture
+def template_dates(tmp_path, monkeypatch):
+    """Raw ezdxf export with a foreign local clock and template UTC values."""
+    path = tmp_path / "template.dxf"
+    doc = ezdxf.new("R2018")
+    doc.modelspace().add_text("leave $TDUCREATE alone")
+    doc.modelspace().add_circle((10, 10), 5)
+    update = doc._update_metadata
+
+    def save_at_known_times():
+        update()
+        local = EXPECTED + timedelta(minutes=345)
+        doc.header["$TDCREATE"] = cad_date(local)
+        doc.header["$TDUPDATE"] = cad_date(local + timedelta(hours=1))
+        doc.header["$TDINDWG"] = 0.25
+        meta = doc.ezdxf_metadata()
+        meta["CREATED_BY_EZDXF"] = "1.4.4 @ 2024-02-28T16:00:01.008000+00:00"
+        meta["WRITTEN_BY_EZDXF"] = "1.4.4 @ 2024-02-28T17:00:01.700000+00:00"
+
+    monkeypatch.setattr(doc, "_update_metadata", save_at_known_times)
+    doc.saveas(path)
+    return path
+
+
+def test_auto_time_repairs_only_confirmed_template_utc_fields(template_dates, tmp_path, capsys):
+    src, out = template_dates, tmp_path / "timed.dxf"
+    original = src.read_bytes()
+    assert cli.main(["drawing-time", str(src), "--out", str(out), "--auto-time", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["time_corrections"] == {
+        "$TDUCREATE": "CREATED_BY_EZDXF", "$TDUUPDATE": "WRITTEN_BY_EZDXF",
+    }
+    assert result["status"] == "ok" and result["mismatch"] == []
+    assert result["created_utc"] == EXPECTED.isoformat()
+    assert read_times(out) == DrawingTime(EXPECTED, 21600)
+    assert src.read_bytes() == original
+    before, after = original.splitlines(keepends=True), out.read_bytes().splitlines(keepends=True)
+    assert len(before) == len(after)
+    changes = {before[i - 2].strip(): float(b) for i, (a, b) in enumerate(zip(before, after)) if a != b}
+    assert changes == {
+        b"$TDUCREATE": cad_date(EXPECTED),
+        b"$TDUUPDATE": cad_date(EXPECTED + timedelta(hours=1)),
+    }
+    second = tmp_path / "verified.dxf"
+    assert cli.main(["drawing-time", str(out), "--out", str(second), "--auto-time", "--json"]) == 0
+    assert not json.loads(capsys.readouterr().out).get("time_corrections")
+    assert second.read_bytes() == out.read_bytes()
+
+
+def test_template_one_second_tick_uses_the_other_verified_clock(template_dates, tmp_path, capsys):
+    raw = template_dates.read_bytes().replace(b"16:00:01.008000", b"16:00:00.800000")
+    template_dates.write_bytes(raw)
+    out = tmp_path / "timed.dxf"
+    assert cli.main(["drawing-time", str(template_dates), "--out", str(out), "--auto-time", "--json"]) == 0
+    evidence = json.loads(capsys.readouterr().out)["time_corrections"]["$TDUCREATE"]
+    assert "$TDCREATE" in evidence and "WRITTEN_BY_EZDXF" in evidence
+    assert read_times(out) == DrawingTime(EXPECTED, 21600)
+    assert template_dates.read_bytes() == raw
+
+
+@pytest.mark.parametrize("options", [[], ["--auto-time"], ["--out"], ["--drawing-duration", "1h", "--out"]])
+def test_stale_dates_need_explicit_auto_time_and_a_new_copy(template_dates, tmp_path, capsys, options):
+    out = tmp_path / "failed.dxf"
+    original = template_dates.read_bytes()
+    args = [*options, str(out)] if "--out" in options else options
+    assert cli.main(["drawing-time", str(template_dates), "--json", *args]) == 2
+    assert "UTC" in json.loads(capsys.readouterr().err)["error"]
+    assert not out.exists() and template_dates.read_bytes() == original
+
+
+@pytest.mark.parametrize("old,new", [
+    (b"2024-02-28T16:00:01", b"2024-02-28T16:00:03"),
+    (b"2024-02-28T16:00:01", b"2024-02-28T16:01:01"),
+    (b"WRITTEN_BY_EZDXF", b"MISSING_BY_EZDXF"),
+    (b"2458532.153996898", b"2458534.153996898"),
+])
+def test_auto_time_refuses_unconfirmed_dates(template_dates, tmp_path, capsys, old, new):
+    original = template_dates.read_bytes()
+    assert old in original
+    template_dates.write_bytes(original.replace(old, new))
+    out = tmp_path / "failed.dxf"
+    assert cli.main(["drawing-time", str(template_dates), "--out", str(out), "--auto-time", "--json"]) == 2
+    assert "UTC" in json.loads(capsys.readouterr().err)["error"]
+    assert not out.exists()
+
+
+def test_failed_copy_does_not_leave_a_candidate_or_overwrite_an_existing_file(tmp_path, monkeypatch):
+    src, out = tmp_path / "a.dxf", tmp_path / "b.dxf"
+    save_dxf(ezdxf.new(), src)
+    original = src.read_bytes()
+
+    def fail(*args):
+        raise OSError("write failed")
+
+    monkeypatch.setattr("cad_skill_core.drawing_time_io.shutil.copyfileobj", fail)
+    with pytest.raises(OSError, match="write failed"):
+        prepare_dxf(src, out, DrawingTime())
+    assert not out.exists()
+    out.write_bytes(b"existing")
+    with pytest.raises(FileExistsError):
+        prepare_dxf(src, out, DrawingTime())
+    assert out.read_bytes() == b"existing" and src.read_bytes() == original
+
+
+def test_failed_readback_removes_only_the_new_candidate(tmp_path, monkeypatch):
+    src, out = tmp_path / "a.dxf", tmp_path / "b.dxf"
+    save_dxf(ezdxf.new(), src)
+    original = src.read_bytes()
+
+    def mismatch(path, requested):
+        assert path == out and out.is_file()
+        return {"mismatch": ["created_at"]}
+
+    monkeypatch.setattr("cad_skill_core.drawing_time_io.check_times", mismatch)
+    with pytest.raises(ValueError, match="不一致"):
+        prepare_dxf(src, out, DrawingTime(EXPECTED, 1))
+    assert not out.exists() and src.read_bytes() == original
+
+
+def test_generated_sheet_keeps_author_times_and_respects_custom_values(template_dates, tmp_path, monkeypatch):
+    from cad_skill_core import cad_cn
+
+    monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
+    original = template_dates.read_bytes()
+    args = SimpleNamespace(input=template_dates, out=tmp_path / "sheet", generated=True,
+                           dwg=False, frame=None, minimum=0, require=[])
+    report = cad_cn.run(args)
+    assert not report["errors"]
+    assert report["source_time_corrections"]["$TDUCREATE"] == "CREATED_BY_EZDXF"
+    assert read_times(args.out / "sheet.dxf") == DrawingTime(EXPECTED, 21600)
+    args.out = tmp_path / "custom"
+    with drawing_time(created_at="2023-01-01 11:23:00Z", drawing_duration="7分42秒") as requested:
+        assert not cad_cn.run(args)["errors"]
+    assert read_times(args.out / "sheet.dxf") == requested
+    args.out = tmp_path / "duration"
+    with drawing_time(drawing_duration="25:05:01"):
+        assert not cad_cn.run(args)["errors"]
+    assert read_times(args.out / "sheet.dxf") == DrawingTime(EXPECTED, 90301)
+    assert template_dates.read_bytes() == original
+
+
+def test_unconfirmed_sheet_times_require_review_without_guessing(template_dates, tmp_path, monkeypatch):
+    from cad_skill_core import cad_cn
+
+    monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
+    original = template_dates.read_bytes().replace(b"CREATED_BY_EZDXF", b"MISSING_BY_EZDXF")
+    template_dates.write_bytes(original)
+    args = SimpleNamespace(input=template_dates, out=tmp_path / "sheet", generated=True,
+                           dwg=False, frame=None, minimum=0, require=[])
+    report = cad_cn.run(args)
+    assert report["status"] == "review" and "source_time_corrections" not in report
+    assert any("时间无法核实" in item for item in report["pending"])
+    with pytest.raises(ValueError, match="UTC"):
+        read_times(args.out / "sheet.dxf")
+    assert template_dates.read_bytes() == original
+
+
+def test_writing_dwg_uses_time_checked_copy_but_audit_does_not(template_dates, tmp_path, monkeypatch):
+    from cad_skill_core import cad_cn
+
+    args = SimpleNamespace(input=template_dates, out=None, generated=False,
+                           dwg=False, frame=None, minimum=0, require=[])
+    original = template_dates.read_bytes()
+    assert "source_time_corrections" not in cad_cn.run(args)
+    converted = []
+
+    def inspect_input(source, folder, *, libredwg_only):
+        assert source != template_dates and libredwg_only
+        converted.append(read_times(source))
+        return {"status": "failed", "message_zh": "conversion stopped by test"}
+
+    monkeypatch.setattr(cad_cn, "convert_dxf_to_dwg_verified", inspect_input)
+    args.out, args.dwg = tmp_path / "dwg", True
+    result = cad_cn.run(args)
+    assert result["errors"] == ["conversion stopped by test"]
+    assert converted == [DrawingTime(EXPECTED, 21600)]
+    assert not (args.out / "sheet.dwg").exists()
+    assert template_dates.read_bytes() == original
 
 
 def test_converter_overhead_is_measured_not_assumed(tmp_path, monkeypatch):

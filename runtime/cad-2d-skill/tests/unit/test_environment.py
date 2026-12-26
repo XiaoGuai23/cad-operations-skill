@@ -46,16 +46,16 @@ def test_resource_change_explicit_refresh_and_expiry_invalidate_failure(tmp_path
     calls = []
     monkeypatch.setattr(m, '_probe_native', lambda p: calls.append(p) or {'status': 'blocked', 'code': 'not-installed', 'reason': 'missing'})
     cache = tmp_path / 'environment.json'
-    m.check_environment(cache=cache, package_root=root)
-    m.check_environment(cache=cache, package_root=root, refresh=True)
+    m.check_environment(skip_native=False, cache=cache, package_root=root)
+    m.check_environment(skip_native=False, cache=cache, package_root=root, refresh=True)
     assert len(calls) == 2
     (root / 'knowledge/standards/gb-mechanical.yaml').write_text('changed')
-    m.check_environment(cache=cache, package_root=root)
+    m.check_environment(skip_native=False, cache=cache, package_root=root)
     assert len(calls) == 3
     data = json.loads(cache.read_text())
     data['checked_at'] = 0
     cache.write_text(json.dumps(data))
-    m.check_environment(cache=cache, package_root=root)
+    m.check_environment(skip_native=False, cache=cache, package_root=root)
     assert len(calls) == 4
 
 
@@ -65,8 +65,8 @@ def test_positive_probe_is_not_cached_or_misreported_as_native_verification(tmp_
     monkeypatch.setattr(m, '_probe_native', lambda p: calls.append(p) or {'status': 'available', 'reason': 'discovery only'})
     root = assets(tmp_path)
     cache = tmp_path / 'env.json'
-    a = m.check_environment(cache=cache, package_root=root)
-    b = m.check_environment(cache=cache, package_root=root)
+    a = m.check_environment(skip_native=False, cache=cache, package_root=root)
+    b = m.check_environment(skip_native=False, cache=cache, package_root=root)
     assert len(calls) == 2 and not b['cache_reused']
     assert a['native_export_tested'] is False
 
@@ -86,7 +86,7 @@ def test_unrelated_cache_is_not_overwritten(tmp_path):
     cache.write_text('{"user": "data"}')
     before = cache.read_bytes()
     with pytest.raises(ValueError, match='cache'):
-        m.check_environment(cache=cache, package_root=assets(tmp_path))
+        m.check_environment(skip_native=False, cache=cache, package_root=assets(tmp_path))
     assert cache.read_bytes() == before
 
 
