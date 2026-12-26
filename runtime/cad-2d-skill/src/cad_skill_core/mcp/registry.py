@@ -1682,10 +1682,11 @@ def _handle_generate_mechanical_2d(
     png_path = task_dir / "output" / "drawing.png"
     preview_png = png_path if png_path.is_file() and args.include_image_base64 else None
     active_val_dump = active_spec_obj.validation.model_dump(mode="json")
+    native_failed = bool(rubric_dict and not rubric_dict["native_editability"]["passed"])
     payload = {
         "task_id": task_id,
         "domain": "mechanical_2d",
-        "status": result.status,
+        "status": "failed" if native_failed else result.status,
         "drawing_readiness": active_spec_obj.validation.readiness,
         "preflight_message_zh": active_spec_obj.validation.preflight_message_zh,
         "unconfirmed_mating_params": list(active_spec_obj.validation.unconfirmed_mating_params),
@@ -1700,7 +1701,7 @@ def _handle_generate_mechanical_2d(
     if getattr(result, "enterprise_compliance_report", None) is not None:
         payload["enterprise_compliance_report"] = result.enterprise_compliance_report
     sandbox.write_task_metadata(task_id, payload)
-    return payload, preview_png, (result.status == "failed")
+    return payload, preview_png, (native_failed or result.status == "failed")
 
 
 def _handle_generate_electrical_sld(
@@ -2446,12 +2447,13 @@ def _handle_score_drawing(
         audit_json_path=(audit_candidate if audit_candidate.is_file() else None),
         custom_rubric=args.custom_rubric,
     )
+    native_failed = not report.native_editability["passed"]
     payload: dict[str, Any] = {
-        "status": "scored",
+        "status": "failed" if native_failed else "scored",
         "dxf_path": str(dxf_file),
         **report.to_dict(),
     }
-    is_err = False
+    is_err = native_failed
     if args.include_unified_acceptance:
         scope = _acceptance_scope(sandbox, args, revision_meta)
         man_p = sandbox.resolve_readable_file(args.drawing_set_manifest_path) if args.drawing_set_manifest_path else None
@@ -2501,7 +2503,7 @@ def _handle_score_drawing(
             output_report_path=out_rep_p,
         )
         payload["unified_acceptance"] = acc_rep
-        is_err = acc_rep["status"] == "failed"
+        is_err = native_failed or acc_rep["status"] == "failed"
         task_id = payload.get("acceptance_task_id") or args.task_id
         if not sandbox.read_only and task_id and out_rep_p is not None and out_rep_p.is_file():
             published = _acceptance_artifacts(acc_rep, out_rep_p)

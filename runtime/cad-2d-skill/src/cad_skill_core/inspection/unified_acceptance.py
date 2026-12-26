@@ -70,6 +70,7 @@ from cad_skill_core.revision.common import (
     snapshot_modelspace,
 )
 from cad_skill_core.revision.drawing_set import check_drawing_set, measure_feature
+from cad_skill_core.inspection.native_editability import inspect_native_editability
 from cad_skill_core.inspection.project_editability import load_project_rules, project_editability_check
 from cad_skill_core.inspection.drawing_quality import drawing_quality_check, load_quality_rules
 from cad_skill_core.fonts.dxf_text import decode_dxf_text
@@ -2019,6 +2020,33 @@ def run_unified_acceptance(
             "missing_evidence": [] if hash_ok else ["fresh_reverified_acceptance_record"],
         }
     )
+
+    # Mandatory even in light acceptance: a structurally valid underlay is
+    # not a reconstructed CAD drawing. No source-fidelity claim is made.
+    # Explicit annotation-only quality reviews remain valid: a text or DIMENSION
+    # sample need not contain a physical contour. The score/reconstruction path
+    # still requires native geometry, and all paths reject embedded references.
+    annotation_review = bool(quality and (
+        quality.dimensions is not None or quality.required_title_fields
+        or quality.reject_damaged_text or quality.require_glyph_coverage
+    ))
+    native = inspect_native_editability(doc, require_geometry=not annotation_review)
+    checks.append({
+        "id": "native_editability",
+        "title_zh": "原生 CAD 图元与可编辑性",
+        "category": "geometry_truth",
+        "required_for_tier": True,
+        "applicable": True,
+        "status": "passed" if native["passed"] else "failed",
+        "summary_zh": (
+            ("原生标注专项检查通过；无原生轮廓，不表示已重建图纸。"
+             if not native["native_geometry_count"] else
+             "原生图元检查通过；尚不代表与参考图的几何覆盖率或尺寸精度已验证。")
+            if native["passed"] else "存在非原生参照、未支持对象或缺少原生几何，禁止作为重建图纸交付。"
+        ),
+        "evidence": native,
+        "missing_evidence": [] if native["passed"] else ["native_editable_geometry"],
+    })
 
     # -------------------------------------------------------------------------
     # Check 2: Geometry Structure & Dimension Truth (`geometry_and_dimension_truth`)
