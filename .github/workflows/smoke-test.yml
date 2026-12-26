@@ -55,10 +55,12 @@ jobs:
           import urllib.request
 
           expected = "0e3981ab552231b5a2a870f2b61741903a4bf25c23ef5aeb05fdced1b3c7af4d"
+          # GNU publishes this OTF directly under the version directory.
+          # Only the upstream Unifoundry mirror uses a font-builds subfolder.
           mirrors = [
+              "https://ftp.gnu.org/gnu/unifont/unifont-16.0.04/unifont-16.0.04.otf",
               "https://unifoundry.com/pub/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
-              "https://ftp.gnu.org/gnu/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
-              "https://ftpmirror.gnu.org/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.otf",
+              "https://ftpmirror.gnu.org/unifont/unifont-16.0.04/unifont-16.0.04.otf",
           ]
           tmp_root = Path(os.environ.get("RUNNER_TEMP") or ".")
           font_tmp = tmp_root / "cad-ci-unifont-16.0.04.otf"
@@ -80,7 +82,7 @@ jobs:
                       break
                   except Exception as exc:
                       last_err = exc
-                      print(f"Attempt {attempt} mirror {url} failed: {exc}")
+                      print(f"Attempt {attempt} mirror {url} failed: {exc}", flush=True)
               if downloaded:
                   break
               time.sleep(attempt * 2)
