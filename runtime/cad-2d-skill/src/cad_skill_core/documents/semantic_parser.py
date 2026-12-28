@@ -150,6 +150,23 @@ _PARAM_HEADER_KEYWORDS = (
     "模数",
     "齿数",
     "齿宽",
+    "齿顶圆",
+    "分度圆",
+    "齿根圆",
+    "轴孔",
+    "轮毂",
+    "轮缘内",
+    "腹板厚",
+    "辐板厚",
+    "减重孔",
+    "减轻孔",
+    "首孔角",
+    "tip diameter",
+    "pitch diameter",
+    "root diameter",
+    "hub diameter",
+    "rim inner diameter",
+    "web hole",
     "圆角",
     "倒角",
     "槽长",
@@ -274,7 +291,7 @@ def normalize_colloquial_mechanical_clauses(text: str) -> str:
     )
     # e.g. "板厚12" / "盘厚22" (never split compound prefixes like 底板厚/立板厚/肋板厚!)
     s = re.sub(
-        r"(?<![底立竖肋腹顶侧端翼])(?:板厚|盘厚|片厚)\s*(?:为|是)?\s*(\d+(?:\.\d+)?)",
+        r"(?<![底立竖肋腹辐顶侧端翼])(?:板厚|盘厚|片厚)\s*(?:为|是)?\s*(\d+(?:\.\d+)?)",
         r"厚度 \1",
         s,
     )
@@ -363,7 +380,8 @@ def normalize_fragments_for_semantic_compilation(
             param_hits = sum(
                 1
                 for c in hdr_cols
-                if any(k in c.lower() for k in _PARAM_HEADER_KEYWORDS) and not re.search(r"\d", _UNIT_IN_HEADER_RE.sub("", c))
+                if any(k in c.lower().replace("_", " ") for k in _PARAM_HEADER_KEYWORDS)
+                and not re.search(r"\d", _UNIT_IN_HEADER_RE.sub("", c))
             )
             is_bom_hdr = any(h in " ".join(hdr_cols).lower() for h in ("序号", "零件名称", "数量", "qty", "part name"))
             if not is_bom_hdr and len(hdr_cols) >= 3 and param_hits >= 2:

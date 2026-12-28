@@ -14,6 +14,7 @@ from .cad_drivers._libredwg_plot import _fields, supported
 from .dxf_metadata import _KEYS
 from .dimension_labels import dimension_summary
 from .drawing_effort import drawing_plan
+from .inspection.gear_review import can_deliver, gear_summary, review_gears, verify_gear_readback
 from .dxf_safety import DEFAULT_MAX_INPUT_BYTES, safe_readfile
 from .revision.common import sha256_file
 from .writer_copy import clean_dxf_bytes, restore_dwg_color_input
@@ -164,13 +165,17 @@ def _verify_copy(before: Path, after: Path) -> None:
     original, reopened = safe_readfile(before), safe_readfile(after)
     if dimension_summary(original) != dimension_summary(reopened):
         raise ValueError("原生标注的类型、数量或显示方式发生变化，未生成副本")
+    contours = verify_gear_readback(reopened, review_gears(original))
+    if not can_deliver(contours):
+        raise ValueError(gear_summary(contours) + " 未生成副本。")
     if (text_map(original) != text_map(reopened)
             or verify_dxf_structural_equivalence(
                 before, after, compare_edit_geometry=True).status != "passed"):
         raise ValueError("文字或几何回读不一致，未生成副本")
 
 
-def _prepare(source: Path, folder: Path, check_only: bool) -> tuple[Path, tuple[str, ...], dict, dict]:
+def _prepare(source: Path, folder: Path, check_only: bool, name: str,
+             expected_count: int | None) -> tuple[Path, tuple[str, ...], dict, dict, dict]:
     native = None
     if source.suffix == ".dwg":
         native = _read_dwg(source)
@@ -183,17 +188,18 @@ def _prepare(source: Path, folder: Path, check_only: bool) -> tuple[Path, tuple[
     inspection = inspect_native_editability(drawing)
     dimensions = inspection["native_dimensions"]
     plan = drawing_plan(drawing, native=inspection)
+    contours = review_gears(drawing, name=name, expected_count=expected_count)
     del drawing, inspection
     data, found = clean_dxf_bytes(dxf.read_bytes())
     if native is not None and not _dwg_fields(native).issubset(found):
         raise ValueError("DWG 与 DXF 的写入字段核对不一致，未生成副本")
-    if check_only or not found:
-        return source, found, dimensions, plan
+    if check_only or not found or not can_deliver(contours):
+        return source, found, dimensions, plan, contours
     cleaned = folder / "copy.dxf"
     if native is None:
         cleaned.write_bytes(data)
         _verify_copy(dxf, cleaned)
-        return cleaned, found, dimensions, plan
+        return cleaned, found, dimensions, plan, contours
     cleaned.write_bytes(restore_dwg_color_input(data, native))
     result = native_ops.convert_dxf_to_dwg_verified(
         cleaned, folder / "encoded", libredwg_only=True,
@@ -201,7 +207,7 @@ def _prepare(source: Path, folder: Path, check_only: bool) -> tuple[Path, tuple[
     candidate = _convert(result, "dwg_path")
     _check_properties(native, _read_dwg(candidate), found)
     _verify_copy(dxf, _to_dxf(candidate, folder / "after"))
-    return candidate, found, dimensions, plan
+    return candidate, found, dimensions, plan, contours
 
 
 def _checked_source(source: Path) -> Path:
@@ -242,7 +248,27 @@ def plan_drawing_file(source: Path) -> dict:
         return plan
 
 
-def delivery_copy(source: Path, output_dir: Path | None = None) -> dict:
+def check_gear_file(source: Path, *, expected_count: int | None = None) -> dict:
+    """Inspect a stable DXF or LibreDWG snapshot. No original edits or desktop CAD."""
+    source = _checked_source(source)
+    with TemporaryDirectory(prefix="cad-gear-") as stage:
+        folder = Path(stage)
+        snapshot, digest = _snapshot(source, folder)
+        try:
+            dxf = _to_dxf(snapshot, folder / "read") if snapshot.suffix == ".dwg" else snapshot
+            contours = review_gears(safe_readfile(dxf), required=True, expected_count=expected_count)
+        except (OSError, ValueError):
+            raise
+        except Exception as exc:
+            raise ValueError("图纸结构无法读取，齿轮剖视未核验") from exc
+        if sha256_file(source) != digest or sha256_file(snapshot) != digest:
+            raise ValueError("检查期间原图发生变化，请重新检查")
+        return {"command": "check-gears", "source_sha256": digest,
+                "status": contours["status"], "verified": contours["status"] == "passed",
+                "gear_contours": contours}
+
+
+def delivery_copy(source: Path, output_dir: Path | None = None, *, expected_count: int | None = None) -> dict:
     """Check only when output_dir is absent. Never publish into an existing folder."""
     source = _checked_source(source)
     check_only = output_dir is None
@@ -255,7 +281,9 @@ def delivery_copy(source: Path, output_dir: Path | None = None) -> dict:
         folder = Path(stage)
         snapshot, digest = _snapshot(source, folder)
         try:
-            candidate, fields, dimensions, plan = _prepare(snapshot, folder, check_only)
+            candidate, fields, dimensions, plan, contours = _prepare(
+                snapshot, folder, check_only, source.name, expected_count,
+            )
         except (OSError, ValueError):
             raise
         except Exception as exc:
@@ -267,9 +295,14 @@ def delivery_copy(source: Path, output_dir: Path | None = None) -> dict:
             "source_sha256": digest, "writer_fields_detected": list(fields), "verified": True,
             "native_dimensions": dimensions,
             "drawing_time_plan": plan,
+            "gear_contours": contours,
             "removed": [] if check_only else list(fields),
             "writer_fields_remaining": list(fields) if check_only else [],
         }
+        if not can_deliver(contours):
+            report.update(status=contours["status"], verified=False, removed=[],
+                          writer_fields_remaining=list(fields), message_zh=gear_summary(contours))
+            return report
         if output_dir is not None:
             checksum = sha256_file(candidate)
             _reject_reparse_components(output_dir, "output_dir")

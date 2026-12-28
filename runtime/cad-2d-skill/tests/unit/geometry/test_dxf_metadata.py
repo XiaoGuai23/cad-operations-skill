@@ -84,3 +84,26 @@ def test_failed_write_restores_document(tmp_path: Path, monkeypatch):
     with pytest.raises(OSError, match="save error"):
         save_dxf(doc, tmp_path / "failed.dxf")
     assert doc._update_metadata == original
+
+
+def test_annotation_reload_keeps_original_local_date_and_duration(tmp_path, monkeypatch):
+    from cad_skill_core.drawing_time_io import read_times
+    from cad_skill_core.layout.annotations import _reload_document, _serialized
+
+    monkeypatch.delenv("SOURCE_DATE_EPOCH", raising=False)
+    src, dst = tmp_path / "source.dxf", tmp_path / "sheet.dxf"
+    drawing = ezdxf.new("R2018")
+    drawing.header["$TDCREATE"] = 2456869.0
+    drawing.header["$TDUCREATE"] = 2456869.25
+    drawing.header["$TDINDWG"] = 42 / 86400
+    save_dxf(drawing, src)
+    original = src.read_bytes()
+    working = ezdxf.readfile(src)
+    for _ in range(2):
+        _reload_document(working, _serialized(working))
+        assert working.filename is None
+    save_dxf_deterministic(working, dst)
+    assert read_times(dst) == read_times(src)
+    assert src.read_bytes() == original
+    raw = re.search(rb"\$TDCREATE\s+40\s+([\d.]+)", dst.read_bytes())
+    assert raw and float(raw[1]) == 2456869.0

@@ -14,21 +14,24 @@ _PLAIN = re.compile(
 )
 
 
-def use_measured_text(dim) -> bool:
+def use_measured_text(dim, *, tolerance_suffix: str = "", allow_display_rounding: bool = False) -> bool:
     """Only on newly authored dimensions. Never infer geometry from loose lines.
 
     Keep the validated display block. Changing the override to a measured
     placeholder must represent exactly its original, formatted nominal.
+    A supplied tolerance must come from the formatted source dimension.
     """
     if dim.dimtype not in (0, 1, 3, 4):
         return False
     raw = dim.dxf.get("text", "") or ""
-    label = _PLAIN.fullmatch(raw)
+    if tolerance_suffix and (not raw.endswith(tolerance_suffix) or "<>" in tolerance_suffix):
+        return False
+    label = _PLAIN.fullmatch(raw.removesuffix(tolerance_suffix))
     if not label:
         return False
     style = dim.override()
     if (style.get("dimlunit", 2) != 2 or style.get("dimpost", "")
-            or any(style.get(k, 0) for k in ("dimalt", "dimtol", "dimlim", "dimrnd"))):
+            or any(style.get(k, 0) for k in ("dimalt", "dimtol", "dimlim"))):
         return False
     prefix = label["symbol"] or ""
     if dim.dimtype == 3:
@@ -46,10 +49,13 @@ def use_measured_text(dim) -> bool:
         decimals = int(style.get("dimdec", 2))
         if not isfinite(factor) or factor <= 0 or not 0 <= decimals <= 8:
             return False
+        rounding = style.get("dimrnd", 0)
+        if rounding and (not allow_display_rounding or rounding != 10.0 ** -decimals):
+            return False
         value = dim.get_measurement() * factor
         if not isclose(value, float(label["number"].replace(",", ".")), rel_tol=0, abs_tol=1e-7):
             return False
-        expected = format_text(value, dimdec=decimals, dimzin=style.get("dimzin", 8),
+        expected = format_text(value, dimrnd=rounding or None, dimdec=decimals, dimzin=style.get("dimzin", 8),
                                dimdsep=style.get_decimal_separator())
     except (ArithmeticError, TypeError, ValueError, AttributeError):
         return False
@@ -64,7 +70,7 @@ def use_measured_text(dim) -> bool:
     displayed = labels[0].dxf.text if labels[0].dxftype() == "TEXT" else labels[0].text
     if re.sub("%%[cC]", "⌀", displayed) != re.sub("%%[cC]", "⌀", raw):
         return False
-    dim.dxf.text = (label["count"] or "") + prefix + "<>"
+    dim.dxf.text = (label["count"] or "") + prefix + "<>" + tolerance_suffix
     return True
 
 

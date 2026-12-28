@@ -544,6 +544,9 @@ def audit(doc, minimum, required, pending, errors, strict=False, *, template=Fal
             "DIMASSOC":doc.header.get("$DIMASSOC"),"default_layer":doc.header.get("$CLAYER")}
 
 def run(args):
+    from cad_skill_core.inspection.gear_review import (
+        can_deliver, describe_issue, gear_summary, review_gears, verify_gear_readback,
+    )
     from cad_skill_core.cad_drivers.native_ops import _publish_output_safe
 
     src = args.input.resolve(strict=True)
@@ -603,6 +606,20 @@ def run(args):
         report["drawing"] = audit(doc, args.minimum,args.require,pending,errors,args.generated,
                                   template=bool(args.frame))
         report["drawing_time_plan"] = drawing_plan(doc, native=report["drawing"]["native_editability"])
+        # Inspect the normalized geometry. Only visible object outlines can count,
+        # never DIMENSION graphics or the edge of a filled region on its own.
+        gears = report["gear_contours"] = review_gears(
+            doc, name=src.name, expected_count=getattr(args, "expect_sections", None),
+        )
+
+        def record_gear_issues(result, prefix=""):
+            if not can_deliver(result):
+                target = errors if result["status"] == "failed" else pending
+                target.append(prefix + gear_summary(result))
+                target.extend(prefix + describe_issue(i) for i in result["issues"])
+
+        record_gear_issues(gears)
+        contours_ok = can_deliver(gears)
         if baseline is not None:
             report["dimension_baseline"]["checked_dimensions"] = compare_dimensions(doc, baseline, errors)
         elif args.minimum is None:
@@ -610,7 +627,7 @@ def run(args):
         if sha(src)!=report["sha256"]:
             raise ValueError("输入已变化，中止")
         candidate_sha = sha(candidate)
-        if args.dwg and not errors:
+        if args.dwg and not errors and contours_ok:
             result = convert_dxf_to_dwg_verified(
                 candidate, stage/"encoded", libredwg_only=True, preserve_default_color=True,
             )
@@ -623,6 +640,9 @@ def run(args):
                 reopened = load(dwg,stage/"read")
                 report["readback"] = audit(reopened,args.minimum,args.require,pending,errors,args.generated,
                                            template=bool(args.frame))
+                again = report["readback"]["gear_contours"] = verify_gear_readback(reopened, gears)
+                record_gear_issues(again, "DWG 回读  ")
+                contours_ok = can_deliver(again)
                 if args.frame:
                     report["frame"]["readback_objects"] = frame_check(reopened,frame,errors,pending)
                 if baseline is not None:
@@ -649,18 +669,18 @@ def run(args):
             errors.append("尺寸基准在核对期间发生变化")
         if sha(src) != report["sha256"] or sha(candidate) != candidate_sha:
             errors.append("输入或生成图在核对期间发生变化")
-        if args.generated and not errors:
+        if args.generated and not errors and contours_ok:
             published = _publish_output_safe(candidate, args.out/"sheet.dxf", expected_sha256=candidate_sha)
             report["dxf_sha256"] = sha(published)
             if published.name != "sheet.dxf" or report["dxf_sha256"] != candidate_sha:
                 errors.append("交付 DXF 目标已被占用或内容已变更")
-        if args.dwg and not errors:
+        if args.dwg and not errors and contours_ok:
             published = _publish_output_safe(dwg, args.out/"sheet.dwg", expected_sha256=verified_sha)
             report["dwg_sha256"] = sha(published)
             report["readback_dwg_sha256"] = verified_sha
             if published.name != "sheet.dwg" or report["dwg_sha256"] != verified_sha:
                 errors.append("交付 DWG 目标已被占用或与回读 DWG 的哈希不一致")
-        if (args.dwg or args.generated) and not errors:
+        if (args.dwg or args.generated) and not errors and contours_ok:
             report["writer_fields_remaining"] = []
     report["errors"] = list(dict.fromkeys(errors))
     report["pending"] = list(dict.fromkeys(pending))
@@ -677,6 +697,7 @@ def main():
     p.add_argument("--dwg",action="store_true",help="create and verify a DWG copy from DXF")
     p.add_argument("--frame",type=Path,help="audit a drawing made on a copy of this task's frame")
     p.add_argument("--minimum",type=int,help="minimum native top-level DIMENSIONs from design baseline")
+    p.add_argument("--expect-sections", type=int, help="最少应出现的齿轮轴向剖视数，默认按图形检查")
     p.add_argument("--dimension-baseline", type=Path, help="match all top-level dimensions against an approved DXF/DWG")
     p.add_argument("--require",action="append",default=[],help="required source text, repeatable")
     args=p.parse_args()

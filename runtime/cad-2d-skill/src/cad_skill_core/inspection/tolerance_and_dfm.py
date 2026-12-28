@@ -1702,6 +1702,7 @@ _STEP_EXEMPT_LAYER_KEYWORDS: tuple[str, ...] = (
 
 # Oval record: (handle, cx_mm, cy_mm, r_major_mm, r_minor_mm, theta_rad, layer_name)
 _OvalRecord = tuple[str, float, float, float, float, float, str]
+_EdgeMM = tuple[float, float, float, float]
 
 
 def _extract_dfm_geometry_wcs_mm(
@@ -1934,6 +1935,8 @@ def _extract_dfm_geometry_wcs_mm(
 
 def _extract_spec_geometry_groups_mm(
     spec_dict: Mapping[str, Any],
+    *,
+    keyway_arcs: dict[str, list[_EdgeMM]] | None = None,
 ) -> dict[
     str,
     tuple[
@@ -1983,6 +1986,23 @@ def _extract_spec_geometry_groups_mm(
             r = float(ent.get("radius") or 0.0)
             if r > 1e-9:
                 ovals.append((hid, float(ctr[0]), float(ctr[1]), r, r, 0.0, lay))
+        elif kind == "circular" and keyway_arcs is not None:
+            # Two half-sweep chords preserve the endpoints and angular span of a
+            # major arc for matching. They are not straight edges for DFM distances.
+            try:
+                cx, cy = map(float, ent["center"])
+                r = float(ent["radius"])
+                start = math.radians(float(ent["start_angle"]))
+                sweep = math.radians(float(ent["sweep"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not math.isfinite(start) or not 0 < sweep < math.tau or not r > 0:
+                continue
+            pts = [
+                (cx + r * math.cos(t), cy + r * math.sin(t))
+                for t in (start, start + sweep / 2, start + sweep)
+            ]
+            keyway_arcs.setdefault(vname, []).extend((*a, *b) for a, b in zip(pts, pts[1:]))
         elif kind == "ellipse":
             ctr = ent.get("center") or (0.0, 0.0)
             maj = ent.get("major_axis")
@@ -2320,6 +2340,84 @@ def _extract_closed_loops_from_segments(
     return [(nodes[u][0], nodes[u][1], nodes[v][0], nodes[v][1]) for u, v in cur_edges]
 
 
+def _gear_keyway_boundaries(
+    params: Mapping[str, Any] | None,
+    ovals: Sequence[_OvalRecord],
+    edges: Sequence[_EdgeMM],
+    curved: set[_EdgeMM],
+) -> dict[int, tuple[set[_EdgeMM], float | None]]:
+    """Match a generated end view in physical mm before reversing the hole-to-edge test.
+
+    A keyed bore is an arc plus three lines, not a complete circle. Its enclosing
+    hub (or root on a plain gear) is material outside the slot. Identify just
+    these outline/edge pairs, leaving web holes and all other edges in the audit.
+    """
+    if not params or params.get("part_family") not in ("spur-gear", "gear-section") or not curved:
+        return {}
+    axis = params.get("section_axis")
+    try:
+        tip, root, bore = (float(params[name + "_diameter_mm"]) / 2 for name in ("tip", "root", "bore"))
+        half = float(params["keyway_width_mm"]) / 2
+        depth = float(params["keyway_depth_mm"])
+        radii = [tip, root]
+        if "hub_diameter_mm" in params or "rim_inner_diameter_mm" in params:
+            radii.extend((float(params["rim_inner_diameter_mm"]) / 2, float(params["hub_diameter_mm"]) / 2))
+    except (KeyError, TypeError, ValueError):
+        return {}
+    ordered = [*radii, bore]
+    if (
+        axis not in ("horizontal", "vertical") or not 0 < half < bore or depth <= 0
+        or not all(math.isfinite(v) for v in (*ordered, half, depth))
+        or not all(a > b for a, b in zip(ordered, ordered[1:]))
+    ):
+        return {}
+
+    eps = 1e-4
+    chord = math.sqrt(bore * bore - half * half)
+    end = bore + depth
+    local = ((chord, half), (end, half), (end, -half), (chord, -half))
+    for _, cx, cy, a, b, _, _ in ovals:
+        if abs(a - tip) > eps or abs(b - tip) > eps:
+            continue
+        matched = {
+            i: radius
+            for i, (_, x, y, ra, rb, _, _) in enumerate(ovals)
+            for radius in radii
+            if math.hypot(x - cx, y - cy) <= eps and abs(ra - radius) <= eps and abs(rb - radius) <= eps
+        }
+        if set(matched.values()) != set(radii) or len(matched) != len(radii):
+            continue
+        slot = [(cx - y, cy + x) if axis == "horizontal" else (cx + x, cy + y) for x, y in local]
+        lines = {
+            edge for edge in edges if edge not in curved
+            for start, stop in zip(slot, slot[1:])
+            if (math.dist(start, edge[:2]) <= eps and math.dist(stop, edge[2:]) <= eps)
+            or (math.dist(stop, edge[:2]) <= eps and math.dist(start, edge[2:]) <= eps)
+        }
+        if len(lines) != 3:
+            continue
+        arc = {
+            edge for edge in curved
+            if abs(math.dist((cx, cy), edge[:2]) - bore) <= eps
+            and abs(math.dist((cx, cy), edge[2:]) - bore) <= eps
+        }
+        if not all(
+            any(math.dist(pt, e[:2]) <= eps or math.dist(pt, e[2:]) <= eps for e in arc)
+            for pt in (slot[0], slot[-1])
+        ):
+            continue
+        sweep = sum(2 * math.asin(min(1.0, math.dist(e[:2], e[2:]) / (2 * bore))) for e in arc)
+        if abs(sweep - (math.tau - 2 * math.asin(half / bore))) > eps:
+            continue
+        inner_edges = lines | arc
+        corner = max(math.dist((cx, cy), pt) for e in lines for pt in (e[:2], e[2:]))
+        return {
+            i: (inner_edges, ovals[i][3] - corner if radius == radii[-1] else None)
+            for i, radius in matched.items()
+        }
+    return {}
+
+
 def _evaluate_dfm_view_groups(
     groups: Mapping[
         str,
@@ -2334,6 +2432,7 @@ def _evaluate_dfm_view_groups(
     min_edge_margin_ratio: float,
     ignore_concentric_steps: bool = False,
     curved_by_view: Mapping[str, Sequence[tuple[float, float, float, float]]] | None = None,
+    gear_params: Mapping[str, Any] | None = None,
     issues_out: list[dict[str, Any]],
     patches_out: list[dict[str, Any]] | None = None,
 ) -> None:
@@ -2345,6 +2444,7 @@ def _evaluate_dfm_view_groups(
             closed_segments = list(raw_closed_segments)
         curved_set = set(curved_by_view.get(_vname, ())) if curved_by_view is not None else set()
         edge_segments = list(all_segments) if all_segments else list(closed_segments)
+        keyway_matches = _gear_keyway_boundaries(gear_params, ovals, edge_segments, curved_set)
         seg_xs = [coord for sx1, _, sx2, _ in edge_segments for coord in (sx1, sx2)]
         seg_ys = [coord for _, sy1, _, sy2 in edge_segments for coord in (sy1, sy2)]
         seg_bbox = (min(seg_xs), min(seg_ys), max(seg_xs), max(seg_ys)) if seg_xs else None
@@ -2637,6 +2737,19 @@ def _evaluate_dfm_view_groups(
                                 }
                             )
 
+            # The outermost slot corners, not the closest bore chords, set the radial wall.
+            keyway_edges, keyway_wall = keyway_matches.get(i, (None, None))
+            if keyway_wall is not None and keyway_wall < min_wall_thickness_mm - 1e-6:
+                issues_out.append({
+                    "code": "DFM_THIN_WALL_RISK",
+                    "severity": "error",
+                    "handles": [hi],
+                    "wall_mm": round(keyway_wall, 3),
+                    "message_zh": (
+                        f"键槽外角至齿轮轮毂或齿根圆 ({hi}) 的径向净壁厚仅 "
+                        f"{keyway_wall:.2f}mm < {min_wall_thickness_mm:g}mm。"
+                    ),
+                })
             # Check hole/ellipse distance to straight/curved plate edges AND enclosing circular flange/cap outer rims
             is_enclosed_large_bore = (
                 in_outer_oval_i
@@ -2651,6 +2764,8 @@ def _evaluate_dfm_view_groups(
                 min_edge_lig = float("inf")
                 best_inward_dir = (0.0, 1.0)
                 for seg_item in edge_segments:
+                    if keyway_edges is not None and seg_item in keyway_edges:
+                        continue
                     sx1, sy1, sx2, sy2 = seg_item
                     dx, dy = sx2 - sx1, sy2 - sy1
                     l2 = dx * dx + dy * dy
@@ -2791,6 +2906,7 @@ def audit_mechanical_dfm(
     insunits = 4
     unit_scale_mm = 1.0
     eff_view_scale = _parse_view_scale_factor(view_scale)
+    gear_params: Mapping[str, Any] | None = None
 
     if spec_dict is not None:
         if eff_view_scale is None and isinstance(spec_dict.get("sheet"), Mapping):
@@ -2884,6 +3000,8 @@ def audit_mechanical_dfm(
             )
         geo_meta = spec_dict.get("geometry") if isinstance(spec_dict.get("geometry"), Mapping) else None
         geo_params_m = geo_meta.get("parameters") if isinstance(geo_meta, Mapping) and isinstance(geo_meta.get("parameters"), Mapping) else {}
+        if geo_params_m.get("part_family") in ("spur-gear", "gear-section") and geo_params_m.get("keyway_width_mm"):
+            gear_params = geo_params_m
         if str(geo_params_m.get("part_family") or "") == "stepped-shaft":
             bore_d_sh = float(geo_params_m.get("bore_diameter_mm") or 0.0)
             if bore_d_sh > 0.0 and isinstance(geo_meta, Mapping):
@@ -2925,13 +3043,16 @@ def audit_mechanical_dfm(
                         )
 
         if dxf_path is None:
-            spec_groups = _extract_spec_geometry_groups_mm(spec_dict)
+            keyway_arcs: dict[str, list[_EdgeMM]] | None = {} if gear_params else None
+            spec_groups = _extract_spec_geometry_groups_mm(spec_dict, keyway_arcs=keyway_arcs)
             if spec_groups:
                 _evaluate_dfm_view_groups(
                     spec_groups,
                     min_wall_thickness_mm=min_wall_thickness_mm,
                     min_edge_margin_ratio=min_edge_margin_ratio,
                     ignore_concentric_steps=ignore_concentric_steps,
+                    curved_by_view=keyway_arcs,
+                    gear_params=gear_params,
                     issues_out=issues,
                     patches_out=remediation_patches,
                 )
@@ -2968,6 +3089,7 @@ def audit_mechanical_dfm(
             min_edge_margin_ratio=min_edge_margin_ratio,
             ignore_concentric_steps=ignore_concentric_steps,
             curved_by_view=dxf_curved,
+            gear_params=gear_params,
             issues_out=issues,
             patches_out=remediation_patches,
         )

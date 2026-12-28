@@ -14,6 +14,12 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contours import compile_contour
+from .gear_section import (
+    GearSectionParameters,
+    SpurGearParameters,
+    build_gear_section,
+    draw_gear_section as draw_gear_section,
+)
 from .entities import (
     ArcEntity,
     BulgeVertex,
@@ -1381,137 +1387,208 @@ def verify_orthographic_consistency(
 # ---------------------------------------------------------------------------
 
 
-class SpurGearParameters(BaseModel):
-    """Standard involute cylindrical spur gear parameters (GB/T 4459.2)."""
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
-    module_mm: float = 3.0
-    teeth: int = 28
-    face_width: float = 28.0
-    bore_diameter: float = 24.0
-    keyway_width: float | None = None
-    keyway_depth: float | None = None
-
-    @model_validator(mode="after")
-    def validate_gear(self) -> SpurGearParameters:
-        if not all(isfinite(v) for v in (self.module_mm, self.face_width, self.bore_diameter)):
-            raise ValueError("gear dimensions must be finite")
-        if self.module_mm <= 0 or self.teeth < 10 or self.face_width <= 0 or self.bore_diameter <= 0:
-            raise ValueError("spur gear requires module_mm > 0, teeth >= 10, face_width > 0, bore_diameter > 0")
-        root_dia = self.module_mm * (self.teeth - 2.5)
-        if self.bore_diameter >= root_dia - 8.0:
-            raise ValueError("bore_diameter leaves insufficient rim thickness below gear root diameter")
-        return self
-
-
 def build_spur_gear_geometry(
     params: SpurGearParameters,
     *,
     source_id: str = "spur-gear",
 ) -> ParametricPartResult:
-    """Build standard GB/T 4459.2 flat-laid three views for a cylindrical spur gear.
+    """Project a standard external spur gear with the shared section builder."""
+    return build_gear_geometry(params, source_id=source_id)
 
-    Per GB/T 4459.2:
-    - Front full-section view leaves the tooth zone [r_root, r_tip] unhatched,
-      draws tip & root lines as OUTLINE, and pitch lines as red CENTER dash-dot!
-    - Top plan view shows tip circle (OUTLINE), pitch circle (CENTER), hub circle,
-      shaft bore + standard flat keyway slot, and optional lightening holes.
+
+def build_gear_geometry(
+    params: SpurGearParameters | GearSectionParameters,
+    *,
+    source_id: str = "gear-section",
+) -> ParametricPartResult:
+    """Project one gear into an axial full section, end view and external side view.
+
+    A simple disk has neither recesses nor bolt-circle holes. A webbed wheel
+    uses exactly the dimensions and hole registration provided by the caller.
     """
-    m = params.module_mm
-    z = params.teeth
+    from math import asin, degrees
+
     b = params.face_width
-    pitch_d = m * z
-    tip_d = m * (z + 2.0)
-    root_d = m * (z - 2.5)
-    r_p = pitch_d / 2.0
-    r_a = tip_d / 2.0
-    r_f = root_d / 2.0
-    r_bore = params.bore_diameter / 2.0
-    kw = params.keyway_width if params.keyway_width is not None else round(max(4.0, params.bore_diameter * 0.28), 1)
-    kd = params.keyway_depth if params.keyway_depth is not None else round(max(1.8, kw * 0.42), 1)
-    r_hub = min(r_f - 3.0, max(r_bore + kd + 5.0, r_bore * 1.6))
-    ext = r_a * 1.06
+    tip, pitch, root = (d / 2 for d in params.diameters())
+    bore = params.bore_diameter / 2
+    hub_width = params.hub_width or b
+    height = max(b, hub_width)
+    mid = height / 2
+    rim_lo, rim_hi = mid - b / 2, mid + b / 2
+    hub_lo, hub_hi = mid - hub_width / 2, mid + hub_width / 2
+    holes = params.hole_centers()
+    hole_radius = (params.web_hole_diameter or 0) / 2
 
-    entities: list[DrawingEntity] = []
-    front_indices: list[int] = []
-    top_indices: list[int] = []
-    left_indices: list[int] = []
+    # Webbed and known-diameter wheels use the reference layout: shaft
+    # runs left to right in the front section, end view sits on the right.
+    # The original simple-disk layout keeps its vertical shaft axis.
+    horizontal = params.web_thickness is not None or isinstance(params, GearSectionParameters)
+    axial, radial = ("horizontal", "vertical") if horizontal else ("vertical", "horizontal")
+    end_view, side_view = ("left", "top") if horizontal else ("top", "left")
+    origin = (mid, 0) if horizontal else (0, mid)
+    entities = build_gear_section(params, origin=origin, axis=axial, source_id=source_id)
+    views = {"front": list(range(len(entities))), "top": [], "left": []}
+    radial_index = 1 if horizontal else 0
+    tip_edge = next(
+        i for i, e in enumerate(entities)
+        if isinstance(e, LineEntity) and e.layer == "OUTLINE"
+        and e.start[radial_index] == e.end[radial_index] == (-tip if horizontal else tip)
+    )
 
-    def add_f(ent: DrawingEntity) -> int:
-        idx = len(entities); entities.append(ent); front_indices.append(idx); return idx
+    def add(view: str, entity: DrawingEntity) -> int:
+        index = len(entities)
+        entities.append(entity)
+        views[view].append(index)
+        return index
 
-    def add_t(ent: DrawingEntity) -> int:
-        idx = len(entities); entities.append(ent); top_indices.append(idx); return idx
+    def face_xy(x: float, y: float) -> Point2D:
+        # Rotate the circular view with its cut. The zero-angle spoke
+        # must meet the positive radial side of the section in either layout.
+        return (-y, x) if horizontal else (x, y)
 
-    def add_l(ent: DrawingEntity) -> int:
-        idx = len(entities); entities.append(ent); left_indices.append(idx); return idx
+    def side_xy(x: float, y: float) -> Point2D:
+        return (y, -x) if horizontal else (x, y)
 
-    # 1. Front View (主视图 全剖: width = tip_d, height = face_width, teeth unhatched per GB/T 4459.2!)
-    f_box = add_f(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_a, 0.0), (r_a, 0.0), (r_a, b), (-r_a, b)], closed=True, source_id=source_id))
-    add_f(LineEntity(kind="line", layer="CENTER", start=(0.0, -2.0), end=(0.0, b + 2.0), source_id=source_id))
-    for sign in (-1.0, 1.0):
-        add_f(LineEntity(kind="line", layer="CENTER", start=(sign * r_p, -1.8), end=(sign * r_p, b + 1.8), source_id=source_id))
-        add_f(LineEntity(kind="line", layer="OUTLINE", start=(sign * r_f, 0.0), end=(sign * r_f, b), source_id=source_id))
-        add_f(LineEntity(kind="line", layer="OUTLINE", start=(sign * r_bore, 0.0), end=(sign * r_bore, b), source_id=source_id))
-    # Keyway back wall in section (at +r_bore + kd)
-    r_key_wall = r_bore + kd
-    add_f(LineEntity(kind="line", layer="OUTLINE", start=(r_key_wall, 0.0), end=(r_key_wall, b), source_id=source_id))
-    pitch_span_idx = add_f(LineEntity(kind="line", layer="CENTER", start=(-r_p, 0.0), end=(r_p, 0.0), source_id=source_id))
-    # Hatch solid gear body between bore/keyway and root circle only (teeth stay unhatched!)
-    add_f(HatchEntity(kind="hatch", layer="HATCH", boundary=[(-r_f, 0.0), (-r_bore, 0.0), (-r_bore, b), (-r_f, b)], pattern="ANSI31", source_id=source_id))
-    add_f(HatchEntity(kind="hatch", layer="HATCH", boundary=[(r_key_wall, 0.0), (r_f, 0.0), (r_f, b), (r_key_wall, b)], pattern="ANSI31", source_id=source_id))
+    def line(view: str, a: Point2D, c: Point2D, layer: str) -> int:
+        xy = face_xy if view == end_view else side_xy
+        return add(view, LineEntity(kind="line", layer=layer, start=xy(*a), end=xy(*c), source_id=source_id))
 
-    # 2. Top View (俯视图: tip circle, pitch circle, hub circle, bore + keyway notch, lightening holes)
-    tip_top_idx = add_t(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_a, source_id=source_id))
-    add_t(CircularEntity(kind="circular", layer="CENTER", center=(0.0, 0.0), radius=r_p, source_id=source_id))
-    add_t(CircularEntity(kind="circular", layer="THIN", center=(0.0, 0.0), radius=r_f, source_id=source_id))
-    add_t(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_hub, source_id=source_id))
-    bore_top_idx = add_t(CircularEntity(kind="circular", layer="OUTLINE", center=(0.0, 0.0), radius=r_bore, source_id=source_id))
-    # Keyway rectangular slot on right (+X) side of bore matching front section
-    ky_half = kw / 2.0
-    x_int = (max(r_bore * r_bore - ky_half * ky_half, 0.01)) ** 0.5
-    add_t(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(x_int, ky_half), (r_key_wall, ky_half), (r_key_wall, -ky_half), (x_int, -ky_half)], closed=False, source_id=source_id))
-    add_t(LineEntity(kind="line", layer="CENTER", start=(-ext, 0.0), end=(ext, 0.0), source_id=source_id))
-    add_t(LineEntity(kind="line", layer="CENTER", start=(0.0, -ext), end=(0.0, ext), source_id=source_id))
+    def circle(radius: float, layer: str = "OUTLINE", center: Point2D = (0, 0)) -> int:
+        return add(end_view, CircularEntity(kind="circular", layer=layer, center=face_xy(*center),
+                                          radius=radius, source_id=source_id))
 
-    first_light_hole: int | None = None
-    if r_f - r_hub >= 14.0:
-        r_web = (r_f + r_hub) / 2.0
-        r_lh = round(min(8.0, (r_f - r_hub) * 0.28), 1)
-        for k in range(4):
-            ang = pi / 4.0 + k * pi / 2.0
-            lh_i = add_t(CircularEntity(kind="circular", layer="OUTLINE", center=(round(r_web * cos(ang), 5), round(r_web * sin(ang), 5)), radius=r_lh, source_id=source_id))
-            if first_light_hole is None:
-                first_light_hole = lh_i
+    # The actual pitch lines are parallel. Do not put a dummy transverse
+    # centerline across the material solely to bind a diameter dimension.
+    dims: list[dict[str, Any]] = []
 
-    # 3. Left View (左视图: width = tip_d 宽相等, height = face_width 高平齐)
-    l_box = add_l(PolylineEntity(kind="polyline", layer="OUTLINE", vertices=[(-r_a, 0.0), (r_a, 0.0), (r_a, b), (-r_a, b)], closed=True, source_id=source_id))
-    add_l(LineEntity(kind="line", layer="CENTER", start=(0.0, -2.0), end=(0.0, b + 2.0), source_id=source_id))
-    for sign in (-1.0, 1.0):
-        add_l(LineEntity(kind="line", layer="CENTER", start=(sign * r_p, -1.5), end=(sign * r_p, b + 1.5), source_id=source_id))
-        add_l(LineEntity(kind="line", layer="HIDDEN", start=(sign * r_bore, 0.0), end=(sign * r_bore, b), source_id=source_id))
+    def dimension(key: str, value: float, view: str, idx: int | None, orientation: str,
+                  prefix: str = "⌀") -> None:
+        dims.append({
+            "kind": "diameter" if prefix else "linear", "value": value, "param_key": key,
+            "source_id": source_id, "owner_view": view, "target_entity_index": idx,
+            "orientation": orientation, **({"prefix": prefix} if prefix else {}),
+        })
 
-    dims: list[dict[str, Any]] = [
-        {"kind": "diameter", "value": pitch_d, "source_id": source_id, "owner_view": "front", "target_entity_index": pitch_span_idx, "orientation": "horizontal", "prefix": "⌀", "param_key": "pitch_diameter"},
-        {"kind": "linear", "value": b, "source_id": source_id, "owner_view": "front", "target_entity_index": f_box, "orientation": "vertical", "param_key": "face_width"},
-        {"kind": "diameter", "value": tip_d, "source_id": source_id, "owner_view": "top", "target_entity_index": tip_top_idx, "orientation": "horizontal", "prefix": "⌀", "param_key": "tip_diameter"},
-        {"kind": "diameter", "value": params.bore_diameter, "source_id": source_id, "owner_view": "top", "target_entity_index": bore_top_idx, "orientation": "diameter", "param_key": "bore_diameter"},
-        {"kind": "diameter", "value": tip_d, "source_id": source_id, "owner_view": "left", "target_entity_index": l_box, "orientation": "horizontal", "prefix": "⌀", "param_key": "tip_diameter"},
-    ]
+    dimension("root_diameter", root * 2, "front", None, radial)
+    dimension("pitch_diameter", pitch * 2, "front", None, radial)
+    widths = [(b, "face_width", tip_edge)]
+    if hub_width != b:
+        widths.append((hub_width, "hub_width", None))
+    if params.web_thickness is not None:
+        widths.append((params.web_thickness, "web_thickness", None))
+    for width, key, edge_index in sorted(widths):
+        dimension(key, width, "front", edge_index, axial, "")
+
+    # Circular view. Every radial step visible in the axial cut has a
+    # corresponding circle. The slot replaces its arc of the bore.
+    circle(tip)
+    circle(pitch, "CENTER")
+    circle(root, "THIN")
+    if params.keyway_width:
+        alpha = degrees(asin(params.keyway_width / params.bore_diameter))
+        bore_top = add(end_view, CircularEntity(
+            kind="circular", layer="OUTLINE", source_id=source_id, center=(0, 0),
+            radius=bore, start_angle=alpha + (90 if horizontal else 0), sweep=360 - 2 * alpha,
+        ))
+        edge, wall = params.keyway_start, bore + params.keyway_depth
+        half_key = params.keyway_width / 2
+        key_slot = add(end_view, PolylineEntity(
+            kind="polyline", layer="OUTLINE", source_id=source_id,
+            vertices=[face_xy(edge, half_key), face_xy(wall, half_key),
+                      face_xy(wall, -half_key), face_xy(edge, -half_key)],
+        ))
+        dimension("keyway_width", params.keyway_width, end_view, key_slot, axial, "")
+    else:
+        bore_top = circle(bore)
+    # Mark the uninterrupted bore diameter perpendicular to the keyway.
+    dimension("bore_diameter", bore * 2, end_view, bore_top, axial if horizontal or params.keyway_width else "diameter")
+    if params.hub_diameter is not None:
+        hub_top = circle(params.hub_diameter / 2)
+        inner_top = circle(params.rim_inner_diameter / 2)
+        dimension("hub_diameter", params.hub_diameter, end_view, hub_top, "horizontal")
+        dimension("rim_inner_diameter", params.rim_inner_diameter, end_view, inner_top, "vertical")
+
+    ext = tip * 1.06
+    line(end_view, (-ext, 0), (ext, 0), "CENTER")
+    line(end_view, (0, -ext), (0, ext), "CENTER")
+    if holes:
+        pcd_circle = circle(params.web_hole_pcd / 2, "CENTER")
+        dimension("web_hole_pcd", params.web_hole_pcd, end_view, pcd_circle, "vertical")
+        # A leader from a hole near the lower right can exit the wheel
+        # directly, away from the hub and the other holes on the pitch circle.
+        def leader_clearance(i: int) -> float:
+            x, y = face_xy(*holes[i])
+            return x - y
+
+        leader_hole = max(range(len(holes)), key=leader_clearance)
+        for i, (x, y) in enumerate(holes):
+            index = circle(hole_radius, center=(x, y))
+            d = hole_radius + 1.5
+            if y:
+                line(end_view, (x - d, y), (x + d, y), "CENTER")
+            if x:
+                line(end_view, (x, y - d), (x, y + d), "CENTER")
+            if i == leader_hole:
+                prefix = f"{len(holes)}×⌀" if len(holes) > 1 else "⌀"
+                dimension("web_hole_diameter", 2 * hole_radius, end_view, index, "diameter", prefix)
+
+    # External side view. The projecting hub changes the silhouette;
+    # internal shoulders and web holes are behind the continuous rim.
+    side_box = add(side_view, PolylineEntity(
+        kind="polyline", layer="OUTLINE", source_id=source_id, closed=True,
+        vertices=[side_xy(-tip, rim_lo), side_xy(tip, rim_lo), side_xy(tip, rim_hi), side_xy(-tip, rim_hi)],
+    ))
+    line(side_view, (0, -2), (0, height + 2), "CENTER")
+    for sign in (-1, 1):
+        line(side_view, (sign * pitch, rim_lo - 1.5), (sign * pitch, rim_hi + 1.5), "CENTER")
+        line(side_view, (sign * bore, hub_lo), (sign * bore, hub_hi), "HIDDEN")
+        if params.keyway_width:
+            k = sign * params.keyway_width / 2
+            line(side_view, (k, hub_lo), (k, hub_hi), "HIDDEN")
+    if params.web_thickness is not None:
+        rh, ri = params.hub_diameter / 2, params.rim_inner_diameter / 2
+        web = params.web_thickness / 2
+        for end in (-1, 1):
+            rim_end = mid + end * b / 2
+            hub_end = mid + end * hub_width / 2
+            web_end = mid + end * web
+            if hub_width > b:
+                add(side_view, PolylineEntity(
+                    kind="polyline", layer="OUTLINE", source_id=source_id,
+                    vertices=[side_xy(-rh, rim_end), side_xy(-rh, hub_end),
+                              side_xy(rh, hub_end), side_xy(rh, rim_end)],
+                ))
+            elif hub_width < b:
+                line(side_view, (-rh, hub_end), (rh, hub_end), "HIDDEN")
+            for sign in (-1, 1):
+                line(side_view, (sign * ri, rim_end), (sign * ri, web_end), "HIDDEN")
+                line(side_view, (sign * rh, mid + end * min(hub_width, b) / 2),
+                     (sign * rh, web_end), "HIDDEN")
+            line(side_view, (-ri, web_end), (ri, web_end), "HIDDEN")
+        # Opposite end-view holes can project onto the same side-view lines.
+        edges = {round(y + s * hole_radius, 10) for _, y in holes for s in (-1, 1)}
+        for x in sorted(edges):
+            if abs(abs(x) - bore) > 1e-9 and abs(abs(x) - (params.keyway_width or 0) / 2) > 1e-9:
+                line(side_view, (x, mid - web), (x, mid + web), "HIDDEN")
+    dimension("tip_diameter", tip * 2, side_view, side_box, radial)
+
+    parameters: dict[str, Any] = {
+        "part_family": "gear-section", "section_axis": axial,
+        "pitch_diameter_mm": 2 * pitch, "tip_diameter_mm": 2 * tip,
+        "root_diameter_mm": 2 * root, "face_width_mm": b, "bore_diameter_mm": 2 * bore,
+    }
+    if isinstance(params, SpurGearParameters):
+        parameters.update(part_family="spur-gear", module_mm=params.module_mm, teeth=params.teeth)
+    for field in ("hub_width", "hub_diameter", "rim_inner_diameter", "web_thickness",
+                  "web_hole_diameter", "web_hole_pcd", "keyway_width", "keyway_depth"):
+        value = getattr(params, field)
+        if value is not None:
+            parameters[field + "_mm"] = value
+    if params.web_thickness is not None:
+        parameters.update(web_hole_count=params.web_hole_count, web_hole_angle_deg=params.web_hole_angle_deg)
     return ParametricPartResult(
-        views=["front", "top", "left"],
-        entities=entities,
-        view_entity_indices={"front": front_indices, "top": top_indices, "left": left_indices},
-        dimensions=dims,
-        parameters={
-            "part_family": "spur-gear",
-            "module_mm": m,
-            "teeth": z,
-            "pitch_diameter_mm": pitch_d,
-            "tip_diameter_mm": tip_d,
-            "face_width_mm": b,
-        },
+        views=list(views), entities=entities, view_entity_indices=views,
+        dimensions=dims, parameters=parameters,
     )
 
 

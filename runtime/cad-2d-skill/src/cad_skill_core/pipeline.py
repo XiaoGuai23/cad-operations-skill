@@ -106,6 +106,7 @@ class PipelineResult:
     enterprise_compliance_report: Mapping[str, object] | None = None
     published_sheet_scale: str | None = None
     drawing_time_plan: dict[str, Any] | None = None
+    gear_contours: dict[str, Any] | None = None
 
     @property
     def passed(self) -> bool:
@@ -128,6 +129,7 @@ class PipelineResult:
             "dxf_path": self.dxf_path,
             "audit_path": str(self.audit_path),
             **({"drawing_time_plan": self.drawing_time_plan} if self.drawing_time_plan else {}),
+            **({"gear_contours": self.gear_contours} if self.gear_contours else {}),
             "enterprise_compliance_report": (
                 dict(self.enterprise_compliance_report)
                 if self.enterprise_compliance_report is not None
@@ -620,6 +622,35 @@ def _run_staged_pipeline(
             }
         )
 
+    # Inspect exactly the bytes that would be published, before any downstream
+    # conversion. Closed cut areas alone do not establish a full axial view.
+    gear_check = None
+    if core_passed:
+        from .inspection.gear_review import can_deliver, describe_issue, gear_summary, review_gears
+
+        gear_drawing = _open_generated_dxf(source_artifacts["drawing.dxf"].payload)
+        parameters = repair.spec.geometry.parameters
+        contours = review_gears(
+            gear_drawing, name=repair.spec.project.name,
+            required=parameters.get("part_family") in {"spur-gear", "gear-section"},
+        )
+        del gear_drawing
+        if contours["status"] != "not_applicable":
+            gear_check = contours
+        if not can_deliver(contours):
+            core_passed = False
+            source_artifacts.clear()
+            issues.append({
+                "code": "GEAR_CONTOUR_REVIEW", "category": "geometry", "severity": "error",
+                "message": gear_summary(contours), "entity_handles": [], "repairable": False,
+            })
+            issues.extend({
+                "code": item["code"], "category": "geometry",
+                "severity": "error" if item["severity"] == "error" else "warning",
+                "message": describe_issue(item), "entity_handles": list(item.get("handles", ())),
+                "repairable": False,
+            } for item in contours["issues"])
+
     autocad = {"status": "disabled", "evidence": ["AutoCAD execution was not requested"]}
     if core_passed and selected.run_autocad:
         autocad_output = run_root / "autocad-output"
@@ -702,7 +733,7 @@ def _run_staged_pipeline(
             for h in v.source_handles
         }
         p_family = str(repair.spec.geometry.parameters.get("part_family") or "")
-        ignore_conc = p_family in {"spur-gear", "stepped-shaft"}
+        ignore_conc = p_family in {"spur-gear", "gear-section", "stepped-shaft"}
         dfm_audit = audit_mechanical_dfm(
             dxf_path=repair.last_dxf,
             spec_dict=repair.spec.model_dump(mode="json"),
@@ -784,6 +815,7 @@ def _run_staged_pipeline(
         },
         "semantic_inventory": semantic_inventory,
         **({"drawing_time_plan": effort} if effort else {}),
+        **({"gear_contours": gear_check} if gear_check else {}),
         "dfm_audit": dfm_audit,
         "autocad": autocad,
         "provenance": {
@@ -855,6 +887,7 @@ def _run_staged_pipeline(
         enterprise_compliance_report=enterprise_compliance_report,
         published_sheet_scale=repair.spec.sheet.scale if core_passed else None,
         drawing_time_plan=effort,
+        gear_contours=gear_check,
     )
 
 
@@ -1491,12 +1524,18 @@ def _reject_file_reparse(path: Path, logical_name: str) -> None:
         )
 
 
+def _open_generated_dxf(payload: bytes) -> ezdxf.document.Drawing:
+    # Match the universal-newline behavior of readfile. A retained CR on
+    # "ENTITIES" can otherwise turn a complete Windows DXF into an empty view.
+    return ezdxf.read(StringIO(payload.decode("utf-8-sig"), newline=None))
+
+
 def _validate_artifact_payload(payload: bytes, artifact_type: str, name: str) -> None:
     if not payload:
         raise ArtifactValidationError(f"artifact is empty: {name}")
     try:
         if artifact_type == "dxf":
-            document = ezdxf.read(StringIO(payload.decode("utf-8-sig")))
+            document = _open_generated_dxf(payload)
             if document.audit().has_errors:
                 raise ValueError("ezdxf audit reported errors")
         elif artifact_type == "svg":

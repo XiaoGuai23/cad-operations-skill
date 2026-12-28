@@ -67,6 +67,7 @@ def apply_annotations(
     pre_pack_anns = plan.annotations
     plan = pack_linear_dimension_lanes(plan)
     plan = _preserve_explicit_outer_dimension_tracks(plan, pre_pack_anns)
+    gear = _generated_gear(spec)
 
     solved: tuple[ezdxf.document.Drawing, LayoutPlan, tuple[tuple[int, int], ...]] | None = None
     last_collision: _CollisionError | None = None
@@ -78,6 +79,7 @@ def apply_annotations(
             candidate,
             bounds_cache=bounds_cache,
             measure_views=False,
+            gear=gear,
         )
         try:
             _validate_final_layout(finalized, doc=scratch, spans=spans, spec=spec)
@@ -98,6 +100,7 @@ def apply_annotations(
                 c_plan,
                 bounds_cache=bounds_cache,
                 measure_views=False,
+                gear=gear,
             )
             last_emitted_pair[0] = (s_doc, sp)
             return fin, sp
@@ -194,6 +197,52 @@ def apply_annotations(
     return finalized
 
 
+def _generated_gear(spec: DrawingSpec) -> bool:
+    params = spec.geometry.parameters
+    return (not params.get("projected_from_3d_file")
+            and params.get("part_family") in ("spur-gear", "gear-section")
+            and params.get("section_axis") in ("horizontal", "vertical"))
+
+
+def _gear_dimension_formats(doc, dimensions, spec: DrawingSpec) -> dict[str, str]:
+    """Only generated gear dimensions may opt in to source-bound fit suffixes."""
+    from .plan import format_spec_dimension_label
+
+    suffixes = {}
+    precision = 0
+    for source in spec.dimensions:
+        if not source.param_key or source.suffix:
+            continue
+        # Only use a tolerance from this gear parameter, never parse free text.
+        nominal = spec.geometry.parameters.get(source.param_key + "_mm")
+        if nominal != source.value:
+            continue
+        precision = max(precision, len(f"{nominal:g}".partition(".")[2]))
+        if source.tolerance_upper is None and source.tolerance_lower is None:
+            continue
+        full = format_spec_dimension_label(source, spec)
+        plain = format_spec_dimension_label(source.model_copy(update={
+            "tolerance_upper": None, "tolerance_lower": None,
+        }), spec)
+        if full.startswith(plain) and len(full) > len(plain):
+            suffixes[full] = full[len(plain):]
+
+    # Keep the exact decimal point and precision through a DWG round trip.
+    # Never change a style that is also used by a pre-existing dimension.
+    generated = {entity.dxf.handle for entity, _ in dimensions}
+    if precision <= 8 and "DIM" in doc.dimstyles and all(
+        entity.dxf.handle in generated for entity in doc.query('DIMENSION[dimstyle=="DIM"]')
+    ):
+        style = doc.dimstyles.get("DIM")
+        style.dxf.dimdsep = ord(".")
+        style.dxf.dimdec = max(style.dxf.dimdec, precision)
+        # ezdxf treats a reloaded DIMRND=0 as rounding to integer on
+        # regeneration. Match the displayed decimal place instead.
+        if not style.dxf.dimrnd and 0 < style.dxf.dimdec <= 8:
+            style.dxf.dimrnd = 10.0 ** -style.dxf.dimdec
+    return suffixes
+
+
 def _set_sheet_measurement_factors(doc, plan: LayoutPlan, spans, spec: DrawingSpec) -> None:
     """Retain engineering lengths when model-space geometry was placed in paper millimetres."""
     from cad_skill_core.dimension_labels import cache_generated_distance, use_measured_text
@@ -220,9 +269,17 @@ def _set_sheet_measurement_factors(doc, plan: LayoutPlan, spans, spec: DrawingSp
         return
     factors = {factor for _, factor in dimensions}
     external = bool(spec.geometry.parameters.get("projected_from_3d_file"))
+    suffixes = _gear_dimension_formats(doc, dimensions, spec) if _generated_gear(spec) else None
+
+    def set_measured_text(entity):
+        if suffixes is None:
+            return use_measured_text(entity)
+        suffix = suffixes.get(entity.dxf.get("text", ""), "")
+        return use_measured_text(entity, tolerance_suffix=suffix, allow_display_rounding=True)
+
     if factors == {1.0} and not external:
         for dimension, _ in dimensions:
-            use_measured_text(dimension)
+            set_measured_text(dimension)
             cache_generated_distance(dimension)
         return
     generated = {entity.dxf.handle for entity, _ in dimensions}
@@ -252,7 +309,7 @@ def _set_sheet_measurement_factors(doc, plan: LayoutPlan, spans, spec: DrawingSp
                     raise ValueError("Projected shaft diameter does not match printed value")
                 entity.dxf.text = "⌀<>"
         else:
-            use_measured_text(entity)
+            set_measured_text(entity)
         cache_generated_distance(entity)
 
 
@@ -262,12 +319,13 @@ def _emit_measure(
     *,
     bounds_cache: dict[tuple[object, ...], Bounds] | None = None,
     measure_views: bool = True,
+    gear: bool = False,
 ) -> tuple[LayoutPlan, tuple[tuple[int, int], ...]]:
     modelspace = doc.modelspace()
     spans: list[tuple[int, int]] = []
     for annotation in plan.annotations:
         start = len(modelspace)
-        _emit(modelspace, annotation, plan)
+        _emit(modelspace, annotation, plan, gear=gear)
         if annotation.owner_zone == "title" and (
             annotation.kind == "table-grid" or annotation.kind in _CENTERED_CELL_KINDS
         ):
@@ -1650,7 +1708,27 @@ def _emit_shaft(modelspace, annotation: AnnotationLayout, plan: LayoutPlan) -> N
     dimension.render()
 
 
-def _emit(modelspace: ezdxf.layouts.Modelspace, annotation: AnnotationLayout, plan: LayoutPlan) -> None:
+def _gear_width_text_x(annotation: AnnotationLayout, plan: LayoutPlan, outside: float) -> float:
+    """Fit a short web label between outside arrows, or clear the longer width extensions."""
+    (a, _), (b, lane) = annotation.points[:2]
+    clearance = len(annotation.text) * plan.dimension_text_height_mm * 0.425 + 0.8
+    if abs(b - a) >= 2 * clearance:
+        return (a + b) / 2
+    edges = []
+    for other in plan.annotations:
+        if (other.kind == "dimension" and other.owner_view == annotation.owner_view
+                and other.dim_kind == "aligned" and len(other.points) >= 2):
+            (x0, start), (x1, end) = other.points[:2]
+            if min(start, end) < lane < max(start, end):
+                edges.extend((x0, x1))
+    for x in sorted(edges):
+        if abs(outside - x) < clearance:
+            outside = x + clearance
+    return outside
+
+
+def _emit(modelspace: ezdxf.layouts.Modelspace, annotation: AnnotationLayout, plan: LayoutPlan,
+          *, gear: bool = False) -> None:
     if annotation.kind == "frame":
         bounds = annotation.bounds
         modelspace.add_lwpolyline([(bounds.min_x, bounds.min_y), (bounds.max_x, bounds.min_y), (bounds.max_x, bounds.max_y), (bounds.min_x, bounds.max_y)], close=True, dxfattribs={"layer": annotation.layer})
@@ -1774,7 +1852,10 @@ def _emit(modelspace: ezdxf.layouts.Modelspace, annotation: AnnotationLayout, pl
             min_h_span = 2.2 * plan.dimension_arrow_size_mm + len(annotation.text) * plan.dimension_text_height_mm * 0.75 + 3.0
             if abs(p2_x - p1_x) < min_h_span:
                 h_off = plan.dimension_arrow_size_mm * 1.8 + max(5.0, len(annotation.text) * plan.dimension_text_height_mm * 0.55)
-                dimension.set_location((max(p1_x, p2_x) + h_off, y_dim), leader=False)
+                text_x = max(p1_x, p2_x) + h_off
+                if gear:
+                    text_x = _gear_width_text_x(annotation, plan, text_x)
+                dimension.set_location((text_x, y_dim), leader=False)
             dimension.render()
     elif annotation.kind == "leader":
         modelspace.add_leader(annotation.points, dxfattribs={"layer": annotation.layer})
@@ -2007,8 +2088,19 @@ def _serialized(doc: ezdxf.document.Drawing) -> str:
 
 
 def _reload_document(doc: ezdxf.document.Drawing, content: str) -> None:
+    # ezdxf resets the local creation field on load. An in-memory layout
+    # reload also discards the filename needed to recover it on final save.
+    # Carry forward the actual paired date without binding the work copy
+    # back to the original file or estimating anything from its edit time.
+    from cad_skill_core.dxf_metadata import _original_date
+
+    created_local = _original_date(doc)
+    if created_local is None:
+        created_local = doc.header.get("$TDCREATE")
     doc.__init__()
     doc._load(tag_compiler(ascii_tags_loader(StringIO(content))))
+    if created_local is not None:
+        doc.header["$TDCREATE"] = created_local
 
 
 def _clamp(value: float, minimum: float, maximum: float) -> float:

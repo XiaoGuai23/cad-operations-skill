@@ -34,7 +34,7 @@ class InstallationTests(unittest.TestCase):
         packaged = m.BUNDLE / "skills" / self.guide
         packaged.parent.mkdir(parents=True)
         packaged.write_bytes(b"New guide")
-        self.new = {"schema": 1, "version": "2.17.2", "bundle_id": "CAD-Skill-2.17.2-Win64",
+        self.new = {"schema": 1, "version": "2.17.3", "bundle_id": "CAD-Skill-2.17.3-Win64",
                     "entries": {"cad-operations": "directory", self.guide: m.sha(b"New guide")},
                     "local_overrides": {}}
         self.old = {"schema": 1, "version": "2.16.1", "entries": {
@@ -88,6 +88,31 @@ class InstallationTests(unittest.TestCase):
         # An explicitly preserved override takes precedence over migration fingerprints.
         self.assertEqual(self.changes({self.guide: [m.sha(b"Custom guidance")]}), [])
         self.assertIn(("codex", self.guide), self.conflicts)
+
+    def test_upgrade_from_2172_preserves_preexisting_gear_guide_and_warns(self):
+        m = self.m
+        self.old["version"] = "2.17.2"
+        self.write_old()
+        folder = "cad-operations/references"
+        name = folder + "/gear-sections.md"
+        local = self.root / name
+        source = m.BUNDLE / "skills" / name
+        local.parent.mkdir()
+        source.parent.mkdir()
+        local.write_bytes(b"Workshop gear notes")
+        source.write_bytes(b"New gear rules")
+        self.new["entries"].update({folder: "directory", name: m.sha(source.read_bytes())})
+        with patch("builtins.print") as log:
+            changes = self.changes()
+        self.assertIn(("codex", name), self.conflicts)
+        log.assert_any_call("MERGE", "齿轮剖视", local, "参考新版", source, flush=True)
+        history = m.make_backup(self.roots, changes, self.conflicts)
+        m.commit(self.roots, changes)
+        self.assertEqual(local.read_bytes(), b"Workshop gear notes")
+        self.assertEqual(m.load(self.root/m.MANIFEST)["local_overrides"][name], m.sha(local.read_bytes()))
+        m.restore(self.roots, self.new["entries"], history.name, ask=False)
+        self.assertEqual(m.load(self.root/m.MANIFEST), self.old)
+        self.assertEqual(local.read_bytes(), b"Workshop gear notes")
 
     def test_legacy_no_manifest_updates_only_known_content(self):
         m = self.m

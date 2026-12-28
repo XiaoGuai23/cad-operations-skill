@@ -15,6 +15,7 @@ PREVIOUS={
     "3cc9dd26797e9f556d7d33b7bb4cff8f53346d49f899dcd3eeddb3a90b162381":"2.16.1 SW1",
     "5edb67871cba08da0c058c184b9dc4bb03c86e35c51688628ffc984576a77ec6":"2.17.0",
     "d729d080446a256da61122c588a6749af0cb26acb1447ceab77a377217b6dd41":"2.17.1",
+    "92e96710e0b1b99059d90f4201395b37b87e36d55d0a962b95acee0d8c072d3f":"2.17.2",
 }
 
 def require(ok, message):
@@ -56,6 +57,36 @@ def current_files(app,roots):
         paths.extend(p for p in folder.rglob("*") if p.is_file())
     return {str(p):sha(p) for p in paths}
 
+def check_gear_cli(run, app, home):
+    """Check a complete section, a missing rim edge and an unrecognized second view."""
+    cad=app/"cad-skill.exe"
+    good, bad=home/"零件 A.dxf", home/"零件 B.dxf"
+    run(app/"python-cad.exe","-c","""
+import sys, ezdxf
+from cad_skill_core.geometry.gear_section import SpurGearParameters, draw_gear_section
+doc=ezdxf.new("R2018")
+msp=doc.modelspace()
+wheel=SpurGearParameters(module_mm=4, teeth=41, face_width=60, bore_diameter=40,
+    hub_width=68, hub_diameter=68, rim_inner_diameter=128, web_thickness=16,
+    web_hole_count=6, web_hole_diameter=10, web_hole_pcd=98)
+entities=draw_gear_section(msp, wheel, origin=(150,120))
+doc.saveas(sys.argv[1])
+rim=next(e for e in entities if e.dxftype()=="LINE" and
+         {tuple(e.dxf.start)[:2],tuple(e.dxf.end)[:2]}=={(180,154),(180,184)})
+msp.delete_entity(rim)
+doc.saveas(sys.argv[2])
+""",good,bad)
+    before=(sha(good),sha(bad))
+    result=json.loads(run(cad,"check-gears",good,"--expect-sections",1,"--json"))
+    require(result["verified"] and result["gear_contours"]["detected"]==1 and
+            result["gear_contours"]["sections"][0]["view"]=="part",result)
+    missing=json.loads(run(cad,"check-gears",good,"--expect-sections",2,"--json",expected=2))
+    require(missing["status"]=="pending_confirmation" and not missing["verified"],missing)
+    blocked=json.loads(run(cad,"clean-copy",bad,"--check-only","--json",expected=1))
+    require(blocked["status"]=="failed" and not blocked["verified"] and
+            "GEAR_RIM_CONTOUR_MISSING" in {e["code"] for e in blocked["gear_contours"]["issues"]},blocked)
+    require((sha(good),sha(bad))==before,"Read-only checks changed the gear drawings")
+
 def check_installer(exe,home,previous=None):
     if previous is not None:
         label=PREVIOUS.get(sha(previous))
@@ -72,14 +103,14 @@ def check_installer(exe,home,previous=None):
         HOMEDRIVE=home.drive,HOMEPATH=str(home)[len(home.drive):],
         TEMP=str(tmp),TMP=str(tmp),TMPDIR=str(tmp),LOCALAPPDATA=str(home/"LocalAppData"),
         APPDATA=str(home/"AppData"),PATH=os.pathsep.join([str(win/"System32"),str(win)]))
-    def run(*args,timeout=360,answer="",reject=False):
+    def run(*args,timeout=360,answer="",reject=False,expected=0):
         p=subprocess.run(list(map(str,args)),stdout=subprocess.PIPE,stderr=subprocess.PIPE,
             text=True,encoding="utf8",errors="replace",input=answer,
             cwd=home,env=env,creationflags=subprocess.CREATE_NO_WINDOW,timeout=timeout)
         if reject:
             require(p.returncode!=0, "An older installer downgraded the package")
             return
-        if p.returncode:
+        if p.returncode!=expected:
             logs=sorted((app/"logs").glob("*.log"))
             tail=logs[-1].read_text("utf8")[-2000:] if logs else ""
             raise RuntimeError(str(p.returncode)+" "+p.stderr[-1000:]+" "+p.stdout[-500:]+"\n"+tail)
@@ -113,6 +144,9 @@ def check_installer(exe,home,previous=None):
                 "Release was not upgraded")
         require(sha(preserved)==original,"Customized workflow changed")
         require(not staged[1]["local_overrides"],"Unmodified older defaults not replaced")
+        require((roots[1]/"cad-operations/references/gear-sections.md").is_file() and
+                "--expect-sections" in run(app/"cad-skill.exe","check-gears","--help"),
+                "Upgraded installation missing gear instructions or CLI")
         info=json.loads(run(app/"cad-skill.exe","--bundle-info"))
         require(len(info["guide_differences"])==1 and Path(info["guide_differences"][0]["file"])==preserved,
                 "Missing critical merge warning")
@@ -135,6 +169,7 @@ def check_installer(exe,home,previous=None):
     initial=sorted((app/"logs").glob("*.log"))[-1].read_text("utf-8")
     proof=json.loads(next(line[5:] for line in initial.splitlines() if line.startswith("TEST ")))
     require(proof["dwg"]=="AC1032" and proof["dimensions"]==1 and proof["bylayer"] and proof["layers"]==8,proof)
+    require(proof["gear_sections"]==2,proof)
     cad=app/"cad-skill.exe"
     info=json.loads(run(cad,"--bundle-info"))
     require(info["version"]==version and info["bundle_id"]==f"CAD-Skill-{version}-Win64" and
@@ -155,6 +190,7 @@ def check_installer(exe,home,previous=None):
     for f in tree["artifacts"]:
         require(f["sha256"]==sha(home/"SW 建模"/f["name"]),"Invalid SolidWorks project artifact")
     require(run(cad,"--version")=="cad-skill "+version,"CLI version mismatch")
+    check_gear_cli(run,app,home)
     for skill in roots[0].glob("cad-*/SKILL.md"):
         guide=skill.read_text("utf-8-sig")
         require("默认交付检查" in guide and "自动规划工时" in guide and "正式出图前询问时间" not in guide,
@@ -200,6 +236,9 @@ def check_installer(exe,home,previous=None):
     untouched.write_bytes(b"keep")
     main=roots[1]/"cad-operations"/"SKILL.md"
     main.write_bytes(main.read_bytes()+b"\nLocal SOP\n")
+    gear=roots[1]/"cad-operations/references/gear-sections.md"
+    gear.write_bytes(gear.read_bytes()+b"\nGear SOP\n")
+    gear_hash=sha(gear)
     original=sha(main)
     records=history()
     before=current_files(app,roots)
@@ -207,7 +246,8 @@ def check_installer(exe,home,previous=None):
     require(edited==sha(entry) and after[0]["local_overrides"].get("cad-2d-geometry/SKILL.md")==edited,"Local edits lost")
     require(untouched.read_bytes()==b"keep" and sha(main)==original,"User files changed")
     report=json.loads(run(cad,"--bundle-info"))
-    require({Path(item["file"]) for item in report["guide_differences"]}=={main,entry},
+    require(sha(gear)==gear_hash and
+            {Path(item["file"]) for item in report["guide_differences"]}=={main,entry,gear},
             "Personalized main or companion guide not surfaced")
     require(all(Path(item["reference"]).is_file() for item in report["guide_differences"]),
             "Missing comparison guide")
@@ -217,7 +257,7 @@ def check_installer(exe,home,previous=None):
     require(len(latest)==1,"Unexpected upgrade history")
     restore(next(iter(latest)))
     require(current_files(app,roots)==before,"Reinstallation rollback changed user's files")
-    print("PASS",version,"clean install, 10 skills x 2, private CLI, DWG, SW history, exchange files, reinstallation, custom guide warnings and rollback")
+    print("PASS",version,"clean install, 10 skills x 2, private CLI, DWG, gear sections and missing edges, SW history, exchange files, reinstallation, custom guide warnings and rollback")
 
 def main():
     parser=argparse.ArgumentParser()

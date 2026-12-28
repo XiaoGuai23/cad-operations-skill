@@ -117,6 +117,7 @@ def _parser() -> argparse.ArgumentParser:
             'slotted-bracket',
             'rounded-rect',
             'spur-gear',
+            'gear-section',
             'bearing-cap',
             'ribbed-bracket',
             'custom-profile',
@@ -400,6 +401,7 @@ def _parser() -> argparse.ArgumentParser:
     acc_cmd.add_argument('--delivery-dir', type=Path, default=None, dest='delivery_output_dir', help='Persistent directory for formal DWG/PDF delivery artifacts.')
     acc_cmd.add_argument('--editability-rules', type=Path, help='Project editability rules JSON for the saved delivery DWG (--tier delivery).')
     acc_cmd.add_argument('--quality-rules', type=Path, help='Drawing quality JSON (cad-drawing-quality/v1) for light or delivery acceptance.')
+    acc_cmd.add_argument('--expect-sections', type=int, help='本次图纸至少应识别的齿轮轴向剖视数')
     acc_cmd.add_argument('--record-regression-dir', type=Path, default=None, dest='record_regression_dir')
     acc_cmd.add_argument('--case-id', default=None, dest='regression_case_id')
     acc_cmd.add_argument('--visual-gate', action='store_true', dest='visual_gate')
@@ -590,7 +592,12 @@ def _parser() -> argparse.ArgumentParser:
             autocad.add_argument("--no-autocad", action="store_false", dest="run_autocad")
             command.set_defaults(run_autocad=False)
             command.add_argument("--autocad-path", type=Path)
-    copy = commands.add_parser("clean-copy", help="检查图纸写入字段或生成独立交付副本")
+    gears = commands.add_parser("check-gears", help="只读核对齿轮零件或装配剖视的可见轮廓")
+    gears.add_argument("source", type=Path, help="DXF 或 DWG 图纸")
+    gears.add_argument("--json", action="store_true", dest="as_json")
+    copy = commands.add_parser("clean-copy", help="检查交付字段、齿轮轮廓或生成独立交付副本")
+    for cmd in (gears, copy):
+        cmd.add_argument("--expect-sections", type=int, help="至少应识别的齿轮轴向剖视数，按当次图纸核对")
     copy.add_argument("source", type=Path, help="文本 DXF 或 AC1032 DWG")
     target = copy.add_mutually_exclusive_group(required=True)
     target.add_argument("--out", type=Path, help="尚不存在的交付目录，保留原文件名")
@@ -657,17 +664,21 @@ def _dispatch(arguments: argparse.Namespace) -> int:
         else:
             print(plan_summary(plan))
         return 0
-    if arguments.command == "clean-copy":
-        from .delivery_copy import delivery_copy
+    if arguments.command in {"check-gears", "clean-copy"}:
+        from .delivery_copy import check_gear_file, delivery_copy
+        from .inspection.gear_review import describe_issue, gear_summary
 
         try:
-            result = delivery_copy(arguments.source, arguments.out)
+            if arguments.command == "check-gears":
+                result = check_gear_file(arguments.source, expected_count=arguments.expect_sections)
+            else:
+                result = delivery_copy(arguments.source, arguments.out, expected_count=arguments.expect_sections)
         except (ValueError, OSError, OverflowError) as exc:
             _write_error(str(exc), arguments.as_json)
             return 2
         if arguments.as_json:
             print(_stable_json(result))
-        else:
+        elif arguments.command == "clean-copy":
             fields = "、".join(result["writer_fields_detected"]) or "无"
             print(plan_summary(result["drawing_time_plan"]))
             print(f"可清理的写入字段为 {fields}")
@@ -675,11 +686,16 @@ def _dispatch(arguments: argparse.Namespace) -> int:
             print(f"原生尺寸 {dims['count']} 个，自动读数 {dims['measured']} 个，"
                   f"文字覆盖 {dims['overridden']} 个，隐藏读数 {dims['suppressed']} 个。"
                   "未验证轮廓联动。")
-            if arguments.out:
+            if result.get("output_path"):
                 action = "原样复制" if result["byte_identical"] else "已清理并核对"
                 print(f"{action}，交付副本位于 {result['output_path']}")
             print("原图和后台记录保持不变。")
-        return 0
+        review = result["gear_contours"]
+        if not arguments.as_json and review["status"] != "not_applicable":
+            print(gear_summary(review))
+            for issue in review["issues"]:
+                print(f"{issue['code']}  {describe_issue(issue)}")
+        return 0 if result["verified"] else (1 if review["status"] == "failed" else 2)
     if arguments.command == "validate-spec":
         return _validate_spec(arguments.path, arguments.as_json)
     if arguments.command in {"doctor", "review", "check-comments"}:
@@ -838,12 +854,23 @@ def _revision_command(arguments: argparse.Namespace) -> int:
         print(f"status: {result['status']}")
         if result.get("drawing_time_plan"):
             print(plan_summary(result["drawing_time_plan"]))
-        if result["dry_run"]:
+        review = result.get("gear_contours")
+        if review and review["status"] != "not_applicable":
+            from .inspection.gear_review import describe_issue, gear_summary
+
+            print(gear_summary(review))
+            for issue in review["issues"]:
+                print(describe_issue(issue))
+        if result.get("blocked_before_export"):
+            print("未交付修订图，原文件保持不变。")
+        elif result["dry_run"]:
             print("dry run: verified; no output published")
         else:
             print(f"output: {result['output_path']}")
             print(f"report: {Path(result['output_path']).parent / 'revision-report.json'}")
             print(f"reused: {result['reused']}")
+    if result.get("blocked_before_export"):
+        return 1 if result["status"] == "failed" else 2
     return 0
 
 
@@ -1734,6 +1761,7 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
             delivery_output_dir=eff_delivery_dir,
             editability_rules=arguments.editability_rules,
             quality_rules=arguments.quality_rules,
+            expected_gear_sections=arguments.expect_sections,
             visual_gate=bool(getattr(arguments, "visual_gate", False)),
             emit_redline_dxf_path=getattr(arguments, "emit_redline_dxf", None),
             emit_redline_png_path=getattr(arguments, "emit_redline_png", None),
@@ -2578,12 +2606,18 @@ def _write_result(command: str, result: PipelineResult, as_json: bool) -> None:
     plan = getattr(result, "drawing_time_plan", None)
     if plan is not None:
         payload["drawing_time_plan"] = plan
+    gears = getattr(result, "gear_contours", None)
+    if gears:
+        payload["gear_contours"] = gears
     if as_json:
         print(_stable_json(payload))
         return
     print(f"status: {result.status}")
     if plan is not None:
         print(plan_summary(plan))
+    if gears:
+        from .inspection.gear_review import gear_summary
+        print(gear_summary(gears))
     print(f"task: {result.task_dir}")
     print(f"audit: {result.audit_path}")
     for path in result.outputs:

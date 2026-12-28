@@ -567,6 +567,7 @@ class WebExportDwgRequest(BaseModel):
     task_id: str | None = None
     artifact_name: str = "drawing.dxf"
     output_filename: str | None = None
+    expected_gear_sections: int | None = Field(default=None, ge=1, strict=True)
     expected_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
 
 
@@ -921,6 +922,7 @@ def _dwg_conversion_error(result: dict[str, Any]) -> JSONResponse:
             "error_code": result.get("error_code"),
             "dwg_version": result.get("dwg_version"),
             "driver_reason": result.get("native_reason"),
+            **({"gear_contours": result["gear_contours"]} if result.get("gear_contours") else {}),
         },
     )
 
@@ -1943,6 +1945,7 @@ def create_mcp_http_app(
         except MCPSandboxError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         from cad_skill_core.cad_drivers.native_ops import convert_dxf_to_dwg_verified
+        from cad_skill_core.inspection.gear_review import needs_gear_review
         from cad_skill_core.revision.common import sha256_file
 
         try:
@@ -1966,9 +1969,15 @@ def create_mcp_http_app(
                 source_sha = sha256_file(source_copy)
                 if req.expected_sha256 and source_sha != req.expected_sha256.lower():
                     raise HTTPException(status_code=409, detail="图纸已更新，请刷新当前版本后重新导出。")
+                # The stable snapshot is called source.dxf. Preserve the intent
+                # of a named gear drawing without using user input as its path.
+                count = req.expected_gear_sections
+                if count is None and (needs_gear_review(src_dxf.stem) or needs_gear_review(req.output_filename or "")):
+                    count = 1
                 conv = convert_dxf_to_dwg_verified(
                     source_copy, out_dir, output_stem="exported_cad", work_dir=Path(temp) / "work",
                     preserve_default_color=True,
+                    **({"expected_gear_sections": count} if count else {}),
                 )
         except HTTPException:
             shutil.rmtree(exp_dir, ignore_errors=True)
@@ -2002,6 +2011,7 @@ def create_mcp_http_app(
             "checked_native_dimensions": conv.get("checked_native_dimensions"),
             "dwg_version": conv.get("dwg_version"),
             "conversion_driver": conv.get("driver_id"),
+            **({"gear_contours": conv["gear_contours"]} if conv.get("gear_contours") else {}),
             "artifacts": [
                 {
                     "name": final_dwg.name,

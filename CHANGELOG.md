@@ -1,5 +1,15 @@
 # CAD Operations Skill 更新记录
 
+## v2.17.3 · 齿轮零件图与减速器装配图的剖视检查
+
+[一键下载 Windows x64 整合包](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.3/CAD-Skill-2.17.3-Win64.exe) · [SHA256SUMS.txt](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.3/SHA256SUMS.txt) · [安装与升级说明](README_ZH.md#快速开始)
+
+- 齿轮零件的轴向剖视补齐轮缘凹口、轴孔和腹板孔的可见端边。剖到的材料与孔内空白分开处理，按本张图的尺寸、孔位和剖切方向绘制。
+- 减速器总装按轴身和相邻齿轮的遮挡绘制可见边。支持直通轴上的单轮和一对平行轴外啮合齿轮，保留齿宽不等时露出的部分。
+- 新绘、转绘、修订和交付时默认逐轮检查，分别核对 DXF 和回读的 DWG。漏线和穿轴问题报告剖视编号及端点。缺少预期剖视或遮挡难以判断时提示复核。
+- 对两轮齿顶实线在啮合区重叠、轴孔不对称但缺少键槽后缘投影的情况，提示核对前后顺序与端视图，保留原图。
+- 可用 `cad-skill check-gears 总装图.dwg --expect-sections 2 --json` 只读检查至少两处剖视。自动识别主要覆盖模型空间内水平或竖直的圆柱齿轮轴向剖视。详见[图例对应的画法与验收说明](references/gear-sections.md)。
+
 ## v2.17.2 · 自动规划工时、默认交付检查与原生尺寸
 
 [一键下载 Windows x64 整合包](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.2/CAD-Skill-2.17.2-Win64.exe) · [SHA256SUMS.txt](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.2/SHA256SUMS.txt) · [安装与升级说明](README_ZH.md#快速开始)

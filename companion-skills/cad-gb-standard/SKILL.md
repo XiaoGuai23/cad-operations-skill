@@ -3,7 +3,9 @@ name: cad-gb-standard
 description: Use when a 2D mechanical drawing needs GB/T sheet sizes, frame borders/margins, first-angle projection, 2:1 thick/thin lineweights, GB/T 14665 layer colors, 180×56 title block, preferred scale series, Chang-FangSong text rules, or portable enterprise institute standard packs `.cad-pack` with custom ATTRIB title blocks, countersignature bars, `.ctb` plot styles, and standard BLOCK symbol libraries (GB/T 机械制图国标与企业院标包配置：A0–A4 图幅留边、2:1 粗细线宽、图层颜色、180×56 标题栏、自定义属性块图框/会签栏/.ctb 样式表与标准件 BLOCK 符号库 `.cad-pack` 热插拔). Do not use for civil/architectural/HVAC GB/T 50114 layer profiles or direct geometry editing.
 ---
 
-# CAD GB/T Standard Profile (`v2.17.2`)
+# CAD GB/T Standard Profile (`v2.17.3`)
+
+**齿轮零件与总装。** 新绘、转绘、改图及导出前，默认按[齿轮剖视与漏线检查](../../references/gear-sections.md)逐轮核对。零件保留轮缘凹部和孔口的可见投影，总装按轴身及邻件遮挡裁剪。使用共用剖视生成器，有轴向剖视时对最终 DXF 与 DWG 分别执行 `check-gears`，根据剖切方案自动带上 `--expect-sections` 和正整数。单独的端视或外观不传 0。发现漏线在工作副本上按源图补齐并重验。未能辨认的剖视列为待复核。
 
 **默认交付检查。** 每次交付新绘、转绘或修改的 DXF / DWG，自动检查可选写入字段。没有本次结果时用 `cad-skill clean-copy 成图.dwg --check-only --json`，存在待处理字段时用 `--out 新交付目录` 生成副本并重新核验。无需用户另提要求。核对原生尺寸数量、自动读数和文字覆盖，保留原件、图纸时间和审计记录。
 

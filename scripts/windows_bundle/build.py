@@ -197,11 +197,12 @@ def runtime(repo,payload,cache,wheels,project):
     if not re.search(r"""__version__\s*=\s*["']"""+re.escape(version)+r"""["']""",(to/"__init__.py").read_text("utf-8")):
         raise ValueError("Version mismatch")
     for item in ("cad_cn.py", "cad_drivers/_libredwg_bylayer.py", "modeling3d/sw_features.py",
-                 "modeling3d/sw_delivery.py","mcp/sw_studio.py"):
+                 "modeling3d/sw_delivery.py","mcp/sw_studio.py", "geometry/gear_section.py",
+                 "geometry/gear_pair.py", "inspection/gear_contours.py", "inspection/gear_review.py"):
         if not (to/item).is_file():
             raise ValueError("Missing offline feature " + item)
     clean_guide(to/"web_assets/docs_bundle/references/mcp-server-guide.md")
-    for doc in ("local-drawing.md", "solidworks-mcp.md"):
+    for doc in ("local-drawing.md", "solidworks-mcp.md", "gear-sections.md"):
         public=(repo/"references"/doc).read_text("utf-8")
         if (to/"web_assets/docs_bundle/references"/doc).read_text("utf-8")!=public:
             raise ValueError("Resync docs_bundle/references/"+doc+" before building")

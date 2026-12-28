@@ -186,14 +186,27 @@ def project_model3d_to_drawing_spec(
         views, entities, view_indices, dims = _project_compound_3d(body, sid)
 
     elif isinstance(body, SpurGear3D):
+        # The 3D mesh already contains its slot, including when the 3D
+        # specification delegated sizing to _build_spur_gear_3d_mesh.
+        # Supply the same finished dimensions explicitly to 2D. A new
+        # standalone 2D wheel must not acquire an unrequested keyway.
+        width = body.keyway_width
+        if width is None:
+            width = round(max(4.0, body.bore_diameter * 0.28), 1)
+        depth = body.keyway_depth
+        if depth is None:
+            depth = round(max(1.8, width * 0.42), 1)
+        root_diameter = body.module_mm * (body.teeth - 2.5)
+        width = min(width, 0.82 * body.bore_diameter)
+        depth = min(depth, (root_diameter - body.bore_diameter) / 2 - 1.5)
         part = build_spur_gear_geometry(
             SpurGearParameters(
                 module_mm=body.module_mm,
                 teeth=body.teeth,
                 face_width=body.face_width,
                 bore_diameter=body.bore_diameter,
-                keyway_width=body.keyway_width,
-                keyway_depth=body.keyway_depth,
+                keyway_width=width,
+                keyway_depth=depth,
             ),
             source_id=sid,
         )

@@ -4340,6 +4340,19 @@ def _run_opensource_vector_delivery_verification_impl(
             source_graph = _standalone_delivery_graph(src, src_sha, src_doc)
     else:
         src_doc = read_dxf_readonly_cached(src, _expected_sha256=src_sha)
+    from ..inspection.gear_review import can_deliver, gear_summary, review_gears, verify_gear_readback
+
+    gear_source = review_gears(src_doc, name=src.name)
+    if not can_deliver(gear_source):
+        raise ValueError(gear_summary(gear_source))
+    gear_readback = None
+
+    def check_gear_export(reopened: Any) -> None:
+        nonlocal gear_readback
+        gear_readback = verify_gear_readback(reopened, gear_source)
+        if not can_deliver(gear_readback):
+            raise ValueError("DWG 回读  " + gear_summary(gear_readback))
+
     from .delivery_evidence import _delivery_json_path
     from .native_ops import _checked_output_stem, _publish_output_safe
     from cad_skill_core.revision.common import atomic_write_text
@@ -4874,6 +4887,7 @@ def _run_opensource_vector_delivery_verification_impl(
                 verified_dimensions = dimension_summary(rb_doc)
                 if verified_dimensions != dimension_summary(src_doc):
                     raise ValueError("缓存 DWG 的原生标注与当前源图不一致")
+                check_gear_export(rb_doc)
                 _check_delivery_file(src, src_sha)
                 published_dwg = _native_ops_mod._publish_output_safe(
                     cand_dwg_p_hit, out_root / f"{stem}.dwg", expected_sha256=dwg_sha
@@ -5058,6 +5072,7 @@ def _run_opensource_vector_delivery_verification_impl(
                         writer_error = None
                         try:
                             check_writer_fields(worker_out["raw_rb_p"])
+                            check_gear_export(rb_doc)
                             verified_dimensions = dimension_summary(rb_doc)
                             if verified_dimensions != dimension_summary(src_doc):
                                 raise ValueError("原生标注类型、数量或读数方式发生变化")
@@ -5173,6 +5188,7 @@ def _run_opensource_vector_delivery_verification_impl(
                 if dwg_reopen_ok and "_preverified_eq_rep" not in conv_dwg:
                     try:
                         check_writer_fields(rb_dxf)
+                        check_gear_export(rb_doc)
                         verified_dimensions = dimension_summary(rb_doc)
                         if verified_dimensions != dimension_summary(src_doc):
                             raise ValueError("DWG 回读后原生标注类型、数量或读数方式发生变化")
@@ -5393,6 +5409,8 @@ def _run_opensource_vector_delivery_verification_impl(
         "schema": DELIVERY_EVIDENCE_SCHEMA,
         "status": overall,
         "source_dxf_sha256": src_sha,
+        **({"gear_contours": {"source": gear_source, "readback": gear_readback}}
+           if gear_source["status"] != "not_applicable" else {}),
         **({"source_entity_graph": source_graph} if source_graph is not None else {}),
         "preloaded_source_reused": dxf_doc is not None and src_doc is dxf_doc,
         "verification_backend": "opensource_vector_closed_loop",

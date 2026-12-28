@@ -1832,7 +1832,7 @@ def _handle_revise_dxf(
     acceptance_dict: dict[str, Any] | None = None
     preview_vector_diff: dict[str, Any] | None = None
     artifacts: list[dict[str, Any]] = []
-    if args.dry_run and rev_result.get("status") != "failed":
+    if args.dry_run and rev_result.get("status") == "passed":
         try:
             with tempfile.TemporaryDirectory(prefix="cad-dryrun-rev-") as tmp_dr:
                 tmp_root = Path(tmp_dr)
@@ -1890,7 +1890,7 @@ def _handle_revise_dxf(
         "artifacts": artifacts,
     }
     sandbox.write_task_metadata(task_id, payload)
-    is_err = rev_result.get("status") == "failed" or bool(
+    is_err = rev_result.get("status") != "passed" or bool(
         acceptance_dict and acceptance_dict.get("status") == "failed"
     )
     return payload, preview_png, is_err

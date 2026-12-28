@@ -1,5 +1,7 @@
 # New 2D Mechanical Drawings (Single-View, Multi-View Orthographic & Sectional)
 
+For cylindrical gear sections in parts and assemblies, first follow the [drawing and inspection procedure](../../../references/gear-sections.md). Count the actual section views in advance. Inspect both the generated DXF and the final DWG.
+
 ## 1. Reproducible specification-driven pipeline (`run_task`)
 
 For new 2D part or assembly drawings (gears, stepped shafts, bearing caps, ribbed brackets, flanges, housings, or fixtures), run the top-level package pipeline on a task directory. It executes layout planning, deterministic DXF writing, native dimension/Ra/GD&T/BOM placement, collision auto-repair, reopen DXF audit, and verified SVG/PNG preview rendering:

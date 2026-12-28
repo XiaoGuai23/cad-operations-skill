@@ -2,7 +2,7 @@
 
 ## 用图形界面建模
 
-安装 Windows 2.17.2 一键整合包后，打开 **CAD Studio → SOLIDWORKS 工作树**。也可双击安装目录中的 `CAD SolidWorks.exe`。离线建模、预览及交换文件导出均无需启动桌面 CAD。
+安装 Windows 2.17.3 一键整合包后，打开 **CAD Studio → SOLIDWORKS 工作树**。也可双击安装目录中的 `CAD SolidWorks.exe`。离线建模、预览及交换文件导出均无需启动桌面 CAD。
 
 1. 选择“新建”中的示例，或导入 `.swmodel.json`。旧版三维参数 `model-3d-spec.json` 可在导入时转换。
 2. 在左侧展开特征和草图，在右侧改尺寸。可增加凸台、切除或孔组，调整顺序、压缩某步、回滚查看中间状态。父特征被压缩或排到子特征之后时，先修复子特征的起始参考。

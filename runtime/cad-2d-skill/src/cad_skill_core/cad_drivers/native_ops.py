@@ -1581,6 +1581,7 @@ def convert_dxf_to_dwg_verified(
     timeout_seconds: float = 120.0,
     libredwg_only: bool = True,
     preserve_default_color: bool = False,
+    expected_gear_sections: int | None = None,
 ) -> dict[str, object]:
     """Publish only after a full DWG→DXF readback and comparison with the source."""
     from cad_skill_core.dxf_safety import read_dxf_private
@@ -1594,6 +1595,12 @@ def convert_dxf_to_dwg_verified(
     from ..dimension_labels import dimension_summary
 
     doc = _validate_dxf_file(src)
+    from ..inspection.gear_review import can_deliver, gear_summary, review_gears, verify_gear_readback
+
+    contours = review_gears(doc, name=src.name, expected_count=expected_gear_sections)
+    if not can_deliver(contours):
+        return {"status": "failed", "error_code": "gear-contour-review",
+                "message_zh": gear_summary(contours), "gear_contours": contours}
     bylayer = ByLayerSelection.from_drawing(doc, include_default=preserve_default_color)
     original_dimensions = dimension_summary(doc)
     del doc
@@ -1618,6 +1625,11 @@ def convert_dxf_to_dwg_verified(
                 raise ValueError(reopened["message_zh"])
             readback = Path(str(reopened["dxf_path"]))
             reopened_doc = read_dxf_private(readback)
+            checked_gears = verify_gear_readback(reopened_doc, contours)
+            if not can_deliver(checked_gears):
+                return {"status": "failed", "error_code": "gear-contour-readback",
+                        "message_zh": "DWG 回读  " + gear_summary(checked_gears),
+                        "gear_contours": checked_gears}
             checked_dimensions = dimension_summary(reopened_doc)
             if checked_dimensions != original_dimensions:
                 raise ValueError("DWG 回读后的原生标注类型、数量或读数方式发生变化")
@@ -1645,5 +1657,6 @@ def convert_dxf_to_dwg_verified(
             }
         return {**candidate, "dwg_path": str(published), "roundtrip_verified": True,
                 "native_dimensions": checked_dimensions,
+                "gear_contours": checked_gears,
                 **({"writer_fields_remaining": []} if candidate.get("driver_id") == "libredwg" else {}),
                 **({"dimension_precision": reopened["dimension_precision"]} if "dimension_precision" in reopened else {})}

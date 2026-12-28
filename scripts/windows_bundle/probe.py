@@ -56,6 +56,8 @@ def main():
     from cad_skill_core.cad_drivers.native_ops import _find_libredwg_cli
     from cad_skill_core.cad_drivers._libredwg_plot import supported
     from cad_skill_core.geometry.dxf_writer import _add_layers, _add_linetypes
+    from cad_skill_core.geometry.gear_pair import MountedGear, draw_gear_pair_section
+    from cad_skill_core.geometry.gear_section import SpurGearParameters
     from cad_skill_core.standards import load_standard
     from cad_skill_core.mcp.http_app import create_mcp_http_app
     check(sys.flags.isolated and sys.dont_write_bytecode, "运行环境未隔离")
@@ -72,6 +74,9 @@ def main():
     router = (bundle / "skills/cad-operations/SKILL.md").read_text("utf8")
     check("solidworks-mcp.md" in router and "local-drawing.md" in router and
           "cad-cn.exe" in router and "--bundle-info" in router, "技能主指引缺少私有运行入口")
+    guide = (bundle / "skills/cad-operations/references/gear-sections.md").read_text("utf8")
+    check("gear-sections.md" in router and "check-gears" in guide and "--expect-sections" in guide,
+          "缺少齿轮剖视检查指引")
     check(installed_bridge() == bundle / "sw-bridge.exe", "SOLIDWORKS 建模组件校验失败")
     check('id="addBoss"' in editor_html() and 'id="native"' in editor_html(), "工作树页面校验失败")
     flange = rebuild(examples()["flange"])
@@ -102,13 +107,24 @@ def main():
         dim = msp.add_linear_dim(base=(0,-12),p1=(0,0),p2=(120,0),text="<>",
                                  dimstyle="DIM",dxfattribs={"layer":"DIM"})
         dim.render()
+        # Check two meshing wheels on continuous shafts in the same offline round trip.
+        pinion = SpurGearParameters(module_mm=4, teeth=24, face_width=52, bore_diameter=30)
+        wheel = SpurGearParameters(module_mm=4, teeth=41, face_width=60, bore_diameter=40,
+            hub_width=68, hub_diameter=68, rim_inner_diameter=128, web_thickness=16,
+            web_hole_count=6, web_hole_diameter=10, web_hole_pcd=98)
+        draw_gear_pair_section(msp, MountedGear(pinion, (200,120), (-70,70)),
+                               MountedGear(wheel, (330,120), (-82,76)))
         src = tmp / "probe.dxf"
         doc.saveas(src)
         out = tmp / "proof"
         result = cad_cn.run(SimpleNamespace(input=src,generated=True,out=out,
-                 dwg=True,minimum=1,frame=None,require=["中文标注"]))
+                 dwg=True,minimum=1,frame=None,require=["中文标注"],expect_sections=2))
         check(not result["errors"], "DWG 实测未通过 " + " ".join(result["errors"]))
         found = result["readback"]
+        gears = found["gear_contours"]
+        check(gears["status"] == "passed" and gears["detected"] == 2 and
+              [s["view"] for s in gears["sections"]] == ["assembly", "assembly"],
+              "双轮啮合剖视未通过 DWG 回读")
         check(found["dynamic"] == 1 and not found["object_color_overrides"] and found["CECOLOR"] == 256,
               "标注或随层颜色未通过回读")
         check(len(cad_cn.LAYERS)==8 and all(found["layers"].get(name) == aci for name,aci in cad_cn.LAYERS.values()),
@@ -116,7 +132,8 @@ def main():
         check((out / "sheet.dwg").read_bytes()[:6] == b"AC1032", "DWG 文件头不完整")
         print(json.dumps(dict(version=cad_skill_core.__version__,bundle_id=metadata["bundle_id"],
                    driver="LibreDWG 0.15",dwg="AC1032",native_desktop_checked=False,
-                   dimensions=1,layers=8,bylayer=True,sw_features=len(flange.steps),pending=result["pending"]),ensure_ascii=False))
+                   dimensions=1,layers=8,bylayer=True,gear_sections=gears["detected"],
+                   sw_features=len(flange.steps),pending=result["pending"]),ensure_ascii=False))
 
 if __name__ == "__main__":
     main()

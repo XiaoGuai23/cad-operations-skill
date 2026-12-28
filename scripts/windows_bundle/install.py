@@ -25,6 +25,7 @@ PRODUCT = "CAD-Skill.Windows.v2"
 LEGACY_PRODUCT = "CAD-Skill"
 ROUTES = {
     "cad-operations/SKILL.md": "主技能",
+    "cad-operations/references/gear-sections.md": "齿轮剖视",
     "cad-operations/references/solidworks-mcp.md": "SOLIDWORKS 工作树",
     "cad-operations/references/local-drawing.md": "中文出图",
     "cad-operations/skill-version.json": "版本记录",

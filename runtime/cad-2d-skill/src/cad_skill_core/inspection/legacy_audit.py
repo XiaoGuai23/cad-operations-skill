@@ -133,6 +133,7 @@ class LegacyAuditReport:
     summary: dict[str, int]
     issues: tuple[LegacyAuditIssue, ...] = field(default_factory=tuple)
     drawing_structure: dict[str, Any] = field(default_factory=dict)
+    gear_contours: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,6 +147,7 @@ class LegacyAuditReport:
             "summary": dict(self.summary),
             "issues": [item.to_dict() for item in self.issues],
             "drawing_structure": self.drawing_structure,
+            **({"gear_contours": self.gear_contours} if self.gear_contours else {}),
         }
 
 
@@ -1057,8 +1059,12 @@ def audit_legacy_dxf(
     insunits = int(getattr(doc, "units", 0) or 0)
     # Always perform the structural checks above. Reuse only immutable geometry
     # findings, after checking current attributes, entity order, units and tolerances.
+    from .gear_review import describe_issue, review_gears
+
+    gear_check = review_gears(doc, name=Path(resolved_str).name)
+    has_gears = gear_check["status"] != "not_applicable"
     state = None
-    if dxf_doc is not None and can_fast_struct and not structural_err_cnt and len(entities) >= 2000:
+    if not has_gears and dxf_doc is not None and can_fast_struct and not structural_err_cnt and len(entities) >= 2000:
         params = (insunits, gap_tolerance_mm, dim_rel_tol, dim_abs_tol)
         state = _planar_snapshot(entities)
         if state is not None:
@@ -1113,6 +1119,15 @@ def audit_legacy_dxf(
                 measured_value=round(measured_value, 5) if measured_value is not None else None,
                 displayed_value=round(displayed_value, 5) if displayed_value is not None else None,
             )
+        )
+
+    for finding in gear_check["issues"]:
+        a, b = finding.get("start"), finding.get("end")
+        _emit(
+            finding["code"], "error" if finding["severity"] == "error" else "warning",
+            "topology", describe_issue(finding), finding.get("handles", ()),
+            location_box=_pad_box(*a, *b, pad=pad_doc) if a and b else None,
+            suggestion_zh="核对轮缘、孔口及剖切面后的可见投影。装配按轴身遮挡裁剪，保留孔槽留白。",
         )
 
     if structural_err_cnt > 0:
@@ -2434,6 +2449,7 @@ def audit_legacy_dxf(
         summary=summary,
         issues=tuple(issues),
         drawing_structure=drawing_structure,
+        gear_contours=gear_check if has_gears else None,
     )
     if state is not None:
         with _PLANAR_LOCK:

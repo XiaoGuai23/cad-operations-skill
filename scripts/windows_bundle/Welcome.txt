@@ -1,4 +1,4 @@
-CAD Skill  ·  Windows x64 离线整合包  ·  2.17.2
+CAD Skill  ·  Windows x64 离线整合包  ·  2.17.3
 
 开始绘图
   重新打开 Codex，创建新对话。可以直接说
@@ -13,6 +13,12 @@ CAD Skill  ·  Windows x64 离线整合包  ·  2.17.2
   只检查用 cad-skill.exe clean-copy 工件.dwg --check-only
   生成副本用 cad-skill.exe clean-copy 工件.dwg --out 新交付目录
   支持文本 DXF 和 AC1032 DWG。原图、图纸时间及后台记录保持不变。
+
+齿轮剖视检查
+  零件图默认核对轮缘、轴孔和腹板孔的可见轮廓，总装图逐轮核对轴身与啮合遮挡。
+  例如图中应有两处轴向剖视，可在安装目录用 PowerShell 运行
+  .\cad-skill.exe check-gears 总装图.dwg --expect-sections 2
+  该命令只读检查。漏线会标出位置，斜剖、复杂遮挡和数量不足时应对照原图复核。
 
 SOLIDWORKS 零件建模
   在 CAD Studio 点“SOLIDWORKS 工作树”，或双击 CAD SolidWorks.exe。
@@ -49,9 +55,9 @@ SOLIDWORKS 零件建模
   .\cad-cn.exe --help
 
   请使用上面的完整相对路径，避免调用电脑里其他版本的 CAD Skill。
-  bundle_id 应显示 CAD-Skill-2.17.2-Win64。runtime 是当前运行目录。
+  bundle_id 应显示 CAD-Skill-2.17.3-Win64。runtime 是当前运行目录。
   offline_components 显示中文检查、DWG 转换、工作树等组件的实际位置。
-  guide_differences 列出十个技能主指引及出图、工作树和版本记录的差异，
+  guide_differences 列出主指引、齿轮剖视、中文出图、工作树和版本记录的差异，
   file 是本机文件，reference 是随包参考文件。分享前请遮盖个人目录名。
 
 维护

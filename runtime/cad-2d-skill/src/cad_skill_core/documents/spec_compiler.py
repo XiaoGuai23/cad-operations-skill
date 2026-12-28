@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
-from math import cos, isclose, radians, sin
+from math import cos, isclose, isfinite, radians, sin
 from pathlib import Path
 import re
 from typing import Any, Literal
@@ -24,6 +24,7 @@ from cad_skill_core.geometry.feature_graph import (
 from cad_skill_core.geometry.parametric import (
     BearingCapParameters,
     FlangeParameters,
+    GearSectionParameters,
     ParametricPartResult,
     RibbedBracketParameters,
     RoundedRectangleParameters,
@@ -32,9 +33,9 @@ from cad_skill_core.geometry.parametric import (
     SteppedShaftParameters,
     build_bearing_cap_geometry,
     build_flange_geometry,
+    build_gear_geometry,
     build_ribbed_bracket_geometry,
     build_slotted_bracket_geometry,
-    build_spur_gear_geometry,
     build_stepped_shaft_geometry,
     rounded_rectangle,
 )
@@ -51,6 +52,7 @@ PartFamily = Literal[
     "slotted-bracket",
     "rounded-rect",
     "spur-gear",
+    "gear-section",
     "bearing-cap",
     "ribbed-bracket",
     "compound-plate",
@@ -236,6 +238,236 @@ class _SourcedParam:
     iso_zone: str | None = None
 
 
+# A rim ID is not a shaft bore. Reserve compound gear labels before the generic
+# diameter, width and thickness expressions can consume just their suffixes.
+# A gearbox flange and a gear shaft are not standalone wheels. Mask only the
+# compound noun so a later explicit wheel (齿轮箱内的低速大齿轮) still wins.
+_GEAR_COMPONENT = re.compile(
+    r"齿轮\s*(?:箱|泵|端盖|法兰|轴承座|(?:传动|输入|输出|中间)?轴(?!孔|线|向))"
+    r"|\bgear[ -]*(?:box|pump|housing|flange|bearing|(?:drive\s+)?shaft(?!\s+bore))\b",
+    re.I,
+)
+_GEAR_CUE = re.compile(
+    r"齿轮|\b(?:spur|helical|webbed|shifted)[ -]?gear\b"
+    r"|\bgear\s+(?:assembly|section|tip|pitch|root|pair)\b",
+    re.I,
+)
+_GEAR_DIMENSIONS = re.compile(
+    r"齿数|模数|齿顶圆|齿根圆|\b(?:module(?:_mm)?|teeth|tip_diameter(?:_mm)?)\s*[:=|]?\s*\d",
+    re.I,
+)
+_GEARBOX_ASSEMBLY = re.compile(
+    r"(?:齿轮箱|减速器|减速机)\s*的?\s*(?:整机)?(?:总装|装配|总成)|\bgear[ -]*box\s+assembly\b",
+    re.I,
+)
+_GEAR_ASSEMBLY = re.compile(
+    r"总装|装配图|总成|(?:齿轮箱?|减速器|减速机)的?装配(?:$|[\s，,。；;])|齿轮[副组]|啮合图|\bgear(?:box)?\s*(?:pair|assembly)\b",
+    re.I,
+)
+_GEAR_FROM_ASSEMBLY = re.compile(
+    r"(?:按|从|根据|参考|对照|从中提取)[^。\n]{0,30}(?:总装图|装配图)[\s，,、：:]*"
+    r"(?:中|上|里|的|提取|单独|请|画|拆|重绘|拆绘|绘制)[^。\n]{0,26}零件图"
+)
+_GEAR_MEASURED_ONLY = re.compile(
+    r"斜齿|法向模数|螺旋齿|螺旋角|(?<!不)(?<!无)变位|非标准齿|短齿|"
+    r"\bhelical\b|\bprofile[ _-]*shift|\bnormal\s*module|(?<![a-z])m_?n\s*=|β\s*[:：=]",
+    re.I,
+)
+_GEAR_ZERO_MODIFIER = re.compile(
+    r"(?:螺旋角\s*β?|β|变位系数\s*x?)\s*(?:为|是|[=：:])?\s*[+-]?0+(?:\.0+)?(?![\d.])", re.I,
+)
+_GEAR_DIAMETERS = {
+    "tip_diameter": ("齿顶圆直径", "Tip diameter"),
+    "pitch_diameter": ("分度圆直径", "Pitch diameter"),
+    "root_diameter": ("齿根圆直径", "Root diameter"),
+}
+_WEB_HOLE = r"(?:(?:腹板|辐板|减重|减轻)(?:圆|通)?孔|(?:lightening|web)[ _-]*holes?)"
+_GEAR_COUNT_BEFORE_HOLE = re.compile(rf"(?<![\d.])(\d+)\s*(?:个|处)\s*(?:均布的?)?{_WEB_HOLE}", re.I)
+_GEAR_NONE = r"(?:无|不设|不带|没有|不打|不开|不加工|不画|no\s+)\s*"
+_GEAR_AXIS = re.compile(
+    r"(?:首孔|起始孔|第一孔)\s*(?:在|位于|相对|从)?\s*(?:端视图)?\s*"
+    r"(?P<sign>[+-]?)\s*(?P<axis>[XY])\s*轴?\s*(?P<direction>正向|负向)?"
+    r"(?:\s*(?P<rotation>逆时针|顺时针)\s*(?P<number>\d+(?:\.\d+)?)\s*(?:°|度))?"
+    r"(?!\s*(?:逆时针|顺时针|偏转|偏移))", re.I,
+)
+_GEAR_WEB_LABELS = {
+    "hub_diameter": ("轮毂直径", "Hub diameter"),
+    "hub_width": ("轮毂宽度", "Hub width"),
+    "rim_inner_diameter": ("轮缘内径", "Rim inner diameter"),
+    "web_thickness": ("腹板厚度", "Web thickness"),
+}
+_GEAR_HOLE_LABELS = {
+    "web_hole_count": ("腹板孔数", "Web hole count"),
+    "web_hole_diameter": ("腹板孔径", "Web hole diameter"),
+    "web_hole_pcd": ("腹板孔分布圆直径", "Web hole pitch circle diameter"),
+    "web_hole_angle_deg": ("腹板首孔角", "Web hole start angle"),
+}
+_GEAR_KEY_LABELS = {"keyway_width": ("键槽宽度", "Keyway width"), "keyway_depth": ("键槽深度", "Keyway depth")}
+_GEAR_LABELS = {**_GEAR_WEB_LABELS, **_GEAR_HOLE_LABELS, **_GEAR_KEY_LABELS}
+_GEAR_ASSIGN = r"\s*(?:为|是)?\s*[:：=|]?\s*"
+_GEAR_INPUT_PATTERNS = tuple(
+    (name, re.compile(rf"(?:{name}(?:_mm)?|{label}){_GEAR_ASSIGN}{_DIA_SYM}?\s*(?=[+-]?\d)", re.I))
+    for name, label in (
+        ("tip_diameter", r"齿顶(?:圆(?:直径)?|直径)|(?:tip|addendum)\s*diameter|(?<![A-Za-z])d_?a(?=\s*=)"),
+        ("pitch_diameter", r"分度圆(?:直径)?|pitch\s*(?:circle\s*)?diameter|(?<![A-Za-z])d(?=\s*=)"),
+        ("root_diameter", r"齿根(?:圆(?:直径)?|直径)|(?:root|dedendum)\s*diameter|(?<![A-Za-z])d_?f(?=\s*=)"),
+        ("hub_diameter", rf"(?:轮毂|毂)(?:外径|直径|外圆直径|径|(?=\s*{_DIA_SYM}))|hub\s*(?:diameter|OD)"),
+        ("hub_width", r"(?:轮毂|毂)(?:宽|长|厚)(?:度)?|hub\s*(?:width|length)"),
+        ("rim_inner_diameter", r"(?:轮缘|齿圈)内(?:圆直径|直径|径)|rim\s*(?:inner\s*diameter|ID)"),
+        ("web_thickness", r"(?:腹板|辐板)厚度?|web\s*thickness"),
+        ("web_hole_count", rf"{_WEB_HOLE}\s*(?:数量?|个数|count)|{_WEB_HOLE}(?=\s*\d+\s*个)"),
+        ("web_hole_diameter", rf"{_WEB_HOLE}\s*(?:直径|径|diameter|(?={_GEAR_ASSIGN}{_DIA_SYM}))"),
+        ("web_hole_pcd", rf"(?:{_WEB_HOLE}\s*)?(?:分布圆|均布圆|孔距圆|孔中心圆)(?:直径)?|{_WEB_HOLE}\s*PCD"),
+        ("web_hole_angle_deg", r"(?:首孔|起始孔|第一孔)(?:(?:方位|位置|起始)?角度?)?|起始(?:方位)?角度?|(?:hole\s*)?start\s*angle"),
+        ("keyway_width", r"键槽宽度?|keyway\s*width"),
+        ("keyway_depth", r"键槽深度?|keyway\s*depth"),
+        ("bore_diameter", r"轴孔直径|轴孔|shaft\s*bore"),
+        ("face_width", r"齿宽度?|轮缘宽度?|(?<![A-Za-z])b(?=\s*=)"),
+        ("module_mm", r"(?<![A-Za-z])m(?:_?n)?(?=\s*=)"),
+        ("teeth", r"(?<![A-Za-z])z(?=\s*=)"),
+    )
+)
+_GEAR_PAIRS = (
+    ("hub_diameter", "hub_width", re.compile(
+        rf"轮毂(?:外径|直径)?{_GEAR_ASSIGN}{_DIA_SYM}?\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?"
+        rf"(?:\s*[×xX*]\s*|[,，\s]*宽度?{_GEAR_ASSIGN})(\d+(?:\.\d+)?)"
+    )),
+    ("keyway_width", "keyway_depth", re.compile(
+        rf"键槽(?:宽(?:度)?(?:[×xX*]深)?)?{_GEAR_ASSIGN}(\d+(?:\.\d+)?)\s*(?:mm|毫米)?"
+        rf"(?:\s*[×xX*]\s*|[,，\s]*深度?{_GEAR_ASSIGN})(\d+(?:\.\d+)?)"
+    )),
+    ("web_hole_count", "web_hole_diameter", re.compile(
+        rf"{_WEB_HOLE}{_GEAR_ASSIGN}(?:均布)?\s*(\d+)\s*(?:[×xX*-]|个\s*(?:直径)?)\s*{_DIA_SYM}?\s*(\d+(?:\.\d+)?)", re.I
+    )),
+    ("web_hole_count", "web_hole_diameter", re.compile(
+        rf"(?<![\d.])(\d+)\s*(?:个|处)\s*(?:直径)?\s*{_DIA_SYM}?\s*(\d+(?:\.\d+)?)\s*(?:mm|毫米)?\s*的?\s*{_WEB_HOLE}", re.I
+    )),
+)
+
+
+def _is_gear_input(requested: PartFamily, text: str, confirmed: Mapping[str, float | int] | None) -> bool:
+    """Use one decision for reserving numeric spans and selecting the generator."""
+    if requested != "auto":
+        return requested in {"spur-gear", "gear-section"}
+    if _GEARBOX_ASSEMBLY.search(text) and not _GEAR_FROM_ASSEMBLY.search(text):
+        return True
+    remaining, other = _GEAR_COMPONENT.subn(" ", text)
+    if other:
+        remaining = re.sub(r"(?:配套|配合|匹配|所配)的?齿轮(?=\s*(?:模数|齿数|参数|[:：]))", "", remaining)
+    if _GEAR_CUE.search(remaining):
+        return True
+    if other and not re.search(r"(?:低速|高速|从动|主动)[大小]轮", remaining):
+        return False
+    return bool(
+        _GEAR_DIMENSIONS.search(text)
+        or (re.search(r"(?<![A-Za-z])m(?:_?n)?\s*=\s*\d", text, re.I)
+            and re.search(r"(?<![A-Za-z])z\s*=\s*\d", text, re.I))
+        or {"module_mm", "teeth", "tip_diameter", "tip_diameter_mm"} & (confirmed or {}).keys()
+    )
+
+
+def _record_gear_parameters(
+    params: dict[str, list[_SourcedParam]], line: str, source_id: str, locator: str,
+) -> list[tuple[int, int]]:
+    """Reserve gear-specific numeric spans in both the brief and the one-shot reply."""
+    claimed: list[tuple[int, int]] = []
+    for count in _GEAR_COUNT_BEFORE_HOLE.finditer(line):
+        _record_param(params, "web_hole_count", float(count[1]), None, None, source_id, locator)
+        claimed.append(count.span(1))
+    # In the right-hand end view, phase zero is the upper half of the axial cut.
+    for orient in _GEAR_AXIS.finditer(line):
+        if not (orient["sign"] or orient["direction"] or orient["rotation"]):
+            continue
+        angle = 270 if orient["axis"].upper() == "X" else 0
+        if orient["direction"] == "负向" or orient["sign"] == "-":
+            angle += 180
+        delta = float(orient["number"] or 0)
+        angle += -delta if orient["rotation"] == "顺时针" else delta
+        _record_param(params, "web_hole_angle_deg", angle % 360, None, None, source_id, locator, raw_label=orient[0])
+        claimed.append(orient.span())
+    for first, second, pattern in _GEAR_PAIRS:
+        for pair in pattern.finditer(line):
+            for index, key in enumerate((first, second), start=1):
+                number = _NUMBER_TOL_RE.match(line, pair.start(index))
+                upper, lower, zone = (
+                    _parse_tolerances_and_zone(number, param_name=key)
+                    if number and index == 2 else (None, None, None)
+                )
+                _record_param(params, key, float(pair[index]), upper, lower, source_id, locator, iso_zone=zone)
+                claimed.append(pair.span(index))
+    for key, pattern in _GEAR_INPUT_PATTERNS:
+        for label in pattern.finditer(line):
+            start = label.end()
+            if any(low <= start < high for low, high in claimed):
+                continue
+            sign = line[start] if line[start] in "+-" else ""
+            number = _NUMBER_TOL_RE.match(line, start + len(sign))
+            if number is None:
+                continue
+            val = float(sign + number["val"])
+            upper, lower, zone = _parse_tolerances_and_zone(
+                number, nominal_val=val, has_dia_prefix=key.endswith("diameter"), param_name=key,
+            )
+            _record_param(params, key, val, upper, lower, source_id, locator, raw_label=label[0], iso_zone=zone)
+            claimed.append((start, number.end()))
+    return claimed
+
+
+def _merge_gear_hole_names(params: dict[str, list[_SourcedParam]]) -> None:
+    """Canonicalise generic hole notations before resolving conflicts and replacements."""
+    for name in ("hole_count", "hole_diameter"):
+        if name in params:
+            params.setdefault("web_" + name, []).extend(params.pop(name))
+    for row in params.pop("bolt_circle_diameter", ()):
+        # The gear pitch circle (节圆) is not the bolt circle of the web holes.
+        if "节圆" not in row.raw_label and (row.raw_label or "web_hole_count" in params):
+            params.setdefault("web_hole_pcd", []).append(row)
+
+
+def _gear_section_options(
+    text: str, params: dict[str, _SourcedParam], missing: list[str], conflicts: list[str],
+    *, measured: bool,
+) -> dict[str, float | int]:
+    """Require actual section dimensions whenever the brief describes a recessed gear."""
+    def require(key: str, label: str) -> None:
+        if key not in params:
+            missing.append(f"齿轮剖视缺少{label} ({key})")
+
+    options = {key: params[key].value for key in _GEAR_LABELS if key in params}
+    hole_count = options.get("web_hole_count")
+    no_holes = re.search(rf"{_GEAR_NONE}{_WEB_HOLE}", text, re.I)
+    positive = re.sub(rf"{_GEAR_NONE}(?:{_WEB_HOLE}|腹板|辐板|轮毂|键槽|keyway)", "", text, flags=re.I)
+    holes = bool(hole_count or (set(options) & _GEAR_HOLE_LABELS.keys()) - {"web_hole_count"}
+                 or re.search(_WEB_HOLE, positive, re.I))
+    if no_holes and (hole_count or any(k in options for k in ("web_hole_pcd", "web_hole_diameter"))):
+        conflicts.append("无减重孔的要求与腹板孔参数冲突 (web_hole_count)")
+    for feature, key in (("腹板|辐板", "web_thickness"), ("轮毂", "hub_diameter"), ("键槽|keyway", "keyway_width")):
+        if options.get(key) and re.search(rf"{_GEAR_NONE}(?:{feature})(?!(?:圆|通)?孔)", text, re.I):
+            conflicts.append(f"已排除的结构与{_GEAR_LABELS[key][0]}参数冲突 ({key})")
+    if not no_holes and holes and hole_count != 0:
+        for key in ("web_hole_count", "web_hole_diameter", "web_hole_pcd"):
+            require(key, _GEAR_HOLE_LABELS[key][0])
+    if hole_count is not None:
+        if not float(hole_count).is_integer() or hole_count < 0:
+            conflicts.append("腹板孔数应为非负整数 (web_hole_count)")
+        else:
+            options["web_hole_count"] = int(hole_count)
+
+    web = (holes or bool(set(options) & _GEAR_WEB_LABELS.keys())
+           or bool(re.search(r"轮毂|腹板|辐板|轮缘(?:内|(?:径向)?厚)|webbed\s+gear", positive, re.I)))
+    if web or measured:
+        require("face_width", "齿宽")
+        require("bore_diameter", "轴孔直径")
+    if web:
+        for key, (label, _) in _GEAR_WEB_LABELS.items():
+            require(key, label)
+
+    if set(options) & _GEAR_KEY_LABELS.keys() or re.search(r"键槽|\bkeyway\b", positive, re.I):
+        for key, (label, _) in _GEAR_KEY_LABELS.items():
+            require(key, label)
+    return options
+
+
 def compile_spec_from_files(
     paths: Sequence[Path],
     *,
@@ -355,6 +587,7 @@ def compile_spec_from_fragments(
 
     first_source_id = fragments[0].id[:16]
     all_text = "\n".join(frag.text for frag in fragments)
+    gear_input = _is_gear_input(part_family, all_text + "\n" + (supplemental_text or ""), confirmed_parameters)
     has_cjk = bool(_CJK_RE.search(all_text))
     resolved_lang: Literal["en", "zh"] = (
         ("zh" if has_cjk else "en") if title_block_language == "auto" else title_block_language
@@ -465,6 +698,8 @@ def compile_spec_from_fragments(
                     }
                 )
 
+        claimed_num_spans = _record_gear_parameters(params, line, sid, frag.locator) if gear_input else []
+
         # Table row parsing ("col1 | col2 | ...")
         if "|" in line:
             cols = [c.strip() for c in line.split("|") if c.strip()]
@@ -493,11 +728,9 @@ def compile_spec_from_fragments(
                         parts_list.append(part_entry)
                         drawing_type = "assembly"
                         continue
-            if len(cols) >= 2:
+            if len(cols) >= 2 and not claimed_num_spans:
                 key_col, val_col = cols[0], " ".join(cols[1:])
                 _extract_parameters_from_pair(key_col, val_col, sid, frag.locator, params)
-
-        claimed_num_spans: list[tuple[int, int]] = []
 
         # Inline counterbore extraction first ("沉孔Φ18深6", "4×Φ12 / 4×Φ18深6", "⌴Φ18深6", "C-BORE Φ18x6")
         for m_slcb in _SLASH_COUNTERBORE_RE.finditer(line):
@@ -687,6 +920,8 @@ def compile_spec_from_fragments(
                 chosen = extra
         return chosen
 
+    if gear_input:
+        _merge_gear_hole_names(params)
     resolved_params = {name: resolve_parameter(name, entries) for name, entries in sorted(params.items())}
 
     # Apply one-shot supplemental follow-up reply / confirmed parameters with full provenance
@@ -719,7 +954,7 @@ def compile_spec_from_fragments(
                 selected_material = {"text": mat_txt, "source_id": s_id}
                 mat_prefix = "材料：" if resolved_lang == "zh" else "Material: "
                 technical_notes.append({"text": f"{mat_prefix}{mat_txt}", "source_id": s_id})
-            s_claimed: list[tuple[int, int]] = []
+            s_claimed = _record_gear_parameters(supp_params, s_line, s_id, s_loc) if gear_input else []
             for m_slcb in _SLASH_COUNTERBORE_RE.finditer(s_line):
                 th_c_s = float(m_slcb.group("th_count"))
                 th_d_s = float(m_slcb.group("th_dia"))
@@ -823,7 +1058,10 @@ def compile_spec_from_fragments(
                         tu, tl, sz = _parse_tolerances_and_zone(
                             nm, nominal_val=sval, has_dia_prefix=has_dia_s, param_name=pname
                         )
-                        _record_param(supp_params, pname, sval, tu, tl, s_id, s_loc, iso_zone=sz)
+                        _record_param(supp_params, pname, sval, tu, tl, s_id, s_loc,
+                                      raw_label=match[0].strip() if gear_input else "", iso_zone=sz)
+        if gear_input:
+            _merge_gear_hole_names(supp_params)
         for pname, s_entries in supp_params.items():
             # A follow-up may resolve a previous conflict, but its own values
             # must agree before the drawing can be published.
@@ -849,6 +1087,9 @@ def compile_spec_from_fragments(
             if raw_val is None:
                 continue
             fval = float(raw_val)
+            if gear_input and (isinstance(raw_val, bool) or not isfinite(fval)):
+                conflicts.append(f"齿轮参数需要有限数值 ({k})")
+                continue
             c_loc = f"confirmed_parameters.{k}"
             c_id = hashlib.sha256(f"confirmed-param:{k}:{fval:g}".encode("utf-8")).hexdigest()[:16]
             provenance_map[c_id] = {
@@ -857,11 +1098,26 @@ def compile_spec_from_fragments(
                 "locator": c_loc,
                 "confidence": 1.0,
             }
+            if gear_input:
+                k = {"hole_count": "web_hole_count", "hole_diameter": "web_hole_diameter",
+                     "bolt_circle_diameter": "web_hole_pcd"}.get(k, k)
+                if k.endswith("_mm") and k[:-3] in {*_GEAR_LABELS, *_GEAR_DIAMETERS, "face_width", "bore_diameter"}:
+                    k = k[:-3]
             resolved_params[str(k)] = _SourcedParam(fval, None, None, c_id, c_loc)
             conflicts = [c for c in conflicts if f"parameter '{k}' conflict:" not in c]
 
     # Infer part family if "auto"
-    inferred_family = _infer_family(part_family, all_text, resolved_params, shaft_steps)
+    inferred_family = _infer_family(part_family, all_text, resolved_params, shaft_steps, gear_input=gear_input)
+    if gear_input and _GEAR_FROM_ASSEMBLY.search(all_text) and not parts_list:
+        drawing_type = "part"
+    elif gear_input and (drawing_type == "assembly" or _GEAR_ASSEMBLY.search(all_text)):
+        # The single-wheel generator has no assembly coordinates or occlusion model.
+        drawing_type = "assembly"
+        inferred_family = "gear-assembly"
+        missing.append(
+            "齿轮总装需按轴系布置逐件投影，请提供各齿轮尺寸、轴线位置、轴径、轴向位置和装配遮挡关系"
+            " / Gear assembly requires each gear profile, shaft locations and diameters, axial positions and occlusions"
+        )
 
     if inferred_family == "flange":
         # Numeric confirmations can resolve choices but cannot change which
@@ -920,6 +1176,8 @@ def compile_spec_from_fragments(
     view_indices: dict[str, list[int]] = {}
     dimensions_dump: list[dict[str, Any]] = []
     geo_params: dict[str, Any] = {k: v.value for k, v in resolved_params.items()}
+    if inferred_family == "gear-assembly":
+        geo_params["part_family"] = inferred_family
     param_prov_items: list[dict[str, Any]] = []
 
     def _prov_fields(sid: str | None, loc_override: str | None = None) -> tuple[str | None, str | None, str | None]:
@@ -1313,54 +1571,108 @@ def compile_spec_from_fragments(
             except ValueError as exc:
                 conflicts.append(f"slotted-bracket geometric constraint violation: {exc}")
 
-    elif inferred_family == "spur-gear":
+    elif inferred_family in {"spur-gear", "gear-section"}:
         m_p = resolved_params.get("module_mm")
         z_p = resolved_params.get("teeth")
-        if m_p is None:
-            missing.append("missing required parameter for spur-gear: module_mm")
-        if z_p is None:
-            missing.append("missing required parameter for spur-gear: teeth")
-        if m_p is not None and z_p is not None:
-            z_int = int(round(z_p.value))
-            pitch_d = round(m_p.value * z_int, 4)
-            tip_d = round(m_p.value * (z_int + 2.0), 4)
-            root_d = round(m_p.value * (z_int - 2.5), 4)
-            fw = resolved_params["face_width"].value if "face_width" in resolved_params else (resolved_params["thickness"].value if "thickness" in resolved_params else round(m_p.value * 9.0, 1))
-            bd = resolved_params["bore_diameter"].value if "bore_diameter" in resolved_params else round(max(16.0, m_p.value * z_p.value * 0.26), 1)
-            _rec_user("module_mm", "模数", "Module", m_p.value, m_p, unit="mm", affects_mating=True)
-            _rec_user("teeth", "齿数", "Teeth", z_int, z_p, unit="", affects_mating=True)
-            _rec_derived("pitch_diameter", "分度圆", "Pitch Diameter", pitch_d, f"d = m×z = {m_p.value:g}×{z_int}", m_p.source_id, unit="mm", affects_mating=True)
-            _rec_derived("tip_diameter", "齿顶圆", "Tip Diameter", tip_d, f"da = m×(z+2) = {m_p.value:g}×{z_int + 2}", m_p.source_id, unit="mm", affects_mating=False)
-            _rec_derived("root_diameter", "齿根圆", "Root Diameter", root_d, f"df = m×(z-2.5) = {m_p.value:g}×{z_int - 2.5:g}", m_p.source_id, unit="mm", affects_mating=False)
-            if "face_width" in resolved_params:
-                _rec_user("face_width", "齿宽", "Face Width", fw, resolved_params["face_width"], unit="mm", affects_mating=True)
-            elif "thickness" in resolved_params:
-                _rec_user("face_width", "齿宽", "Face Width", fw, resolved_params["thickness"], unit="mm", affects_mating=True)
-            else:
-                _rec_assumed("face_width", "齿宽", "Face Width", fw, "9×m 经验示意值", unit="mm", affects_mating=True)
-            if "bore_diameter" in resolved_params:
-                _rec_user("bore_diameter", "轴孔", "Bore Diameter", bd, resolved_params["bore_diameter"], unit="mm", affects_mating=True)
-            else:
-                _rec_assumed("bore_diameter", "轴孔", "Bore Diameter", bd, "max(16, 0.26×m×z) 经验示意值", unit="mm", affects_mating=True)
-            try:
-                built = build_spur_gear_geometry(
-                    SpurGearParameters(
-                        module_mm=m_p.value,
-                        teeth=z_int,
-                        face_width=fw,
-                        bore_diameter=bd,
-                    ),
-                    source_id=m_p.source_id,
+        supplied = {key: resolved_params[key] for key in _GEAR_DIAMETERS if key in resolved_params}
+        direct = (
+            inferred_family == "gear-section"
+            or _GEAR_MEASURED_ONLY.search(_GEAR_ZERO_MODIFIER.sub("", all_text)) is not None
+            or any(resolved_params[k].value for k in (
+                "helix_angle", "helix_angle_deg", "profile_shift", "profile_shift_coefficient", "normal_module_mm",
+            ) if k in resolved_params)
+            or len(supplied) == 3
+            or (bool(supplied) and (m_p is None or z_p is None))
+        )
+        if z_p is not None:
+            if not z_p.value.is_integer() or z_p.value <= 0:
+                conflicts.append("齿数应为正整数 (teeth)")
+        if m_p is not None:
+            if m_p.value <= 0:
+                conflicts.append("模数应为正数 (module_mm)")
+            _rec_user("module_mm", "模数", "Module", m_p.value, m_p)
+        if z_p is not None and z_p.value.is_integer():
+            _rec_user("teeth", "齿数", "Teeth", int(z_p.value), z_p, unit="")
+        for key, param in supplied.items():
+            _rec_user(key, *_GEAR_DIAMETERS[key], param.value, param)
+
+        if direct:
+            for key, (label, _) in _GEAR_DIAMETERS.items():
+                if key not in supplied:
+                    missing.append(f"请按原图提供{label} ({key})，不套用标准直齿公式")
+        else:
+            if m_p is None:
+                missing.append("missing required parameter for spur-gear: module_mm")
+            if z_p is None:
+                missing.append("missing required parameter for spur-gear: teeth")
+            if m_p and z_p and not conflicts:
+                m, z = m_p.value, int(z_p.value)
+                for key, label, en, factor, formula in (
+                    ("pitch_diameter", "分度圆", "Pitch Diameter", z, "d = m×z"),
+                    ("tip_diameter", "齿顶圆", "Tip Diameter", z + 2, "da = m×(z+2)"),
+                    ("root_diameter", "齿根圆", "Root Diameter", z - 2.5, "df = m×(z-2.5)"),
+                ):
+                    if key not in supplied:
+                        _rec_derived(key, label, en, round(m * factor, 4), f"{formula} = {m:g}×{factor:g}",
+                                     m_p.source_id, affects_mating=key == "pitch_diameter")
+                    elif not isclose(supplied[key].value, m * factor, abs_tol=1e-6):
+                        conflicts.append(f"{label} ({key}) 与标准直齿参数不符，请提供原图的齿顶圆、分度圆和齿根圆直径")
+
+        gear_options = _gear_section_options(all_text, resolved_params, missing, conflicts, measured=direct)
+        for hole_key, pattern in (("web_hole_count", _UNCERTAIN_FLANGE_COUNT_RE),
+                                  ("web_hole_diameter", _UNCERTAIN_FLANGE_DIAMETER_RE)):
+            entry = resolved_params.get(hole_key)
+            if entry and pattern.search(all_text) and provenance_map[entry.source_id]["file"] != "confirmed-parameters":
+                if hole_key not in supp_params or pattern.search(supplemental_text or ""):
+                    missing.append(f"请明确唯一的{_GEAR_HOLE_LABELS[hole_key][0]} ({hole_key})")
+        for key, value in gear_options.items():
+            unit = {"web_hole_count": "个", "web_hole_angle_deg": "°"}.get(key, "mm")
+            _rec_user(key, *_GEAR_LABELS[key], value, resolved_params[key], unit=unit)
+        face = resolved_params.get("face_width") or resolved_params.get("thickness")
+        bore = resolved_params.get("bore_diameter")
+        if face:
+            _rec_user("face_width", "齿宽", "Face Width", face.value, face)
+        if bore:
+            _rec_user("bore_diameter", "轴孔", "Bore Diameter", bore.value, bore)
+        if not missing and not conflicts:
+            if gear_options.get("web_hole_count") and "web_hole_angle_deg" not in gear_options:
+                _rec_assumed(
+                    "web_hole_angle_deg", *_GEAR_HOLE_LABELS["web_hole_angle_deg"], 0,
+                    "从主剖上侧对应的端视图 +Y 轴逆时针量取，首孔相位待确认", unit="°", affects_mating=True,
                 )
+            try:
+                if direct:
+                    assert face and bore
+                    gear = GearSectionParameters(
+                        **{key: p.value for key, p in supplied.items()},
+                        face_width=face.value, bore_diameter=bore.value, **gear_options,
+                    )
+                    gear_source = supplied["pitch_diameter"].source_id
+                else:
+                    assert m_p and z_p
+                    fw = face.value if face else round(m_p.value * 9.0, 1)
+                    bd = bore.value if bore else round(max(16.0, m_p.value * z_p.value * 0.26), 1)
+                    if not face:
+                        _rec_assumed("face_width", "齿宽", "Face Width", fw, "9×m 经验示意值")
+                    if not bore:
+                        _rec_assumed("bore_diameter", "轴孔", "Bore Diameter", bd, "max(16, 0.26×m×z) 经验示意值")
+                    gear = SpurGearParameters(
+                        module_mm=m_p.value, teeth=int(z_p.value), face_width=fw, bore_diameter=bd, **gear_options,
+                    )
+                    gear_source = m_p.source_id
+                built = build_gear_geometry(gear, source_id=gear_source)
                 requested_views = built.views
                 entities_dump = [e.model_dump(mode="json") for e in built.entities]
                 view_indices = built.view_entity_indices
                 dimensions_dump = _attach_tolerances(built.dimensions, resolved_params, param_prov_items)
                 geo_params.update(built.parameters)
                 if project_name is None:
-                    project_name = "直齿圆柱齿轮" if resolved_lang == "zh" else "Spur Gear"
+                    if direct:
+                        project_name = "圆柱齿轮" if resolved_lang == "zh" else "Cylindrical Gear"
+                    else:
+                        project_name = "直齿圆柱齿轮" if resolved_lang == "zh" else "Spur Gear"
             except ValueError as exc:
-                conflicts.append(f"spur-gear geometric constraint violation: {exc}")
+                conflicts.append(f"{inferred_family} geometric constraint violation: {exc}")
 
     elif inferred_family == "bearing-cap":
         od_p = resolved_params.get("outer_diameter")
@@ -2094,16 +2406,21 @@ def _infer_family(
     all_text: str,
     params: dict[str, _SourcedParam],
     shaft_steps: list[tuple[float, float, str]],
+    *,
+    gear_input: bool,
 ) -> str:
     if requested != "auto":
         return "compound-plate" if requested == "compound_plate" else requested
-    if "module_mm" in params or "teeth" in params or re.search(r"齿轮|spur\s*gear|圆柱齿轮", all_text, re.IGNORECASE):
+    if gear_input:
         return "spur-gear"
     if "spigot_diameter" in params or re.search(r"轴承(?:透|闷|端)?盖|端盖|bearing\s*cap", all_text, re.IGNORECASE):
         return "bearing-cap"
     if "rib_thickness" in params or re.search(r"加强筋|肋板|直角支座|L型支座|ribbed\s*bracket", all_text, re.IGNORECASE):
         return "ribbed-bracket"
-    if shaft_steps or re.search(r"阶梯轴|传动轴|转轴|主轴|轴类零件|stepped\s*shaft|\bshaft\b", all_text, re.IGNORECASE):
+    if shaft_steps or re.search(
+        r"阶梯轴|传动轴|转轴|主轴|轴类零件|齿轮(?:输入|输出|中间)?轴(?!承|孔|线|向)|stepped\s*shaft|\bshaft\b",
+        all_text, re.IGNORECASE,
+    ):
         return "stepped-shaft"
     if "outer_diameter" in params or re.search(r"法兰|flange", all_text, re.IGNORECASE):
         return "flange"

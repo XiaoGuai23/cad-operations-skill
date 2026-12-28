@@ -401,6 +401,22 @@ def apply_revision(source: Path, plan: dict | Path, output_dir: Path, *, dry_run
     else:
         plan = deepcopy(plan)
     source, digest, doc = _source(source)
+    from ..inspection.gear_review import can_deliver, gear_summary, review_gears
+
+    original_gears = review_gears(doc, name=source.name)
+
+    def gear_review(candidate_doc, report):
+        # Preserve unrelated content. An edit can meet its local constraints
+        # and still leave a gear incomplete. Never publish that as approved.
+        check = review_gears(candidate_doc, name=source.name, expected_count=original_gears["detected"] or None)
+        report["gear_contours"] = check
+        if not can_deliver(check):
+            report.update(status=check["status"], checks_passed=False, message_zh=gear_summary(check),
+                          candidate_sha256=report.get("output_sha256"), new_sha256=digest,
+                          output_path=None, output_sha256=None, blocked_before_export=True)
+            return False
+        return True
+
     if sha256_file(source) != digest:
         raise RevisionError('baseline changed while reading the drawing')
     tolerance = _validate(plan, digest, doc)
@@ -422,6 +438,7 @@ def apply_revision(source: Path, plan: dict | Path, output_dir: Path, *, dry_run
         raise RevisionError('output must not be a symbolic link or junction')
     if os.path.lexists(output) and not dry_run:
         reused = _reuse(output, digest, plan_hash, ledger_hash)
+        gear_review(read_dxf_private(output / "drawing.dxf"), reused)
         if sha256_file(source) != digest:
             raise RevisionError('baseline changed while verifying the existing revision')
         return reused
@@ -534,6 +551,8 @@ def apply_revision(source: Path, plan: dict | Path, output_dir: Path, *, dry_run
                   'native_interaction_tested': False}
         from ..drawing_effort import drawing_plan
         report["drawing_time_plan"] = drawing_plan(doc, changes=len(entries))
+        if not gear_review(doc, report):
+            return report
         if ledger is not None:
             report.update(ledger_sha256=ledger_hash, comment_checks=comment_checks)
             if not dry_run:

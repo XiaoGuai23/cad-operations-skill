@@ -94,14 +94,17 @@ _DIAMETER_TOKEN_RE = re.compile(
 
 
 def _discover_companion_file(base_dir: Path, candidates: Sequence[str]) -> Path | None:
-    root = base_dir.resolve()
     for name in candidates:
         p = base_dir / name
         try:
-            rp = p.resolve()
+            # Avoid walking every parent component on Windows for the
+            # common case of a sheet without optional companion reports.
+            if not p.is_file():
+                continue
+            rp = p.resolve(strict=True)
         except OSError:
             continue
-        if rp.is_relative_to(root) and rp.is_file():
+        if rp.is_relative_to(base_dir.resolve()) and rp.is_file():
             return rp
     return None
 
@@ -516,7 +519,9 @@ def _cross_check_geometry_associations(
     try:
         from cad_skill_core.revision.post_verify import resolve_document_dimlfac
 
-        doc_dimlfac_default = resolve_document_dimlfac(doc)
+        # The first pass already visited every modelspace entity. Without
+        # dimensions, the resolver goes straight to the document factor.
+        doc_dimlfac_default = resolve_document_dimlfac(doc) if has_dim else resolve_effective_dimlfac(doc, None)
     except Exception:
         doc_dimlfac_default = 1.0
 
@@ -1673,15 +1678,51 @@ def _verify_feature_and_bom_expectations_on_dxf(doc: Any, raw_spec: dict[str, An
     return mismatches
 
 
-_AuditSummary = tuple[bool, int, int, float, tuple[LegacyAuditIssue, ...], str, tuple[tuple[str, int], ...]]
-_DXF_AUDIT_SUMMARY_CACHE: OrderedDict[tuple[str, int, bool], _AuditSummary] = OrderedDict()
+_AuditSummary = tuple[
+    bool, int, int, float, tuple[LegacyAuditIssue, ...], str, tuple[tuple[str, int], ...], str | None,
+]
+_DXF_AUDIT_SUMMARY_CACHE: OrderedDict[tuple[str, int, bool, bool], _AuditSummary] = OrderedDict()
 _DXF_AUDIT_SUMMARY_LOCK = threading.Lock()
+_EDITABILITY_SUMMARIES: OrderedDict[tuple[str, int, bool, bool], str] = OrderedDict()
+
+
+def _sheet_facts(doc: Any, digest: str, *, annotation_review: bool, light: bool) -> tuple[dict, dict]:
+    """Avoid a second full entity and layout walk for an unchanged large sheet.
+
+    Use the content-bound read-only parse. Never reuse an acceptance outcome,
+    reference check, project rule, gear count requirement or delivery artifact.
+    """
+    from ..drawing_effort import drawing_plan
+
+    large = len(doc.entitydb) >= 2000
+    key = (digest, id(doc), annotation_review, light)
+    if large:
+        with _DXF_AUDIT_SUMMARY_LOCK:
+            encoded = _EDITABILITY_SUMMARIES.get(key)
+            if encoded is not None:
+                _EDITABILITY_SUMMARIES.move_to_end(key)
+        if encoded is not None:
+            native, plan = json.loads(encoded)
+            return native, plan
+    native = inspect_native_editability(doc, require_geometry=not annotation_review, allow_dimension_sample=light)
+    plan = drawing_plan(doc, native=native)
+    if large and not native["findings"]:
+        encoded = json.dumps((native, plan), ensure_ascii=False, allow_nan=False)
+        if len(encoded) <= 65536:
+            with _DXF_AUDIT_SUMMARY_LOCK:
+                _EDITABILITY_SUMMARIES[key] = encoded
+                _EDITABILITY_SUMMARIES.move_to_end(key)
+                while len(_EDITABILITY_SUMMARIES) > 64:
+                    _EDITABILITY_SUMMARIES.popitem(last=False)
+    return native, plan
 
 
 def _get_cached_dxf_audit_summary(
     dxf_path: Path, dxf_sha: str, doc: Any, *, include_topology: bool = False,
 ) -> _AuditSummary:
-    key = (dxf_sha, id(doc), include_topology)
+    from .gear_review import needs_gear_review
+
+    key = (dxf_sha, id(doc), include_topology, needs_gear_review(dxf_path.stem))
     with _DXF_AUDIT_SUMMARY_LOCK:
         hit = _DXF_AUDIT_SUMMARY_CACHE.get(key)
         if hit is not None:
@@ -1709,8 +1750,13 @@ def _get_cached_dxf_audit_summary(
     issues = tuple(issue for issue in legacy.issues if issue.code in retained)
     # Retain only immutable counts, never an entire drawing's advisory findings.
     counts = tuple(sorted(Counter(issue.code for issue in legacy.issues).items()))
-    res = (bool(aud.has_errors), len(aud.errors), len(aud.fixes), legacy.health_score, issues, legacy.status, counts)
-    if len(issues) > 256:
+    # Share the same geometry scan. Serialize nested evidence so a consumer
+    # editing this report cannot accidentally change the next acceptance.
+    gears = getattr(legacy, "gear_contours", None)
+    encoded = json.dumps(gears, ensure_ascii=False, allow_nan=False) if gears else None
+    res = (bool(aud.has_errors), len(aud.errors), len(aud.fixes), legacy.health_score,
+           issues, legacy.status, counts, encoded)
+    if len(issues) > 256 or (encoded is not None and len(encoded) > 65536):
         return res
     with _DXF_AUDIT_SUMMARY_LOCK:
         _DXF_AUDIT_SUMMARY_CACHE[key] = res
@@ -1797,6 +1843,7 @@ def run_unified_acceptance(
     delivery_output_dir: Path | str | None = None,
     editability_rules: Path | str | None = None,
     quality_rules: Path | str | None = None,
+    expected_gear_sections: int | None = None,
     visual_gate: bool = False,
     emit_redline_dxf_path: Path | str | None = None,
     emit_redline_png_path: Path | str | None = None,
@@ -2048,11 +2095,7 @@ def run_unified_acceptance(
         quality.dimensions is not None or quality.required_title_fields
         or quality.reject_damaged_text or quality.require_glyph_coverage
     ))
-    native = inspect_native_editability(
-        doc, require_geometry=not annotation_review, allow_dimension_sample=tier == "light",
-    )
-    from ..drawing_effort import drawing_plan
-    effort = drawing_plan(doc, native=native)
+    native, effort = _sheet_facts(doc, dxf_sha, annotation_review=annotation_review, light=tier == "light")
     if (annotation_review and quality.reject_damaged_text and not native["native_geometry_count"]
             and not native["native_entity_counts"].get("DIMENSION")):
         # A text-only quality sample may contain a literal placeholder ("编号???").
@@ -2079,12 +2122,30 @@ def run_unified_acceptance(
     # -------------------------------------------------------------------------
     # Check 2: Geometry Structure & Dimension Truth (`geometry_and_dimension_truth`)
     # -------------------------------------------------------------------------
-    dxf_has_errors, dxf_error_count, dxf_fix_count, health_score, audit_issues, legacy_status, legacy_counts = (
+    (dxf_has_errors, dxf_error_count, dxf_fix_count, health_score, audit_issues,
+     legacy_status, legacy_counts, encoded_gears) = (
         _get_cached_dxf_audit_summary(
             dxf_path, dxf_sha, doc,
             include_topology=bool(quality and (quality.reject_gaps_on or quality.reject_duplicates_on)),
         )
     )
+    from .gear_review import gear_summary, review_gears
+
+    gear_review = json.loads(encoded_gears) if encoded_gears else None
+    if expected_gear_sections is not None:
+        gear_review = review_gears(doc, name=dxf_path.name, expected_count=expected_gear_sections)
+    if gear_review:
+        checks.append({
+            "id": "gear_contours",
+            "title_zh": "齿轮轴向剖视可见轮廓",
+            "category": "geometry_truth",
+            "required_for_tier": True,
+            "applicable": True,
+            "status": gear_review["status"],
+            "summary_zh": gear_summary(gear_review),
+            "evidence": gear_review,
+            "missing_evidence": [] if gear_review["status"] == "passed" else ["visible_gear_contours"],
+        })
     tampered_issues = [issue.to_dict() for issue in audit_issues
                        if issue.code in {"TAMPERED_DIMENSION_TEXT", "EXPLODED_DIMENSION_FRAGMENT"}]
     unverified_dims: list[dict[str, Any]] = list(pre_audit_unverified_dims)
@@ -2806,6 +2867,7 @@ def run_unified_acceptance(
 
     blockers = [key for key, failed in (
         ("sheet_references", source_reference_check is not None and source_reference_check["status"] != "passed"),
+        ("gear_contours", gear_review is not None and gear_review["status"] != "passed"),
         ("native_editability", not native["passed"]),
         ("sheet_integrity", bool(sheet_errors)),
         ("geometry_and_dimension_truth", bool(combined_geom_errors)),

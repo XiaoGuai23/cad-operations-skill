@@ -5,6 +5,8 @@ description: Draft, revise and verify CAD drawings across disciplines. 用于 SO
 
 # CAD Operations (Drafting, 3D Modeling & Revision Router)
 
+**齿轮零件与总装。** 新绘、转绘、改图及导出前，默认按[齿轮剖视与漏线检查](references/gear-sections.md)逐轮核对。零件保留轮缘凹部和孔口的可见投影，总装按轴身及邻件遮挡裁剪。使用共用剖视生成器，有轴向剖视时对最终 DXF 与 DWG 分别执行 `check-gears`，根据剖切方案自动带上 `--expect-sections` 和正整数。单独的端视或外观不传 0。发现漏线在工作副本上按源图补齐并重验。未能辨认的剖视列为待复核。
+
 **Windows 整合包。** 已安装时，在 PowerShell 设 `$cad = Join-Path $env:LOCALAPPDATA 'CAD-Skill'`，用 `& "$cad\cad-skill.exe" --bundle-info` 核对版本、功能和指引。下文 `cad-skill`、`cad-cn` 和 Python 分别用该目录的 `cad-skill.exe`、`cad-cn.exe` 和 `python-cad.exe`，避免混用旧命令。单独安装 Python 包时使用该包所在的环境。普通优化用 `doctor --skip-native`，仅在用户要求排查桌面程序或原生验收时进行相应的身份检查。不要替换 CAD 文件或改动授权。
 
 **默认交付检查。** 每次新绘、转绘、改图和导出 DXF 或 DWG 都自动按[交付规则](references/local-drawing.md)核对并处理可选写入字段，不等用户提出，不另询问。对没有本次检查结果的成图运行 `cad-skill clean-copy 图纸.dwg --check-only --json`，有待处理字段时在新目录生成副本，再核对实际交付文件。只读查看、源图、模板和验收基准保持原状。保留图纸时间、签名、后台任务及审计记录。
