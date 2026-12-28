@@ -55,6 +55,8 @@
 
 **CAD Operations Skill** is an industrial-grade **2D &amp; 3D CAD drafting, civil &amp; highway bridge suite, surgical vector revision, and legacy drawing audit platform** built for AI coding agents (**Claude Code, Cursor, Codex, Antigravity**) and automated engineering pipelines.
 
+**Windows CAD detection** supports AutoCAD 2021–2026, ZWCAD (中望), GstarCAD (浩辰) and CAXA Electronic Board (电子图板). Native drivers check the publisher signatures of locally installed applications on demand. Routine DXF and DWG conversions work offline without starting desktop CAD.
+
 Compile `.doc` / `.docx` / `.pdf` / `.md` specifications (including OMML math & embedded schematics) into collision-free **GB/T &amp; ISO blueprints**, deliver complete **22-sheet A3 highway bridge construction drawing albums + Word graduation theses**, reconstruct **Tianzheng (`T20`/`TArch` `PROXYGRAPHICS=0`) architectural base maps &amp; draft `GB/T 50114` HVAC heating sets**, generate parametric **WWTP hydraulic &amp; substation SLD sheets**, build watertight **3D STEP/GLB solids**, audit **P&amp;ID process pipe netlists (`cad_get_drawing_process(verify_pid_netlist=true)`, marking zero-pipe drawings `unverified`)** &amp; wild legacy DXFs for **tampered dimensions &amp; micro-gaps**, and revise exact entities through **point-click / marquee Red-Green Vector Diff**—all protected by SHA-256 hash locks, `.cad-checkpoints` rollback, and `compare_untouched` out-of-scope guardrails.
 
 ---
@@ -419,6 +421,21 @@ Use the frame supplied for each sheet. New mechanical sheets default to eight Ch
 **Automatic time planning.** Start drawing without entering a creation time or editing duration. The skill estimates a range of drafting hours from sheet size and complexity and keeps it separate from the drawing's edit history. See [time planning and verification](#plan-drafting-time-and-check-drawing-records).
 
 Routine checks and open-source conversion leave desktop CAD and its licensing untouched. To identify the installed build and components, run `& "$env:LOCALAPPDATA\CAD-Skill\cad-skill.exe" --bundle-info` in PowerShell. Older global commands can coexist with the installer. See the [sheet guide](references/local-drawing.md), [feature tree guide](references/solidworks-mcp.md) and [installer build instructions](scripts/windows_bundle/README.md).
+
+<details>
+<summary>CAD compatibility and publisher checks</summary>
+
+| Local application | What the Windows bundle checks |
+|---|---|
+| AutoCAD 2021–2026 | Identifies supported releases, matches the versions of `acad.exe` and `accoreconsole.exe` and verifies both Autodesk signatures. |
+| ZWCAD and GstarCAD | Finds the application and its console when present, checks vendor signatures and reports available console and batch capabilities. |
+| CAXA Electronic Board | Checks the application and its publisher signature. The current driver does not provide batch scripting or 3D solid operations. |
+
+Setup and routine offline conversion skip desktop CAD signature checks by default. To inspect local support without launching CAD, run `& "$env:LOCALAPPDATA\CAD-Skill\cad-skill.exe" drivers --json` in PowerShell. Remove local paths before sharing the report.
+
+If a signature is invalid or cannot be verified, the driver will not run that executable. The bundle leaves application files, licenses and activation untouched. Bundled LibreDWG remains available for routine DXF and DWG conversion. Steps that require native CAD verification are reported separately.
+
+</details>
 
 <details>
 <summary>Verify the download (unsigned EXE)</summary>

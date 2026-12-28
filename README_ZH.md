@@ -55,6 +55,8 @@
 
 **CAD Operations Skill** 是一套专为 AI 编程智能体（**Claude Code、Cursor、Codex、Antigravity**）及工程自动化管线打造的 **二维 + 三维全闭环 CAD 智能制图、土木桥梁全链路设计、受控局部精改与存量图纸体检平台**。
 
+**Windows 本机 CAD 识别**　支持 AutoCAD 2021–2026、中望 CAD（ZWCAD）、浩辰 CAD（GstarCAD）和 CAXA 电子图板。使用原生驱动时，按本机安装情况核验软件厂商的数字签名。日常 DXF / DWG 转换可离线完成，无需启动桌面 CAD。
+
 它不仅能将 `.doc` / `.docx` / `.pdf` / `.md` 项目书（含 OMML 公式与内嵌示意图）自动编译为**零压线的国标（GB/T）与 ISO 二维工程图**、**水密流形三维 `.step` / `.glb` 模型**、**天正建筑（`T20`/`TArch` `PROXYGRAPHICS=0`）代理底图重构与 `GB/T 50114` 暖通供暖全套施工图**、**参数化污水厂高程 / 变电主接线图**，以及**全套 22 张 A3 公路桥梁施工图册 + 学院模板正式 Word 毕业设计说明书**，还能执行**多零件夹具连续工程变更联动（3D/2D剖视图/螺钉选长/明细表同源更新）**、**P&ID 工艺管道及仪表流程图拓扑网表审查（`cad_get_drawing_process(verify_pid_netlist=true)`，零可验管网诚实标记 `unverified`）**与参考 `.docx` / `.dxf` 样式学习，并通过 **Web Studio 交互工作台**与 **42 项强校验 MCP 工具**实现矢量点选、“圈哪改哪”局部修订、`.cad-checkpoints` 快照回滚与红绿叠图 Diff。
 
 ---
@@ -419,6 +421,21 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
 **自动规划工时。** 新绘和改图直接开始，无需填写创建时间和累计绘制时长。技能按图幅和复杂度估算工时区间，单独列入报告，保留图纸的实际计时记录。详见[工时规划与记录核对](#自动规划工时和核对图纸时间)。
 
 日常自检和开源转换不启动桌面 CAD，不改动 CAD 安装与授权。要核对正在用的版本和功能，在 PowerShell 运行 `& "$env:LOCALAPPDATA\CAD-Skill\cad-skill.exe" --bundle-info`。旧版全局命令可与整合包并存。参见[图框与中文出图](references/local-drawing.md)、[三维工作树](references/solidworks-mcp.md)和[整合包构建方法](scripts/windows_bundle/README.md)。
+
+<details>
+<summary>CAD 兼容范围与签名检查</summary>
+
+| 本机软件 | 整合包可以检查什么 |
+|---|---|
+| AutoCAD 2021–2026 | 识别已安装的受支持版本，核对 `acad.exe` 和 `accoreconsole.exe` 的版本是否匹配，并验证两者的 Autodesk 签名。 |
+| 中望 CAD（ZWCAD）、浩辰 CAD（GstarCAD） | 识别主程序以及随版本提供的控制台，校验对应厂商的签名，报告可用的控制台和批处理能力。 |
+| CAXA 电子图板 | 识别主程序并核验厂商签名。当前驱动不提供批处理脚本和三维实体操作。 |
+
+安装自检与日常离线转换默认不检测桌面 CAD 的签名。要查看本机支持情况，可在 PowerShell 运行 `& "$env:LOCALAPPDATA\CAD-Skill\cad-skill.exe" drivers --json`。这项检查不会启动 CAD。分享报告前请隐去本机路径。
+
+签名无效或无法核实时，整合包不会调用该程序，也不会替换 CAD 文件、改动授权或重新激活。常规 DXF / DWG 转换仍可使用内置 LibreDWG。必须用原生 CAD 验证的项目会单独标明。
+
+</details>
 
 <details>
 <summary>校验下载文件（此 EXE 未签名）</summary>
