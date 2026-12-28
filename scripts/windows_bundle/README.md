@@ -2,7 +2,7 @@
 
 ## 给绘图人员
 
-在 Windows 10 或 11 的 64 位电脑上，双击 `CAD-Skill-2.17.3-Win64.exe`，点“一键安装”或“一键更新”。更新前先保存项目并关闭之前的工作台。完成后重新打开 Codex 并新建对话，或者点“打开 CAD Studio”使用本地工作台。工作树已并入这个整合包，无需另装 SW1。
+在 Windows 10 或 11 的 64 位电脑上，双击 `CAD-Skill-2.17.4-Win64.exe`，点“一键安装”或“一键更新”。更新前先保存项目并关闭之前的工作台。完成后重新打开 Codex 并新建对话，或者点“打开 CAD Studio”使用本地工作台。工作树已并入这个整合包，无需另装 SW1。
 
 - 只需要这一个文件。安装时无需下载依赖、安装 Python、运行命令或启动 AutoCAD。Windows 需具备 .NET Framework 4.8。整合包使用当前用户权限。
 - 包含十个技能、单独的 Python、DXF 和 DWG 工具、PDF 处理、Web Studio、MCP 入口、Manifold 实体建模内核和 SOLIDWORKS 接口。商业 CAD、字体和授权须另行提供。安装过程不改动已安装的 CAD、授权、系统 PATH 或其他客户端配置。
@@ -28,7 +28,7 @@ $cad = Join-Path $env:LOCALAPPDATA 'CAD-Skill'
 & "$cad\cad-skill.exe" setup-dwg --check-only --json
 ```
 
-`bundle_id` 应为 `CAD-Skill-2.17.3-Win64`。`runtime`、`python` 和 `modeling_kernel` 指向当前用户的私有运行目录。`modeling_kernel_version` 显示内核版本。`offline_components` 列出中文检查、DWG 双向转换、工作树、交换格式导出和工作台的文件位置。这里只检查组件是否存在，实际读写和重建由安装时的独立样图测试确认。
+`bundle_id` 应为 `CAD-Skill-2.17.4-Win64`。`runtime`、`python` 和 `modeling_kernel` 指向当前用户的私有运行目录。`modeling_kernel_version` 显示内核版本。`offline_components` 列出中文检查、DWG 双向转换、工作树、交换格式导出和工作台的文件位置。这里只检查组件是否存在，实际读写和重建由安装时的独立样图测试确认。
 
 `skill_roots` 指向当前环境正在检查的技能目录。`guide_differences` 对比十个技能的主指引、齿轮剖视、中文出图、工作树及版本记录，列出有差异的文件和随包参考路径。空数组表示这些指引一致。此命令不启动桌面 CAD。报告含本机路径，分享前请脱敏。
 

@@ -191,6 +191,17 @@ def check_installer(exe,home,previous=None):
         require(f["sha256"]==sha(home/"SW 建模"/f["name"]),"Invalid SolidWorks project artifact")
     require(run(cad,"--version")=="cad-skill "+version,"CLI version mismatch")
     check_gear_cli(run,app,home)
+    tests = Path(__file__).resolve().parents[2] / "runtime/cad-2d-skill/tests"
+    for filename in ("test_mechanical_trace.py", "test_reference_checklist.py"):
+        run(app/"python-cad.exe", "-c",
+            "import runpy,sys,unittest; "
+            "mod=runpy.run_path(sys.argv[1]); "
+            "suite=unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) "
+            "for c in mod.values() if isinstance(c,type) and issubclass(c,unittest.TestCase)); "
+            "r=unittest.TextTestRunner().run(suite); "
+            "sys.exit(0 if r.testsRun and r.wasSuccessful() and not r.skipped else 1)",
+            tests / filename)
+        print("PASS packaged runtime", filename, flush=True)
     for skill in roots[0].glob("cad-*/SKILL.md"):
         guide=skill.read_text("utf-8-sig")
         require("默认交付检查" in guide and "自动规划工时" in guide and "正式出图前询问时间" not in guide,

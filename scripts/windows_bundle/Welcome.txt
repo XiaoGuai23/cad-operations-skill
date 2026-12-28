@@ -1,4 +1,4 @@
-CAD Skill  ·  Windows x64 离线整合包  ·  2.17.3
+CAD Skill  ·  Windows x64 离线整合包  ·  2.17.4
 
 开始绘图
   重新打开 Codex，创建新对话。可以直接说
@@ -55,7 +55,7 @@ SOLIDWORKS 零件建模
   .\cad-cn.exe --help
 
   请使用上面的完整相对路径，避免调用电脑里其他版本的 CAD Skill。
-  bundle_id 应显示 CAD-Skill-2.17.3-Win64。runtime 是当前运行目录。
+  bundle_id 应显示 CAD-Skill-2.17.4-Win64。runtime 是当前运行目录。
   offline_components 显示中文检查、DWG 转换、工作树等组件的实际位置。
   guide_differences 列出主指引、齿轮剖视、中文出图、工作树和版本记录的差异，
   file 是本机文件，reference 是随包参考文件。分享前请遮盖个人目录名。
