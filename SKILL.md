@@ -1,9 +1,21 @@
 ---
 name: cad-operations
-description: Draft, revise and verify CAD drawings across disciplines. 用于 SOLIDWORKS 零件建模、工作树与可编辑特征、SLDPRT、机械零件与装配图、三维实体放样、抽壳与夹具装配联动变更、桥梁道路、天正暖通、变电站主接线、污水厂给排水，以及 DXF/DWG 局部改图、交付副本与软件写入标记清理、红线 PDF 销项、项目制图偏好和交付验收。
+description: Draft, revise and verify CAD drawings across disciplines. 用于 SOLIDWORKS 零件建模、工作树与可编辑特征、SLDPRT、减速器、机械零件与装配图、按 PDF/PPTX 样图转绘、三维实体放样、抽壳与夹具装配联动变更、桥梁道路、天正暖通、变电站主接线、污水厂给排水，以及 DXF/DWG 局部改图、交付副本与软件写入标记清理、红线 PDF 销项、项目制图偏好和交付验收。
 ---
 
 # CAD Operations (Drafting, 3D Modeling & Revision Router)
+
+**机械整图转绘。** 接到“照样图画减速器”等完整复绘任务时自动执行，局部修改和仅借鉴风格的任务除外。先把原件保留在任务 input/，逐页查看实际图形，含图片型 PDF 和 PPTX 嵌图。对照剖切符号检查局部剖视、筋板、轴承座、紧固件、遮挡线及尺寸。不得以文字提取成功、空片段或从本次输出反制的 PDF 代替源图核对。能直接复用原生 DXF 几何时优先在副本上保留。缺少比例依据时不猜测半径。
+
+对 PDF、PPTX 每个相关页先运行 `python -m cad_skill_core.mechanical_trace 源文件 页码 新目录`，页码从 1 开始，Windows 整合包使用下文的 python-cad.exe。检查 review.json 和 draft.dxf，按纸面毫米核对基准尺寸再转换模型比例。复用已核实的矢量图元，逐一复核 SCAN_ESTIMATE 层的拟合线、圆和交点。重建尺寸、文字、填充及缺失的遮挡线。空页、未支持的图形、被裁剪或叠盖的内容必须回看原页。不得直接交付草稿。
+
+使用二维 run_task 生成时，先按原件独立写入 input/reconstruction.json，再建 drawing-spec.json 并设 geometry.parameters.reference_redraw 为 true。清单格式示例如下，替换为本次文件名、原件字节的 SHA-256、页码、实际视图键、剖视标记及应有可编辑尺寸总数。禁止从生成结果倒推清单。逐页看清且疑点解决后才把 visual_review 改成 reviewed 并清空 unresolved。
+
+```json
+{"source":"sample.pdf","sha256":"<64 lowercase hex>","location":"p. 2","visual_review":"pending","views":["front","top"],"section_labels":["A-A"],"minimum_dimensions":3,"unresolved":["复核局部剖视"]}
+```
+
+每个视图都填入 requirements.views 和 geometry.view_entity_indices。出现 REFERENCE_INCOMPLETE 时按源图补绘并重新运行，不删除清单跳过检查。程序只检查模型空间顶层尺寸、剖视文字和规格视图映射。仍需叠图核对各视图形状、剖面线、尺寸值、布局和嵌套块。原件不清或检查未通过时仅报告待复核项，不能宣称完整复绘。
 
 **齿轮零件与总装。** 新绘、转绘、改图及导出前，默认按[齿轮剖视与漏线检查](references/gear-sections.md)逐轮核对。零件保留轮缘凹部和孔口的可见投影，总装按轴身及邻件遮挡裁剪。使用共用剖视生成器，有轴向剖视时对最终 DXF 与 DWG 分别执行 `check-gears`，根据剖切方案自动带上 `--expect-sections` 和正整数。单独的端视或外观不传 0。发现漏线在工作副本上按源图补齐并重验。未能辨认的剖视列为待复核。
 
