@@ -117,8 +117,7 @@ class PipelineResult:
         for p in self.outputs:
             if p.name == "drawing.dxf" or p.suffix.lower() == ".dxf":
                 return str(p)
-        cand = self.task_dir / "output" / "drawing.dxf"
-        return str(cand) if cand.is_file() else None
+        return None
 
     def model_dump(self) -> dict[str, Any]:
         return {
@@ -630,6 +629,14 @@ def _run_staged_pipeline(
 
         gear_drawing = _open_generated_dxf(source_artifacts["drawing.dxf"].payload)
         parameters = repair.spec.geometry.parameters
+        reference_errors = _reference_errors(paths, spec, gear_drawing)
+        if reference_errors:
+            core_passed = False
+            source_artifacts.clear()
+            issues.extend({
+                "code": "REFERENCE_INCOMPLETE", "category": "geometry", "severity": "error",
+                "message": message, "entity_handles": [], "repairable": False,
+            } for message in reference_errors)
         contours = review_gears(
             gear_drawing, name=repair.spec.project.name,
             required=parameters.get("part_family") in {"spur-gear", "gear-section"},
@@ -950,6 +957,33 @@ def _autocad_audit_issue(autocad: dict[str, object]) -> dict[str, object] | None
         "entity_handles": [],
         "repairable": False,
     }
+
+
+def _reference_errors(paths: TaskPaths, spec: DrawingSpec, drawing) -> list[str]:
+    from .reference_review import review_reference
+
+    files = {file.name: file for file in _validated_input_files(paths)}
+    checklist = files.get("reconstruction.json")
+    if checklist is None:
+        if spec.geometry.parameters.get("reference_redraw"):
+            return ["Full redraw requires input/reconstruction.json"]
+        return []
+    try:
+        payload = _snapshot_artifact(checklist, "json", "input/reconstruction.json").payload
+        sources = {
+            file.name: (_sha256(file), file) for file in files.values()
+            if file.suffix.lower() in {".pdf", ".pptx", ".dxf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+        }
+
+        def read_dxf(file: Path):
+            artifact = _snapshot_artifact(file, "dxf", "input/" + file.name)
+            if artifact.sha256 != sources[file.name][0]:
+                raise ValueError("reference changed")
+            return _open_generated_dxf(artifact.payload)
+
+        return review_reference(payload, sources, spec, drawing, read_dxf=read_dxf)
+    except (OSError, ValueError, ezdxf.DXFError) as error:
+        return [f"Cannot validate reconstruction evidence: {type(error).__name__}"]
 
 
 def _extract_inputs(paths: TaskPaths) -> list[object]:
