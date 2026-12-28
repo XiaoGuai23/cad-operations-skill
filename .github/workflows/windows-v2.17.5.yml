@@ -1,0 +1,107 @@
+name: Windows v2.17.5
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-v2.17.5
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.head_ref == 'release/windows-v2.17.5' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and test offline installer in disposable profiles
+        run: python -I -B -X utf8 scripts/windows_bundle/build.py
+      - name: Check repair upgrade from verified v2.17.4, downgrade guard and rollback
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v2.17.4 --repo "$env:GITHUB_REPOSITORY" --pattern CAD-Skill-2.17.4-Win64.exe --dir old
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python -I -B -X utf8 scripts/windows_bundle/smoke.py dist/CAD-Skill-2.17.5-Win64.exe --previous old/CAD-Skill-2.17.4-Win64.exe
+      - name: Compute final installer digest
+        shell: pwsh
+        run: |
+          $file = "CAD-Skill-2.17.5-Win64.exe"
+          $hash = (Get-FileHash "dist/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $file" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: offline-win64-2.17.5
+          path: |
+            dist/CAD-Skill-2.17.5-Win64.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  regression:
+    if: github.head_ref == 'release/windows-v2.17.5' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    permissions:
+      actions: read
+    steps:
+      - name: Require both platforms on this exact revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -eu
+          for attempt in {1..160}; do
+            status=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/smoke-test.yml/runs?head_sha=$HEAD&event=pull_request" --jq '.workflow_runs[0] | .conclusion // .status // "pending"')
+            echo "$status"
+            case "$status" in
+              success) exit 0 ;;
+              failure|cancelled|timed_out|action_required) exit 1 ;;
+            esac
+            sleep 30
+          done
+          exit 1
+
+  publish:
+    needs: [package, regression]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: offline-win64-2.17.5
+      - name: Verify files and publish the tested binaries
+        env:
+          RELEASE_COMMIT: ${{ github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/release/windows-v2.17.5" --jq .sha)" = "$RELEASE_COMMIT"
+          sha256sum --check SHA256SUMS.txt
+          file=CAD-Skill-2.17.5-Win64.exe
+          tag=v2.17.5
+          gh release create "$tag" "$file" SHA256SUMS.txt --draft --target "$RELEASE_COMMIT" \
+            --title "CAD Skill v2.17.5 · Windows x64" \
+            --notes "Windows x64 离线安装器新增一键修复并更新。先备份，再停用可核实的重复旧技能入口，并修复当前 Codex 用户的全局 CAD 指引。个人文件保留，支持回退。安装后重启 Codex 并新建会话。安装器未签名，请核对 SHA256SUMS.txt。"
+          gh release download "$tag" --dir verify
+          cmp SHA256SUMS.txt verify/SHA256SUMS.txt
+          (cd verify && sha256sum --check SHA256SUMS.txt)
+          gh release edit "$tag" --draft=false --latest
+          gh release view "$tag" --json url,assets,isDraft

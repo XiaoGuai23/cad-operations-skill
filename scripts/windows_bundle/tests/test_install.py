@@ -246,5 +246,69 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(json.loads((self.root / m.MANIFEST).read_bytes()), self.new)
 
 
+    def test_repair_global_preserves_user_and_override(self):
+        m=self.m
+        home=self.root.parent
+        base=home/"AGENTS.md"
+        base.write_bytes(b"normal")
+        override=home/"AGENTS.override.md"
+        original=b"\xef\xbb\xbfworkshop\r\n"
+        override.write_bytes(original)
+        changes=m.global_change(home)
+        roots={**self.roots,"global":home}
+        hist=m.make_backup(roots,changes,[])
+        m.commit(roots,changes)
+        self.assertTrue(override.read_bytes().startswith(original))
+        self.assertEqual(base.read_bytes(),b"normal")
+        self.assertEqual(m.global_change(home),[])
+        m.restore(self.roots,self.new["entries"],hist.name,ask=False)
+        self.assertEqual(override.read_bytes(),original)
+
+    def test_repair_global_invalid_markers(self):
+        m=self.m
+        guide=self.root.parent/"AGENTS.md"
+        guide.write_text(m.BEGIN+"\nkeep",encoding="utf8")
+        with self.assertRaises(RuntimeError):
+            m.global_change(guide.parent)
+
+    def test_repair_retire_verified_entries_only(self):
+        m=self.m
+        data=b"---\nname: cad-operations\n---\nold guide"
+        for alias,version in (("copy", "2.16.1"),("future","99.0.0"),("unknown",None)):
+            folder=self.root/alias
+            folder.mkdir()
+            (folder/"SKILL.md").write_bytes(data)
+            if version:
+                (folder/"skill-version.json").write_bytes(m.encoded(dict(name="cad-operations",
+                    version=version,source_repository="https://github.com/XiaoGuai23/cad-operations-skill")))
+        notes=[]
+        changes=m.duplicate_changes("codex",self.root,self.new,{},notes)
+        self.assertEqual(changes,[("codex","copy/SKILL.md",data,None)])
+        self.assertEqual(len(notes),2)
+        hist=m.make_backup(self.roots,changes,[])
+        m.commit(self.roots,changes)
+        self.assertFalse((self.root/"copy/SKILL.md").exists())
+        m.restore(self.roots,self.new["entries"],hist.name,ask=False)
+        self.assertEqual((self.root/"copy/SKILL.md").read_bytes(),data)
+
+    def test_repair_path_boundaries(self):
+        for rel in ("../SKILL.md","C:/SKILL.md","cad-operations/SKILL.md",
+                    "nested/a/SKILL.md","NUL/SKILL.md","copy/.env"):
+            self.assertFalse(self.m.duplicate_rel(rel,self.new["entries"]))
+
+    def test_repair_conflict_rolls_back_both(self):
+        m=self.m
+        folder=self.root/"old"
+        folder.mkdir()
+        entry=folder/"SKILL.md"
+        entry.write_bytes(b"original")
+        roots={**self.roots,"global":self.root.parent}
+        changes=[("codex","old/SKILL.md",b"original",None)]+m.global_change(roots["global"])
+        (roots["global"]/"AGENTS.md").write_bytes(b"concurrent changes")
+        with self.assertRaises(RuntimeError):
+            m.commit(roots,changes)
+        self.assertEqual(entry.read_bytes(),b"original")
+        self.assertEqual((roots["global"]/"AGENTS.md").read_bytes(),b"concurrent changes")
+
 if __name__ == "__main__":
     unittest.main()

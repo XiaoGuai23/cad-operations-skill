@@ -13,7 +13,8 @@ internal sealed class InstallerWindow : Form
     private Stage stage;
     private readonly bool upgrade;
     private readonly int sizeMb;
-    private readonly Func<Action<int, string>, string> install;
+    private readonly Func<Action<int, string>, bool, string> install;
+    private bool repair;
     private readonly string appRoot, version;
     private readonly ActionButton primary, secondary;
     private readonly TextBox details;
@@ -36,7 +37,7 @@ internal sealed class InstallerWindow : Form
     private const string Latin = "Segoe UI";
 
     public InstallerWindow(string version, bool upgrade, int sizeMb,
-        Func<Action<int,string>,string> install, string appRoot)
+        Func<Action<int,string>,bool,string> install, string appRoot)
     {
         if (install == null) throw new ArgumentNullException("install");
         this.version = (version ?? "").Trim().TrimStart('v', 'V');
@@ -112,11 +113,11 @@ internal sealed class InstallerWindow : Form
         primary.Visible = stage != Stage.Busy;
         primary.Enabled = stage != Stage.Busy;
         primary.Text = complete ? "打开 CAD Studio" : error ? "重试" : "一键" + Verb;
-        primary.Bounds = Box(X, more ? 368 : 427, ContentWidth, 48);
+        primary.Bounds = Box(X, more ? 368 : 427, more ? ContentWidth : 181, 48);
         primary.Arrow = !error;
-        secondary.Visible = more;
-        secondary.Text = complete ? "打开安装目录" : "关闭";
-        secondary.Bounds = Box(X, 428, ContentWidth, 46);
+        secondary.Visible = more || page == Stage.Ready;
+        secondary.Text = !more ? "一键修复并更新" : complete ? "打开安装目录" : "关闭";
+        secondary.Bounds = more ? Box(X, 428, ContentWidth, 46) : Box(X+193, 427, 205, 48);
         details.Visible = hasNote;
         details.BackColor = error ? Color.FromArgb(255, 243, 241) : Color.FromArgb(255, 249, 230);
         details.Bounds = Box(X + 15, 256, ContentWidth - 30, 71);
@@ -144,7 +145,8 @@ internal sealed class InstallerWindow : Form
 
     private void OnSecondary(object sender, EventArgs args)
     {
-        if (stage == Stage.Complete) OpenTarget(false);
+        if (stage == Stage.Ready) { repair = true; BeginInstall(); }
+        else if (stage == Stage.Complete) OpenTarget(false);
         else if (stage != Stage.Busy) Close();
     }
 
@@ -197,7 +199,7 @@ internal sealed class InstallerWindow : Form
                             if (!String.IsNullOrWhiteSpace(status))
                                 nextStep = status.Trim().Replace('\r', ' ').Replace('\n', ' ');
                         }
-                    });
+                    }, repair);
                 }
                 catch (Exception ex)
                 {
@@ -331,7 +333,7 @@ internal sealed class InstallerWindow : Form
         Feature(g, 1, 197, "离线 DWG 转绘", "在本机转换 DWG 和 DXF，无需安装桌面 CAD");
         Feature(g, 2, 264, "SOLIDWORKS 工作树", "编辑草图和特征，可连接已打开的 SOLIDWORKS");
         using (var line = new Pen(Color.FromArgb(225, 231, 240)))
-            g.DrawLine(line, X, 337, X + ContentWidth, 337);
+            g.DrawLine(line, X, 333, X + ContentWidth, 333);
         if (busy)
         {
             WriteLine(g, step, 15, true, Ink, X, 361, ContentWidth - 64, 31);
@@ -346,10 +348,10 @@ internal sealed class InstallerWindow : Form
         }
         else
         {
-            WriteLine(g, "安装位置", 13, true, Ink, X, 351, 120, 25);
+            WriteLine(g, "安装位置", 13, true, Ink, X, 336, 120, 25);
             string size = sizeMb > 0 ? "预计占用 " + sizeMb.ToString("N0") + " MB" : "当前用户";
             Type(g, size, Chinese, 13, false, Quiet,
-                new RectangleF(X + 122, 351, ContentWidth-122, 25), StringAlignment.Far);
+                new RectangleF(X + 122, 336, ContentWidth-122, 25), StringAlignment.Far);
             using (var font = new Font(Chinese, 13, FontStyle.Regular, GraphicsUnit.Pixel))
             using (var brush = new SolidBrush(Quiet))
             using (var fmt = new StringFormat(StringFormat.GenericTypographic))
@@ -357,7 +359,8 @@ internal sealed class InstallerWindow : Form
                 fmt.LineAlignment = StringAlignment.Center;
                 fmt.Trimming = StringTrimming.EllipsisPath;
                 fmt.FormatFlags = StringFormatFlags.NoWrap;
-                g.DrawString(appRoot, font, brush, new RectangleF(X, 378, ContentWidth, 25), fmt);
+                g.DrawString(appRoot, font, brush, new RectangleF(X, 360, ContentWidth, 25), fmt);
+                WriteLine(g, "修复会备份并清理重复入口，更新 Codex 全局 CAD 指引。", 13, false, Quiet, X, 391, ContentWidth, 26);
             }
         }
     }

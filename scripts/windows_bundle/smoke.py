@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory, gettempdir
 # These original builds implement --sandbox. Never execute an unrecognized
 # previous installer in an automated migration test.
 PREVIOUS={
+    "1788a6459895374a5c131ec0c87dc94d8fb50a21085ac3b54fd2f02f13efac95":"2.17.4",
     "15ea248a5a0920714762311bd1fd38d68353d4c9c20011660c85bf9152b97c45":"2.16.1",
     "3cc9dd26797e9f556d7d33b7bb4cff8f53346d49f899dcd3eeddb3a90b162381":"2.16.1 SW1",
     "5edb67871cba08da0c058c184b9dc4bb03c86e35c51688628ffc984576a77ec6":"2.17.0",
@@ -137,7 +138,9 @@ def check_installer(exe,home,previous=None):
         (app/"workspace/customer.dxf").write_bytes(b"Keep this drawing")
         original_files=current_files(app,roots)
         records=history()
-        staged=install()
+        run(exe,"--sandbox-repair",home)
+        staged=[check_manifest(r) for r in roots]
+        require("$cad-operations" in (home/".codex/AGENTS.md").read_text("utf8"),"Missing CAD routing")
         require(staged[0]["version"]==staged[1]["version"] and
                 tuple(map(int,staged[0]["version"].split("."))) > tuple(map(int,label.split()[0].split(".")))
                 and run(app/"cad-skill.exe","--version")=="cad-skill "+staged[0]["version"],
@@ -158,6 +161,7 @@ def check_installer(exe,home,previous=None):
         run(previous,"--sandbox",home,reject=True)
         require(frozen==current_files(app,roots),"Old installer altered an active release")
         restore(next(iter(latest)))
+        require(not (home/".codex/AGENTS.md").exists(),"Global guide not rolled back")
         require(original_files==current_files(app,roots),"Rollback did not restore the prior installation")
         require(run(app/"cad-skill.exe","--version")==prior,"Prior CLI stopped working")
         print("PASS",label,"upgrade, preserved custom guide, blocked downgrade, independent rollback")
@@ -240,6 +244,25 @@ def check_installer(exe,home,previous=None):
     special='测试参数 "A" & B\\'
     raw=run(app/"python-cad.exe","-c","import sys; print(sys.argv[1])",special)
     require(raw==special,"Unicode or quoted argument failure")
+    duplicate=roots[1]/"cad-operations-old"
+    duplicate.mkdir()
+    data=(roots[1]/"cad-operations/SKILL.md").read_bytes()
+    (duplicate/"SKILL.md").write_bytes(data)
+    (duplicate/"personal.txt").write_bytes(b"keep")
+    guide=home/".codex/AGENTS.md"
+    guide.write_bytes(b"User notes")
+    records=history()
+    run(exe,"--sandbox-repair",home)
+    require(not (duplicate/"SKILL.md").exists() and (duplicate/"personal.txt").read_bytes()==b"keep",
+            "Duplicate retirement or user file preservation failed")
+    require(guide.read_bytes().startswith(b"User notes") and b"$cad-operations" in guide.read_bytes(),
+            "Global routing not repaired")
+    latest=history()-records
+    require(len(latest)==1,"Missing repair history")
+    restore(next(iter(latest)))
+    require((duplicate/"SKILL.md").read_bytes()==data and guide.read_bytes()==b"User notes",
+            "Repair rollback failed")
+    print("PASS one-click repair, backup, duplicate deactivation and global guide restore")
     entry=roots[0]/"cad-2d-geometry"/"SKILL.md"
     entry.write_bytes(entry.read_bytes()+"\n本地规则\n".encode("utf8"))
     edited=sha(entry)

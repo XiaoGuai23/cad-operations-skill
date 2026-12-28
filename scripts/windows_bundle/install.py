@@ -368,6 +368,8 @@ def check_restore_target(roots,token):
     info=load(safe(hist/"records.json"))
     check(info["release"]==ID and info["roots"].get("app")==str(APP),
           "当前用户或安装目录已更改，请在原账户中运行还原。")
+    if "global" in info["roots"]:
+        roots["global"]=roots["codex"].parent
     if info["roots"].get("codex")!=str(roots["codex"]):
         expected=Path(info["roots"]["codex"]).parent
         raise RuntimeError("本次 CODEX_HOME 与安装时不一致。请核对原路径 "+str(expected)+
@@ -381,7 +383,13 @@ def restore(roots,inv,token,*,ask=True):
     changes=[]
     for item in info["files"]:
         key,rel=item["root"],item["rel"]
-        check(key in roots and allowed(key,rel,inv),"备份路径无效")
+        if key=="global":
+            valid=rel in GLOBAL_FILES
+        elif key in ("agents","codex") and item["after"] is None and item["before"] is not None:
+            valid=duplicate_rel(rel,inv)
+        else:
+            valid=allowed(key,rel,inv)
+        check(key in roots and valid,"备份路径无效")
         cur=get(roots[key]/rel)
         if sha(cur)==item["before"]:continue
         check(sha(cur)==item["after"],"安装后文件有变化，已停止还原 "+str(roots[key]/rel))
@@ -395,6 +403,91 @@ def restore(roots,inv,token,*,ask=True):
     swap(hist/"restored.txt",b"Restored\n")
     print("已还原。项目和备份保留在原位置。重新打开 Codex 以加载当前技能。")
 
+
+GLOBAL_FILES = ("AGENTS.override.md", "AGENTS.md")
+BEGIN = "<!-- cad-operations:begin -->"
+END = "<!-- cad-operations:end -->"
+RULE = ("当用户要求 CAD 工程制图、按 PDF 或 PPTX 样图转绘、减速器装配图、"
+        "DXF/DWG 修改或验收时，优先使用 $cad-operations，先阅读当前技能指引。"
+        "尊重用户指定的其他工具和项目要求。一般图片创作不触发此规则。")
+
+
+def global_change(root):
+    # Only edit this installer's marked paragraph in the active user guide.
+    for rel in GLOBAL_FILES:
+        raw = get(root/rel)
+        data = raw or b""
+        check(len(data) <= 2**20 and b"\0" not in data, "请先核对全局指引格式 "+rel)
+        text = data.decode("utf-8-sig")
+        if text.strip() or rel == "AGENTS.md":
+            break
+    nl = "\r\n" if "\r\n" in text else "\n"
+    block = nl.join((BEGIN, RULE, END))
+    if BEGIN in text or END in text:
+        check(text.count(BEGIN)==text.count(END)==1 and text.index(BEGIN)<text.index(END),
+              "CAD 全局指引标记不完整，未覆盖个人配置。")
+        left, body = text.split(BEGIN)
+        middle, right = body.split(END)
+        check(len(middle.strip().splitlines()) <= 1 and len(middle) < 2048,
+              "CAD 指引段内有自定义内容，请先核对。")
+        text = left+block+right
+    else:
+        text += (nl+nl if text else "")+block+nl
+    new = (b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b"")+text.encode("utf8")
+    check(len(new) <= 32768, "全局指引过长，请先整理后再修复。")
+    return [] if new == raw else [("global", rel, raw, new)]
+
+
+def duplicate_rel(rel, entries):
+    if not isinstance(rel,str) or not re.fullmatch(r"[\w .()\-]{1,120}/SKILL\.md",rel):
+        return False
+    name=rel.split("/")[0]
+    return (name == name.strip(" .") and not (Path(name).is_reserved()) and
+            name.casefold() not in {n.casefold() for n in entries if "/" not in n})
+
+
+def duplicate_changes(key, root, manifest, legacy, notes):
+    entries=manifest["entries"]
+    names={name for name,value in entries.items() if value=="directory" and "/" not in name}
+    changes=[]
+    for folder in sorted(root.iterdir()):
+        rel=folder.name+"/SKILL.md"
+        if not duplicate_rel(rel,entries):
+            continue
+        try:
+            if not folder.is_dir() or folder.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                continue
+            entry=safe(folder/"SKILL.md")
+            if not entry.is_file() or entry.stat().st_size > 2**20:
+                continue
+            data=get(entry)
+            match=re.match(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)",data.decode("utf-8-sig"),re.S)
+            name=re.search(r"(?m)^name:[ \t]*['\"]?([\w-]+)['\"]?[ \t]*\r?$",match[1]) if match else None
+            if not name or name[1] not in names:
+                continue
+            canonical=name[1]+"/SKILL.md"
+            trusted=sha(data)==entries.get(canonical) or sha(data) in legacy.get(canonical,())
+            metadata=get(folder/"skill-version.json")
+            if metadata is not None:
+                info=decode_record(metadata)
+                if not isinstance(info,dict) or info.get("name")!=name[1]:
+                    trusted=False
+                elif release(info.get("version")) > release(manifest["version"]):
+                    trusted=False
+                elif info.get("source_repository","").rstrip("/").removesuffix(".git").casefold()==(
+                        "https://github.com/xiaoguai23/cad-operations-skill"):
+                    trusted=True
+            if not trusted:
+                notes.append("未确认来源或版本较新，保留 "+str(folder))
+                continue
+            # Remove only the discovery entry after make_backup verified its bytes.
+            changes.append((key,rel,data,None))
+            print("RETIRE",key,rel,flush=True)
+        except (OSError,RuntimeError,ValueError,AttributeError,TypeError) as exc:
+            notes.append("跳过无法核对的入口 "+str(folder))
+            print("SKIP",key,rel,type(exc).__name__,flush=True)
+    return changes
+
 def main():
     check(ID_PATTERN.fullmatch(ID) and BUNDLE.parent.name=="v" and APP.name=="CAD-Skill","安装目录无效。")
     roots=get_roots()
@@ -407,7 +500,8 @@ def main():
     as_dir(APP)
     with ExitStack() as stack:
         stack.enter_context(locked(APP/".cad-install.lock"))
-        if len(sys.argv)==1:
+        repair=sys.argv[1:]==["--repair"]
+        if len(sys.argv)==1 or repair:
             previous_install(manifest)
             show(68,"正在检查绘图环境并回读 DWG")
             pending=probe(manifest["version"])
@@ -416,7 +510,7 @@ def main():
         else:
             check_restore_target(roots,sys.argv[2])
         for key,r in roots.items():
-            if key!="app":
+            if key not in ("app","global"):
                 as_dir(r)
                 stack.enter_context(locked(r/".cad-operations-sync.lock"))
         if len(sys.argv)==3:
@@ -427,6 +521,17 @@ def main():
         for key,r in roots.items():
             if key!="app":
                 changes+=changes_for_skills(key,r,manifest,legacy,conflicts)
+        notes=[]
+        if repair:
+            show(87,"正在核对重复技能和 Codex 全局指引")
+            duplicates=[]
+            for key,r in roots.items():
+                if key!="app":
+                    duplicates+=duplicate_changes(key,r,manifest,legacy,notes)
+            roots["global"]=roots["codex"].parent
+            changes+=global_change(roots["global"])
+            changes+=duplicates
+            print("REPAIR",len(duplicates),"duplicate entries; global guide checked",flush=True)
         changes+=program_changes(manifest,conflicts)
         as_dir(APP/"workspace")
         if changes:
@@ -446,7 +551,6 @@ def main():
                 print("ROLLED_BACK",flush=True)
                 raise
         show(99,"已核对安装文件")
-        notes=[]
         key_guides=[label for rel,label in guides(manifest["entries"]).items() if any(path==rel for _,path in conflicts)]
         if key_guides:
             labels="、".join(key_guides[:3])+("等" if len(key_guides)>3 else "")

@@ -138,8 +138,8 @@ internal static class Setup {
         }
         Directory.Delete(folder,false);
     }
-    static string RunPython(string path,TextWriter log,Action<int,string> progress,ref bool needsRecovery) {
-        var psi=new ProcessStartInfo(Path.Combine(path,"py","python.exe"),"-I -B -X utf8 install.py");
+    static string RunPython(string path,TextWriter log,Action<int,string> progress,ref bool needsRecovery,bool repair) {
+        var psi=new ProcessStartInfo(Path.Combine(path,"py","python.exe"),"-I -B -X utf8 install.py"+(repair ? " --repair" : ""));
         psi.CreateNoWindow=true;
         psi.WorkingDirectory=path;
         psi.UseShellExecute=false;
@@ -187,7 +187,7 @@ internal static class Setup {
         }
         return result;
     }
-    static string Install(Action<int,string> progress) {
+    static string Install(Action<int,string> progress,bool repair) {
         string gateName=@"Local\CADSkill.Offline.Installer";
         if(sandbox!=null) {
             using(var path=new MemoryStream(Utf8.GetBytes(sandbox.ToUpperInvariant())))
@@ -226,7 +226,7 @@ internal static class Setup {
                         }
                         log.WriteLine("VERSION "+Path.GetFileName(stage));
                         progress(66,"正在启动隔离环境");
-                        string message=RunPython(stage,log,progress,ref needsRecovery);
+                        string message=RunPython(stage,log,progress,ref needsRecovery,repair);
                         canDiscard=false;
                         progress(100,"安装完成");
                         return message;
@@ -249,7 +249,7 @@ internal static class Setup {
         // Keep path handling local to this process. Never change the Windows registry.
         AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling",false);
         AppContext.SetSwitch("Switch.System.IO.BlockLongPaths",false);
-        bool test=args.Length==2 && args[0]=="--sandbox";
+        bool test=args.Length==2 && (args[0]=="--sandbox" || args[0]=="--sandbox-repair");
         try {
             if (args.Length>0 && !test)return 2;
             if (test) {
@@ -258,7 +258,7 @@ internal static class Setup {
                 Require(Regex.IsMatch(sandbox,@"\A[A-Za-z]:\\.+") && File.Exists(Path.Combine(sandbox,".cad-test")),
                         "测试必须使用预先标记的独立目录。");
                 root=Path.Combine(sandbox,"LocalAppData","CAD-Skill");
-                Install(delegate(int n,string s){});
+                Install(delegate(int n,string s){},args[0]=="--sandbox-repair");
                 return 0;
             }
             string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);

@@ -1,5 +1,10 @@
 # CAD Operations Skill 更新记录
 
+## v2.17.5 · 一键修复并更新
+
+- 在 Windows 安装器中选择修复时，先备份再停用已核实的重复旧入口，保留个人文件和无法识别的目录。
+- 更新当前 Codex 全局指引的 CAD 专用段落，支持自定义 CODEX_HOME、重复运行和还原。普通安装和更新不改动全局指引。
+
 ## v2.17.4 · PDF 和 PPTX 机械图转绘
 
 [一键下载 Windows x64 整合包](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.4/CAD-Skill-2.17.4-Win64.exe) · [SHA256SUMS.txt](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.4/SHA256SUMS.txt) · [安装与升级说明](README_ZH.md#快速开始)

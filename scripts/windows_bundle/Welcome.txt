@@ -1,4 +1,4 @@
-CAD Skill  ·  Windows x64 离线整合包  ·  2.17.4
+CAD Skill  ·  Windows x64 离线整合包  ·  2.17.5
 
 开始绘图
   重新打开 Codex，创建新对话。可以直接说
@@ -55,7 +55,7 @@ SOLIDWORKS 零件建模
   .\cad-cn.exe --help
 
   请使用上面的完整相对路径，避免调用电脑里其他版本的 CAD Skill。
-  bundle_id 应显示 CAD-Skill-2.17.4-Win64。runtime 是当前运行目录。
+  bundle_id 应显示 CAD-Skill-2.17.5-Win64。runtime 是当前运行目录。
   offline_components 显示中文检查、DWG 转换、工作树等组件的实际位置。
   guide_differences 列出主指引、齿轮剖视、中文出图、工作树和版本记录的差异，
   file 是本机文件，reference 是随包参考文件。分享前请遮盖个人目录名。
@@ -79,3 +79,5 @@ SOLIDWORKS 零件建模
   不更改 AutoCAD 程序、授权、签名、系统 PATH 或客户端 MCP 设置。
   随包提供工作树建模内核和 SOLIDWORKS 接口。商业软件和授权需自备。
   开源回读验证文件层面的结果，商业软件显示及夹点关联需单独确认。
+
+一键修复并更新会备份并停用可核实的重复技能入口，更新 Codex 全局 CAD 指引。请重启 Codex 并新建会话。可从 history 下对应的 restore.cmd 撤销。
