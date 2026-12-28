@@ -196,7 +196,8 @@ def runtime(repo,payload,cache,wheels,project):
         put(to/rel,f.read_bytes())
     if not re.search(r"""__version__\s*=\s*["']"""+re.escape(version)+r"""["']""",(to/"__init__.py").read_text("utf-8")):
         raise ValueError("Version mismatch")
-    for item in ("cad_cn.py", "cad_drivers/_libredwg_bylayer.py", "modeling3d/sw_features.py",
+    for item in ("mechanical_trace.py", "sheet_pdf.py", "sheet_pptx.py", "scan_paths.py",
+                 "reference_review.py", "cad_cn.py", "cad_drivers/_libredwg_bylayer.py", "modeling3d/sw_features.py",
                  "modeling3d/sw_delivery.py","mcp/sw_studio.py", "geometry/gear_section.py",
                  "geometry/gear_pair.py", "inspection/gear_contours.py", "inspection/gear_review.py"):
         if not (to/item).is_file():
