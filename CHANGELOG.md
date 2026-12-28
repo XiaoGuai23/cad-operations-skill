@@ -1,5 +1,10 @@
 # CAD Operations Skill 更新记录
 
+## v2.17.4 · PDF 和 PPTX 机械图转绘
+
+- Windows 整合包增加 PDF 和 PPTX 可编辑草稿提取。扫描轮廓单独分层，需核对模型比例、尺寸和遮挡。
+- 完整转绘可用独立清单核对视图映射、尺寸数量和剖视文字。安装包构建后使用私有解释器运行专项测试。
+
 ## v2.17.3 · 齿轮零件图与减速器装配图的剖视检查
 
 [一键下载 Windows x64 整合包](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.3/CAD-Skill-2.17.3-Win64.exe) · [SHA256SUMS.txt](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.3/SHA256SUMS.txt) · [安装与升级说明](README_ZH.md#快速开始)
