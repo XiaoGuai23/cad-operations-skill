@@ -1380,6 +1380,7 @@ def convert_dwg_to_dxf_verified(
     if dwg2dxf_exe is not None:
         from cad_skill_core.revision.common import sha256_file
         from ._libredwg_dimdec import resolve_dimdec
+        from .libredwg import _cli_path
 
         with tempfile.TemporaryDirectory(prefix="libredwg-", dir=w_root) as stg:
             stg_p = Path(stg)
@@ -1390,7 +1391,7 @@ def convert_dwg_to_dxf_verified(
             # The minimal output omits block definitions, layouts and tables. It is not an edit baseline.
             try:
                 subprocess.run(
-                    [str(dwg2dxf_exe), "-y", "-o", str(cand_dxf), str(staged_in)],
+                    [str(dwg2dxf_exe), "-y", "-o", _cli_path(cand_dxf, stg_p), _cli_path(staged_in, stg_p)],
                     cwd=stg,
                     env=_minimal_cli_tool_env(stg_p, dwg2dxf_exe),
                     capture_output=True,

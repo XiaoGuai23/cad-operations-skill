@@ -44,6 +44,19 @@ def nonplot_layers_for_writer(doc, writer: Path) -> tuple[str, ...]:
     return ()
 
 
+def _cli_path(path: Path, cwd: Path) -> str:
+    # The Win64 converter parses narrow argv. Keep Unicode parent directories
+    # in CreateProcessW's working directory and pass ASCII staging names.
+    if os.name == "nt" and not str(path).isascii():
+        try:
+            relative = path.relative_to(cwd)
+        except ValueError:
+            return str(path)
+        if str(relative).isascii():
+            return str(relative)
+    return str(path)
+
+
 def encode_dwg(writer: Path, source: Path, target: Path, *, env: dict[str, str],
                timeout: float, nonplot: tuple[str, ...]) -> None:
     """Use the same delivery policy for Studio, cad-cn and formal plotting.
@@ -67,7 +80,7 @@ def _encode_private(writer: Path, source: Path, target: Path, *, env: dict[str, 
     """Encode a private candidate. The caller must still reopen and verify it."""
     def convert(destination: Path) -> None:
         subprocess.run(
-            [str(writer), "-y", "-o", str(destination), str(source)],
+            [str(writer), "-y", "-o", _cli_path(destination, target.parent), _cli_path(source, target.parent)],
             cwd=str(target.parent), env=env, capture_output=True, timeout=timeout, check=True,
         )
 
@@ -211,9 +224,14 @@ def check_native_dimensions(source: Path, dwg: Path, reader: Path | None, timeou
     dwg_resolved = Path(dwg).expanduser().resolve()
     with tempfile.TemporaryDirectory(prefix="cad-libredwg-readback-") as tmp_dir:
         readback = Path(tmp_dir) / "readback.dxf"
+        if os.name == "nt" and not str(dwg_resolved).isascii():
+            import shutil
+            staged = Path(tmp_dir) / "input.dwg"
+            shutil.copyfile(dwg_resolved, staged)
+            dwg_resolved = staged
         try:
             process = subprocess.run(
-                [str(reader), "-y", "-o", str(readback), str(dwg_resolved)],
+                [str(reader), "-y", "-o", _cli_path(readback, Path(tmp_dir)), _cli_path(dwg_resolved, Path(tmp_dir))],
                 cwd=tmp_dir,
                 capture_output=True,
                 timeout=timeout,
