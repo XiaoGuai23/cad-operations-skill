@@ -17,8 +17,13 @@ from ezdxf.lldxf.encoding import decode_dxf_unicode
 from cad_skill_core.dxf_safety import read_dxf_private
 from cad_skill_core.revision.common import sha256_file
 
-from ._libredwg_plot import _BUNDLE, _fields, supported
+from ._libredwg_plot import _BUNDLE, _fields, verified_cli
 from .roundtrip import _duplicate_handle_issue
+
+
+def supported(tool: Path) -> bool:
+    """A pinned Win64 tool and its companion object reader must be intact."""
+    return verified_cli(tool, require_json=True)
 
 
 def _omissions(path: Path) -> list[tuple[str, str, int]]:
@@ -97,7 +102,7 @@ def resolve_dimdec(
     """Return a separate byte-preserving interpretation only for independently proven zeros."""
     from .native_ops import _minimal_cli_tool_env
 
-    if reader.name.lower() not in {"dwg2dxf.exe", "dwg2dxf"}:
+    if reader.name.lower() not in {"dwg2dxf.exe", "dwg2dxf", "dwgread.exe", "dwgread"}:
         return raw, None
     if dwg.is_symlink() or raw.is_symlink():
         raise ValueError("DIMDEC 核对要求独立的 DWG 及回读 DXF 副本")
@@ -107,14 +112,13 @@ def resolve_dimdec(
     missing = _omissions(raw)
     if not missing:
         return raw, None
-    writer = reader.with_name("dxf2dwg.exe")
     dwgread = reader.with_name("dwgread.exe")
     name, handle, _ = missing[0]
     try:
         if sha256_file(dwg) != dwg_sha256 or sha256_file(raw) != raw_sha256:
             raise ValueError("DWG 或回读 DXF 已变化")
         doc = read_dxf_private(raw)
-        if reader.name.lower() != "dwg2dxf.exe" or not supported(writer):
+        if not supported(reader):
             # Other readers can omit properties of an unused Standard style.
             # Do not require a supplemental reader unless an actual dimension
             # inherits an ambiguous precision, including in blocks or layouts.
@@ -138,7 +142,7 @@ def resolve_dimdec(
             env=_minimal_cli_tool_env(dwg.parent, dwgread), capture_output=True, timeout=timeout, check=True,
         )
         _verify_zeroes(result.stdout, missing)
-        if not supported(writer) or sha256_file(dwg) != dwg_sha256:
+        if not supported(reader) or sha256_file(dwg) != dwg_sha256:
             raise ValueError("读取器或 DWG 已变化")
         data = raw.read_bytes()
         if hashlib.sha256(data).hexdigest() != raw_sha256:

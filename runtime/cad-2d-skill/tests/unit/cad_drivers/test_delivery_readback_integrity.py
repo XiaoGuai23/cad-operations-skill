@@ -50,7 +50,13 @@ def _simulated_pair(tmp_path, monkeypatch, source, *, large=False, alter=None, r
             assert source.is_file()
             encoded = Path(args[-1]).read_bytes()
             check_writer_fields(encoded)
-            target.write_bytes(b"AC1027" + bytes(80))
+            # The staged pair now goes through the same header check as a saved
+            # receipt. Supply an R2018 section offset and version in the double.
+            header = bytearray(512)
+            header[:6] = b"AC1032"
+            header[13:17] = (128).to_bytes(4, "little")
+            header[19:21] = (30).to_bytes(2, "little")
+            target.write_bytes(header)
         else:
             # An independent readback that can be distinguished from the source
             # without changing plotted geometry or render order.

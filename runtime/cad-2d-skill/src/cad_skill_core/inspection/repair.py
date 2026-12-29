@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -36,6 +38,43 @@ from .models import (
     RepairAction,
     RepairResult,
 )
+
+
+_DRAWING_CALLS: ContextVar[list[dict[str, str]] | None] = ContextVar("drawing_calls", default=None)
+
+
+@contextmanager
+def capture_drawing_calls():
+    """One deterministic log per run, including failed iterations and nested calls."""
+    from .drawing_log import IN_TASK
+    task = IN_TASK.set(True)
+    token = _DRAWING_CALLS.set([])
+    try:
+        yield
+    finally:
+        _DRAWING_CALLS.reset(token)
+        IN_TASK.reset(task)
+
+
+def drawing_calls() -> list[dict[str, str]]:
+    return [entry.copy() for entry in _DRAWING_CALLS.get() or ()]
+
+
+def traced_call(name, operation, /, *args, **kwargs):
+    calls = _DRAWING_CALLS.get()
+    if calls is None:
+        return operation(*args, **kwargs)
+    entry = {"operation": name, "outcome": "raised"}
+    calls.append(entry)
+    result = operation(*args, **kwargs)
+    # A call returning normally does not imply a passing engineering review.
+    entry["outcome"] = "returned"
+    status = result.get("status") if isinstance(result, dict) else getattr(result, "status", None)
+    if isinstance(status, str):
+        entry["status"] = status
+    elif isinstance(result, AuditReport):
+        entry["status"] = "passed" if result.passed else "failed"
+    return result
 
 
 _PRIORITY = {
@@ -108,14 +147,14 @@ def run_repair_loop(
         plan: LayoutPlan | None = None
         try:
             _write_spec_snapshot(working_spec, staging / "drawing-spec.json")
-            write_dxf(working_spec, state.standard, state.fonts, source_dxf)
+            traced_call("write_dxf", write_dxf, working_spec, state.standard, state.fonts, source_dxf)
             document = ezdxf.readfile(source_dxf)
             plan = _apply_plan_state(
-                plan_layout(working_spec, state.standard),
+                traced_call("plan_layout", plan_layout, working_spec, state.standard),
                 state.text_shifts,
                 state.dimension_adjustments,
             )
-            finalized = apply_annotations(
+            finalized = traced_call("apply_annotations", apply_annotations,
                 document,
                 plan,
                 working_spec,
@@ -123,9 +162,9 @@ def run_repair_loop(
                 state.fonts,
             )
             _apply_layer_overrides(document, finalized, state.layer_overrides)
-            save_dxf_deterministic(document, drawing_dxf)
+            traced_call("save_dxf_deterministic", save_dxf_deterministic, document, drawing_dxf)
             _require_validated_dxf(drawing_dxf)
-            report = inspect_drawing(
+            report = traced_call("inspect_drawing", inspect_drawing,
                 working_spec,
                 drawing_dxf,
                 finalized,
@@ -133,7 +172,7 @@ def run_repair_loop(
                 state.fonts,
             )
             try:
-                preview = render_preview(
+                preview = traced_call("render_preview", render_preview,
                     drawing_dxf,
                     staging / "drawing.svg",
                     staging / "drawing.png",
@@ -296,6 +335,7 @@ def run_repair_loop(
             verified_roles=(preview.verified_roles if preview is not None else ()),
             evidence=(preview.evidence if preview is not None else ()),
         )
+        _assert_engineering_payload(working_spec, immutable)
         if report.passed:
             return last_result
         if any(not issue.repairable for issue in report.issues if issue.severity != "info"):
@@ -308,7 +348,7 @@ def run_repair_loop(
         for action in actions:
             try:
                 try:
-                    _apply_action(
+                    traced_call("repair:" + action.code, _apply_action,
                         working_spec,
                         state,
                         action,
@@ -325,7 +365,18 @@ def run_repair_loop(
 
 
 def _engineering_payload(spec: DrawingSpec) -> dict[str, object]:
+    # Scale may be reduced to fit the sheet. A layout repair must not change the
+    # engineering requirements, including ownership, tolerances or readiness.
     return {
+        "project": spec.project.model_dump(mode="json"),
+        "standard": spec.standard.model_dump(mode="json"),
+        "sheet": spec.sheet.model_dump(mode="json", exclude={"scale"}),
+        "views": list(spec.requirements.views),
+        "annotations": [item.model_dump(mode="json") for item in spec.annotations],
+        "surface_finishes": [item.model_dump(mode="json") for item in spec.surface_finishes],
+        "datums": [item.model_dump(mode="json") for item in spec.datums],
+        "gdt_frames": [item.model_dump(mode="json") for item in spec.gdt_frames],
+        "validation": spec.validation.model_dump(mode="json"),
         "geometry": spec.geometry.model_dump(mode="json"),
         "dimensions": [item.model_dump(mode="json") for item in spec.dimensions],
         "material": (

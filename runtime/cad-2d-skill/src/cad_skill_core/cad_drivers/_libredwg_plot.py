@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
@@ -16,6 +17,7 @@ import sys
 _BUNDLE = {
     "dwg2dxf.exe": "0d6dcd09bbc2c9639fcece144f0f50e017c95d0b188aab54f410a3a73d6ba8c6",
     "dwgread.exe": "b12d0468e75759a544718dcfc0b7e07cb02020e113d28969f76e351f61380436",
+    "dwgwrite.exe": "87a3e311dd22ea1f32c260a42955b48d5baff94a6c4d9854c139d7d85fcb43d7",
     "dxf2dwg.exe": "403f419825abc8bc58fe7f84628456903b4d2c62bd0791af5b434eea69f62306",
     "libiconv-2.dll": "ff31fa811f9c07cc7fdaa68c9e8bca3a7b4fdf6e0a079a58175ea58ba139c7ae",
     "libpcre2-16-0.dll": "3e8dbd40f92e96ae24f7386bd129fb055865da8f55f2fb03eb7744315976942f",
@@ -25,22 +27,85 @@ _BUNDLE = {
 _PLOT_BIT = 16
 
 
-def supported(writer: Path) -> bool:
-    if (sys.platform != "win32" or sys.maxsize < 2**32 or getattr(sys, "frozen", False)
-            or writer.name.lower() != "dxf2dwg.exe"):
-        return False
+def _private_folder() -> Path | None:
+    if __package__:
+        from .offline_engines import bundle_root
+
+        root = bundle_root()
+        return root / "dwg" if root is not None else None
+    # Isolated plot and ByLayer workers run with -I -S and no package imports.
+    packages = Path(__file__).resolve().parents[2]
+    if packages.name.casefold() == "pkgs" and packages.parent.name.casefold() == "py":
+        return packages.parent.parent / "dwg"
+    return None
+
+
+def _verified_member(file: Path, expected: str) -> bool:
     try:
-        home = writer.parent.resolve(strict=True)
-        for name, expected in _BUNDLE.items():
-            file = home / name
-            if file.is_symlink() or not file.is_file() or file.resolve() != file:
-                return False
-            with file.open("rb") as src:
-                if hashlib.file_digest(src, "sha256").hexdigest() != expected:
-                    return False
-    except OSError:
+        meta = file.lstat()
+        if (not stat.S_ISREG(meta.st_mode) or file.resolve(strict=True) != file
+                or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return False
+        with file.open("rb") as src:
+            return hashlib.file_digest(src, "sha256").hexdigest() == expected
+    except (OSError, RuntimeError, ValueError):
         return False
-    return True
+
+
+def _verified_programs(folder: Path, names: tuple[str, ...]) -> dict[str, Path]:
+    """Verify one directory and its shared DLLs once per call, without retaining results."""
+    if (sys.platform != "win32" or sys.maxsize < 2**32 or getattr(sys, "frozen", False)
+            or not folder.is_absolute()):
+        return {}
+    try:
+        home = folder.resolve(strict=True)
+        if home != folder:
+            return {}
+        private = _private_folder()
+        if private is not None:
+            # Do not load an unexpected DLL from the Windows application directory.
+            if home != private or any(p.suffix.casefold() == ".dll" and p.name.casefold() not in _BUNDLE
+                                      for p in home.iterdir()):
+                return {}
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    programs = {
+        name.lower(): home / name for name in names
+        if name.lower().endswith(".exe") and name.lower() in _BUNDLE
+        and _verified_member(home / name, _BUNDLE[name.lower()])
+    }
+    if programs and all(_verified_member(home / name, expected)
+                        for name, expected in _BUNDLE.items() if name.endswith(".dll")):
+        return programs
+    return {}
+
+
+def probe_private_clis() -> dict[str, Path]:
+    """Live status only. No probe results are consumed by the execution checks."""
+    home = _private_folder()
+    if home is None:
+        return {}
+    return _verified_programs(home, tuple(name for name in _BUNDLE if name.endswith(".exe")))
+
+
+def verified_cli(tool: Path, *, require_json: bool = False) -> bool:
+    """Recheck exactly the executable and libraries this operation will load.
+
+    An absent primary must not disable a valid alternate, or vice versa.
+    Color, plot and precision operations also consume the JSON reader.
+    """
+    program = tool.name.lower()
+    if not tool.is_absolute() or not program.endswith(".exe") or program not in _BUNDLE:
+        return False
+    names = (tool.name,)
+    if require_json and program != "dwgread.exe":
+        names += ("dwgread.exe",)
+    return len(_verified_programs(tool.parent, names)) == len(names)
+
+
+def supported(writer: Path) -> bool:
+    return (writer.name.lower() in {"dxf2dwg.exe", "dwgwrite.exe"}
+            and verified_cli(writer, require_json=True))
 
 
 def _fields(items):
@@ -148,8 +213,10 @@ def _main() -> None:
     if Path("input.dwg").is_symlink() or Path("output.dwg").is_symlink() or Path("output.dwg").exists():
         raise ValueError("Expected an isolated conversion directory")
     expected = _content(writer.parent, "input.dwg", hidden, original=True)
+    if not supported(writer):
+        raise ValueError("LibreDWG components changed before layer correction")
     _write(writer.parent, hidden)
-    if expected != _content(writer.parent, "output.dwg", hidden, original=False):
+    if not supported(writer) or expected != _content(writer.parent, "output.dwg", hidden, original=False):
         raise ValueError("DWG objects changed beyond the requested plot flags")
 
 

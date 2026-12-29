@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 from .autocad.models import _reject_reparse_components
 from .cad_drivers import native_ops
-from .cad_drivers._libredwg_plot import _fields, supported
+from .cad_drivers._libredwg_plot import _fields, verified_cli
 from .dxf_metadata import _KEYS
 from .dimension_labels import dimension_summary
 from .drawing_effort import drawing_plan
@@ -24,11 +24,10 @@ def _read_dwg(path: Path) -> dict:
     """Inspect actual DWG header, properties and objects, independently of DXF export."""
     if native_ops._validate_dwg_header(path) != "AC1032":
         raise ValueError("仅支持 AC1032 格式 DWG，请核对文件类型或提供文本 DXF")
-    writer = native_ops._find_libredwg_cli("dxf2dwg")
-    if (writer is None or not supported(writer) or
-            native_ops._find_libredwg_cli("dwg2dxf") != writer.with_name("dwg2dxf.exe")):
-        raise ValueError("DWG 副本需要整合包内已校验的 Windows 64 位转换工具")
-    reader = writer.with_name("dwgread.exe")
+    # DXF output cannot establish the original DWG's security and signature state.
+    reader = native_ops._find_libredwg_cli("dwgread")
+    if reader is None or reader.name.lower() != "dwgread.exe" or not verified_cli(reader):
+        raise ValueError("DWG 副本需要整合包内已校验的 Windows 64 位转换工具 dwgread.exe")
     try:
         output = subprocess.run(
             [str(reader), "-O", "JSON", path.name], cwd=path.parent,
@@ -36,6 +35,8 @@ def _read_dwg(path: Path) -> dict:
             check=True, capture_output=True, timeout=120,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        if not verified_cli(reader):
+            raise ValueError("DWG 属性读取工具或其依赖已变化")
         data = json.loads(output.stdout, object_pairs_hook=_fields)
     except (ValueError, subprocess.SubprocessError) as exc:
         raise ValueError("无法独立读取并核对 DWG 属性，未生成副本") from exc
@@ -292,6 +293,7 @@ def delivery_copy(source: Path, output_dir: Path | None = None, *, expected_coun
             raise ValueError("处理期间原图发生变化，请重新检查")
         report = {
             "command": "clean-copy", "status": "passed", "mode": "check" if check_only else "copy",
+            "artifact_role": "working_copy", "delivery_allowed": False, "origin": "external",
             "source_sha256": digest, "writer_fields_detected": list(fields), "verified": True,
             "native_dimensions": dimensions,
             "drawing_time_plan": plan,

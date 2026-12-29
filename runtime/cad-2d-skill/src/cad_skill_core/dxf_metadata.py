@@ -140,6 +140,9 @@ def save_dxf(doc: Drawing, path: str | Path | TextIO) -> None:
             # update. Verify the bytes before callers publish or hash the DXF.
             from .writer_copy import check_writer_fields
             check_writer_fields(Path(path))
+            from .inspection.drawing_log import record_export
+            record_export(Path(path), operation="save_dxf", origin="library_export",
+                          modelspace_entities=len(doc.modelspace()))
         else:
             doc.write(path)
     finally:

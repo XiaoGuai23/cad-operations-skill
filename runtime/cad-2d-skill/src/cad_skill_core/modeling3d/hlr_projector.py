@@ -1923,6 +1923,8 @@ def project_external_3d_file_to_2d(
         else:
             tech_notes.append({"text": f"注：剖切面 Y={yp_disp:g} 未截获实体，剖面为空", "source_id": sid})
 
+    needs_review = bool(review_shaft_diameter or source_info.get("review_required") or (assembly and assembly["status"] != "passed")
+                        or (recovery is not None and recovered_views is None))
     spec_2d = DrawingSpec.model_validate(
         {
             "schema_version": "1.0",
@@ -1963,6 +1965,7 @@ def project_external_3d_file_to_2d(
                 "missing": [],
                 "conflicts": [],
                 "assumptions": sec_warnings,
+                "readiness": "schematic_only" if needs_review else "fit_ready",
             },
         }
     )
@@ -2008,8 +2011,6 @@ def project_external_3d_file_to_2d(
         from .projected_assembly import publish_projected_assembly
 
         bom_files = publish_projected_assembly(assembly, out_p)
-    needs_review = bool(review_shaft_diameter or source_info.get("review_required") or (assembly and assembly["status"] != "passed")
-                        or (recovery is not None and recovered_views is None))
     return {
         "status": ("partial" if needs_review else "passed") if passed else "failed",
         "task_status": task_res.status,

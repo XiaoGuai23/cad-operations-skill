@@ -55,9 +55,10 @@ def sha(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
-def load(path, scratch):
+def load(path, scratch, *, reader=None):
     if path.suffix.lower() == ".dwg":
-        res = convert_dwg_to_dxf_verified(path, scratch, libredwg_only=True)
+        res = convert_dwg_to_dxf_verified(path, scratch, libredwg_only=True,
+                                          **({"_required_reader": reader} if reader is not None else {}))
         if res["status"] != "succeeded":
             raise ValueError(res.get("message_zh", "DWG 回读失败"))
         path = Path(res["dxf_path"])
@@ -564,7 +565,8 @@ def run(args):
         args.out.mkdir(parents=True,exist_ok=False)
     errors, pending, changes = [], [], []
     report = dict(source=src.name, sha256=sha(src), changes=changes, errors=errors, pending=pending,
-                  native_cad="未实测", frame="未提供")
+                  native_cad="未实测", frame="未提供", artifact_role="working_copy",
+                  delivery_allowed=False, origin="external")
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         stage = Path(tmp)
         candidate = _delivery_source(src, stage, report) if args.generated or args.dwg else src
@@ -627,17 +629,31 @@ def run(args):
         if sha(src)!=report["sha256"]:
             raise ValueError("输入已变化，中止")
         candidate_sha = sha(candidate)
+        from .inspection.workflow import resolve_spec_path, review_drawing
+        # --generated requests normalization. It is not a source credential.
+        inspected = candidate if candidate.suffix.lower() == ".dxf" else stage/"src"/"converted.dxf"
+        review = review_drawing(inspected, spec_path=resolve_spec_path(src), formal=False, document=doc)
+        report["workflow"] = review
+        report["origin"] = review["origin"]
+        for problem in review["issues"]:
+            (errors if problem["severity"] == "error" else pending).append(problem["message"])
         if args.dwg and not errors and contours_ok:
             result = convert_dxf_to_dwg_verified(
                 candidate, stage/"encoded", libredwg_only=True, preserve_default_color=True,
             )
+            report["conversion"] = {key: result[key] for key in (
+                "status", "engine_id", "readback_engine_id", "engine_attempts", "fallback_used",
+                "roundtrip_verified", "error_code"
+            ) if key in result}
             if result["status"]!="succeeded":
                 errors.append(result.get("message_zh","DWG 转换失败"))
             else:
                 dwg = Path(result["dwg_path"])
                 requested = ByLayerSelection.from_drawing(doc, include_default=True)
                 verified_sha = sha(dwg)
-                reopened = load(dwg,stage/"read")
+                reader = result.get("readback_engine_id")
+                reopened = (load(dwg, stage/"read", reader=reader)
+                            if reader in ("libredwg-alt", "acadsharp") else load(dwg, stage/"read"))
                 report["readback"] = audit(reopened,args.minimum,args.require,pending,errors,args.generated,
                                            template=bool(args.frame))
                 again = report["readback"]["gear_contours"] = verify_gear_readback(reopened, gears)

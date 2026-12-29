@@ -2974,7 +2974,15 @@ def audit_mechanical_dfm(
             )
 
         # Shell wall thickness & hollow stepped-shaft radial wall-to-bore check
-        wall_t = spec_dict.get("wall_thickness_mm") or spec_dict.get("wall_thickness")
+        geo_meta = spec_dict.get("geometry") if isinstance(spec_dict.get("geometry"), Mapping) else None
+        geo_params_m = geo_meta.get("parameters") if isinstance(geo_meta, Mapping) and isinstance(geo_meta.get("parameters"), Mapping) else {}
+        # Preserve an explicitly supplied zero and the typed DrawingSpec's
+        # nested wall requirement. One spelling must not hide a tighter one.
+        walls = [values[key] for values in (spec_dict, geo_params_m)
+                 for key in ("wall_thickness_mm", "wall_thickness") if values.get(key) is not None]
+        if any(isinstance(v, bool) or not math.isfinite(float(v)) for v in walls):
+            raise ValueError("Wall thickness must be a finite number")
+        wall_t = min(map(float, walls), default=None)
         if wall_t is not None and float(wall_t) < min_wall_thickness_mm:
             cur_wt = float(wall_t)
             issues.append(
@@ -2998,8 +3006,6 @@ def audit_mechanical_dfm(
                     "suggested_parameter_updates": {"wall_thickness_mm": round(min_wall_thickness_mm, 3)},
                 }
             )
-        geo_meta = spec_dict.get("geometry") if isinstance(spec_dict.get("geometry"), Mapping) else None
-        geo_params_m = geo_meta.get("parameters") if isinstance(geo_meta, Mapping) and isinstance(geo_meta.get("parameters"), Mapping) else {}
         if geo_params_m.get("part_family") in ("spur-gear", "gear-section") and geo_params_m.get("keyway_width_mm"):
             gear_params = geo_params_m
         if str(geo_params_m.get("part_family") or "") == "stepped-shaft":

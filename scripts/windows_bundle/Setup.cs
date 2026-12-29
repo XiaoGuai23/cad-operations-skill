@@ -23,6 +23,12 @@ internal static class Setup {
         using (var h = SHA256.Create()) return Hex(h.ComputeHash(stream));
     }
     static void Require(bool ok,string message) { if (!ok) throw new InvalidDataException(message); }
+    static void CheckUserFolder(string variable,string known) {
+        string configured=Environment.GetEnvironmentVariable(variable);
+        Require(!String.IsNullOrWhiteSpace(known) && !String.IsNullOrWhiteSpace(configured) &&
+                String.Equals(configured.Replace('/','\\').TrimEnd('\\'),known.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase),
+                variable+" 与 Windows 当前用户目录不一致。请从当前用户的资源管理器重新启动安装包。");
+    }
     static Stream Resource(string name, string digest) {
         Stream s=Self.GetManifestResourceStream(name);
         if (s==null || Hash(s)!=digest) {
@@ -68,6 +74,9 @@ internal static class Setup {
             }
         }
         foreach (string required in new string[]{"install.py","probe.py","py/python.exe","skills.json","sw-bridge.exe",
+                "launcher.exe","client_bindings.py","shortcut_bindings.py","path_diagnostics.py",
+                "dwg/dwgwrite.exe","dwg/dwgread.exe","dwg/dwg2dxf.exe","dwg/dxf2dwg.exe",
+                "acadsharp/cad-convert.exe","py/pkgs/cad_skill_core/cad_drivers/_sharp_bundle.py",
                 "py/pkgs/cad_skill_core/cad_cn.py","py/pkgs/cad_skill_core/cad_drivers/_libredwg_bylayer.py",
                 "skills/cad-operations/references/solidworks-mcp.md","skills/cad-operations/references/local-drawing.md"})
             Require(files.ContainsKey(required),"缺少安装组件 "+required);
@@ -145,9 +154,21 @@ internal static class Setup {
         psi.UseShellExecute=false;
         psi.RedirectStandardOutput=psi.RedirectStandardError=true;
         psi.StandardOutputEncoding=psi.StandardErrorEncoding=Encoding.UTF8;
+        psi.EnvironmentVariables["CAD_SKILL_PARENT_PATH"]=Environment.GetEnvironmentVariable("PATH")??"";
+        psi.EnvironmentVariables["CAD_SKILL_PARENT_EXT"]=Environment.GetEnvironmentVariable("PATHEXT")??"";
         psi.EnvironmentVariables["PATH"]=Environment.SystemDirectory+";"+Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-        psi.EnvironmentVariables.Remove("PYTHONHOME");
-        psi.EnvironmentVariables.Remove("PYTHONPATH");
+        psi.EnvironmentVariables["CAD_SKILL_SANDBOX"]=sandbox!=null?"1":"0";
+        psi.EnvironmentVariables["PATHEXT"]=".EXE;.COM;.BAT;.CMD";
+        psi.EnvironmentVariables["NoDefaultCurrentDirectoryInExePath"]="1";
+        psi.EnvironmentVariables["ComSpec"]=Path.Combine(Environment.SystemDirectory,"cmd.exe");
+        // __PYVENV_LAUNCHER__ overrides sys.executable even with -I.
+        foreach (string key in Environment.GetEnvironmentVariables().Keys) {
+            if (key.StartsWith("PYTHON",StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("CONDA_",StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("VIRTUAL_ENV",StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("__PYVENV_LAUNCHER__",StringComparison.OrdinalIgnoreCase))
+                psi.EnvironmentVariables.Remove(key);
+        }
         if (sandbox!=null) {
             string tmp=Path.Combine(sandbox,"tmp");
             EnsureDir(tmp);
@@ -188,6 +209,7 @@ internal static class Setup {
         return result;
     }
     static string Install(Action<int,string> progress,bool repair) {
+        Require(!root.Contains(";"),"安装路径中含有分号，无法建立独立的命令路径。");
         string gateName=@"Local\CADSkill.Offline.Installer";
         if(sandbox!=null) {
             using(var path=new MemoryStream(Utf8.GetBytes(sandbox.ToUpperInvariant())))
@@ -265,8 +287,14 @@ internal static class Setup {
             Require(!String.IsNullOrWhiteSpace(local),"当前用户没有可用的本地应用目录。");
             root=Path.Combine(local,"CAD-Skill");
             string profile=Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            // Stop before even creating the log or staging directory. The Python
+            // installer independently checks these known folders on restore.
+            CheckUserFolder("USERPROFILE",profile);
+            CheckUserFolder("LOCALAPPDATA",local);
             string codex=Environment.GetEnvironmentVariable("CODEX_HOME");
             if (String.IsNullOrWhiteSpace(codex))codex=Path.Combine(profile,".codex");
+            Require(Regex.IsMatch(codex,@"\A[A-Za-z]:[\\/]") && !codex.Contains(".."+Path.DirectorySeparatorChar)
+                && !codex.Contains("../"),"请将 CODEX_HOME 设为本地绝对目录。");
             bool upgrade=File.Exists(Path.Combine(root,"active.txt")) ||
                 File.Exists(Path.Combine(codex,@"skills\cad-operations\SKILL.md")) ||
                 File.Exists(Path.Combine(profile,@".agents\skills\cad-operations\SKILL.md"));

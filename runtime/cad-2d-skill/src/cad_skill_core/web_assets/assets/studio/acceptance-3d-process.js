@@ -10,6 +10,9 @@
       const boundVer = acc._bound?.versionLabel || active.shortVersionLabel || "v0 原图";
       const tierCode = acc.tier || "light";
       const tierText = tierCode === "delivery" ? "正式交付核验 (delivery)" : "日常改图轻量检查 (light)";
+      const approved = tierCode === "delivery" && acc.status === "passed" && acc.delivery_allowed === true;
+      const sourceLabel = acc.workflow?.origin === "controlled_pipeline" ? "受控制图流程"
+        : acc.workflow?.origin === "external" ? "外部图纸" : "来源待核对";
       if (titleEl) {
         titleEl.textContent = `🛡️ 分级验收 · ${boundFile} · ${boundVer} · ${tierCode}`;
       }
@@ -49,7 +52,7 @@
         const mChips = (dp.unconfirmed_mating || []).map(p => `<strong style="color:#fbbf24;">${esc(p.label_zh)} ${esc(fmtProvVal2D(p))}</strong>`).join(" · ") || "<span style='color:#34d399;'>0 项（全部配合尺寸已确认）</span>";
         provLedgerHtml = `
           <div style="background:#08101f;border:1px solid #24385b;border-radius:7px;padding:8px 10px;margin-bottom:8px;font-size:11.5px;line-height:1.55;">
-            <div style="font-weight:700;color:#38bdf8;margin-bottom:3px;">📏 尺寸来源三分类溯源账本（${dp.readiness === 'schematic_only' ? '当前：示意图' : '当前：配合图就绪'}）</div>
+            <div style="font-weight:700;color:#38bdf8;margin-bottom:3px;">📏 尺寸来源三分类溯源账本（${dp.readiness === 'schematic_only' ? '当前：示意图' : dp.readiness === 'fit_ready' ? '当前：配合图就绪' : '当前：待核对'}）</div>
             <div><span style="color:#34d399;">● 用户指定：</span>${uChips}</div>
             <div><span style="color:#38bdf8;">● 公式推导：</span>${dChips}</div>
             <div><span style="color:#fbbf24;">● 待确认配合默认：</span>${mChips}</div>
@@ -66,6 +69,7 @@
             当前对象：<strong>${esc(boundFile)}</strong> · 版本：<strong>${esc(boundVer)}</strong> · 验收级别：<strong>${esc(tierText)}</strong>
           </div>
           <div>综合结论：<strong style="color:${stCol};">${stLabel}</strong> · 档位：<code>${esc(tierCode)}</code>${backendBadge}</div>
+          <div style="color:${approved ? "#34d399" : "#fbbf24"};">${sourceLabel} · ${approved ? "已通过正式交付验收" : "仅供审阅，尚未通过正式交付验收"}</div>
           <div style="font-size:11px;color:var(--muted);margin-top:2px;">
             图纸 SHA-256: <code>${esc(String(acc.target_dxf?.sha256 || acc._bound?.sha256 || "").slice(0, 16))}...</code> ·
             通过 ${esc(sm.passed_count ?? 0)} / 失败 ${esc(sm.failed_count ?? 0)} / 待确认 ${esc(sm.pending_confirmation_count ?? 0)}
@@ -1198,6 +1202,12 @@
       bMain.className = "badge " + (!projectionReview && ["passed","complete"].includes(data.status) ? "ok" : "warn");
       bMain.textContent = `状态: ${data.status}${projectionReview ? "（待复核）" : ""} · ${data.task_id || ""}`;
       badges.appendChild(bMain);
+      if (data.artifact_role === "working_copy") {
+        const copyBadge = document.createElement("span");
+        copyBadge.className = "badge warn";
+        copyBadge.textContent = "工作副本 · 正式交付须另行验收";
+        badges.appendChild(copyBadge);
+      }
 
       if (data.drawing_readiness === "schematic_only") {
         const bSchem = document.createElement("span");

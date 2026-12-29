@@ -44,6 +44,9 @@ from cad_skill_core.fonts import (
     resolve_font_policy_path,
 )
 from cad_skill_core.inspection import GenerationContext, run_repair_loop
+from cad_skill_core.inspection.repair import (
+    _assert_engineering_payload, _engineering_payload, capture_drawing_calls, drawing_calls, traced_call,
+)
 from cad_skill_core.inspection.tolerance_and_dfm import audit_mechanical_dfm
 from cad_skill_core.layout.material_binding import resolve_material_handles
 from cad_skill_core.layout.plan import format_spec_dimension_label, is_external_assembly_bom
@@ -107,6 +110,11 @@ class PipelineResult:
     published_sheet_scale: str | None = None
     drawing_time_plan: dict[str, Any] | None = None
     gear_contours: dict[str, Any] | None = None
+    workflow: dict[str, Any] | None = None
+
+    @property
+    def artifact_role(self) -> str:
+        return "working_copy" if self.status in {"partial", "complete"} else "diagnostic"
 
     @property
     def passed(self) -> bool:
@@ -117,12 +125,16 @@ class PipelineResult:
         for p in self.outputs:
             if p.name == "drawing.dxf" or p.suffix.lower() == ".dxf":
                 return str(p)
+        # A failed rerun must never point back to an older generation.
         return None
 
     def model_dump(self) -> dict[str, Any]:
         return {
             "status": self.status,
             "passed": self.passed,
+            "artifact_role": self.artifact_role,
+            "delivery_allowed": False,
+            "workflow": self.workflow,
             "task_dir": str(self.task_dir),
             "outputs": [str(p) for p in self.outputs],
             "dxf_path": self.dxf_path,
@@ -226,6 +238,7 @@ def _private_work_dir(paths: TaskPaths, directory: Path) -> Path:
     return Path(_windows_extended_name(directory))
 
 
+@capture_drawing_calls()
 def run_task(
     task_dir: Path | str,
     second_arg: PipelineOptions | _TaskPipelineOptions | Path | str | None = None,
@@ -233,7 +246,10 @@ def run_task(
     options: PipelineOptions | _TaskPipelineOptions | None = None,
 ) -> PipelineResult:
     """Generate, inspect, repair, preview, and safely publish one task."""
+    from .inspection.workflow import preflight
+
     raw_first = Path(task_dir).expanduser()
+    explicit_source = None
     resolved_task_dir: Path
     selected_raw: PipelineOptions | _TaskPipelineOptions | None
 
@@ -243,9 +259,8 @@ def run_task(
                 f"when output_dir is provided as second argument, first argument must be a .json spec file: {raw_first}"
             )
         resolved_task_dir = Path(second_arg).expanduser()
-        (resolved_task_dir / "input").mkdir(parents=True, exist_ok=True)
-        (resolved_task_dir / "work").mkdir(parents=True, exist_ok=True)
-        (resolved_task_dir / "work" / "drawing-spec.json").write_bytes(raw_first.read_bytes())
+        resolved_task_dir.mkdir(parents=True, exist_ok=True)
+        explicit_source = raw_first
         selected_raw = options
     else:
         resolved_task_dir = raw_first
@@ -264,6 +279,15 @@ def run_task(
     if not isinstance(selected, PipelineOptions):
         raise TypeError("options must be PipelineOptions")
     paths = prepare_task(resolved_task_dir)
+    if explicit_source is not None:
+        try:
+            incoming = _snapshot_artifact(explicit_source.resolve(strict=True), "json", "explicit-spec.json")
+            if not any(os.path.lexists(p / "drawing-spec.json") for p in (paths.input, paths.work)):
+                _write_new_canonical_work_file(paths, paths.work / "drawing-spec.json", incoming.payload)
+            if _find_spec(paths).read_bytes() != incoming.payload:
+                raise PipelineInputError("explicit specification conflicts with this task's authoritative input")
+        except (OSError, ValueError, PipelineInputError) as error:
+            return _failed_result(paths, "INPUT_SPEC_CONFLICT", str(error))
     try:
         spec_path = _find_spec(paths)
     except PipelineInputError as error:
@@ -276,7 +300,9 @@ def run_task(
         with tempfile.TemporaryDirectory(prefix=".spec-", dir=_private_work_dir(paths, paths.iterations)) as temporary:
             immutable_spec = Path(temporary) / "drawing-spec.json"
             immutable_spec.write_bytes(spec_source.payload)
-            spec = load_spec(immutable_spec)
+            if explicit_source is not None and spec_source.sha256 != incoming.sha256:
+                raise PipelineInputError("explicit specification changed during validation")
+            spec = traced_call("load_spec", load_spec, immutable_spec)
     except Exception as error:
         _write_controlled_input_audit(
             paths,
@@ -300,12 +326,56 @@ def run_task(
             f"canonical specification materialization failed: "
             f"{type(error).__name__}: {error}",
         )
-    preflight_issues = _spec_validation_issues(spec)
-    if any(issue["severity"] == "error" for issue in preflight_issues):
+    try:
+        gate = traced_call("preflight", preflight, spec)
+        preflight_issues = _spec_validation_issues(spec)
+        # Preserve the first well-formed engineering requirements even for
+        # blocked jobs that have no drawing, output manifest or signed audit.
+        if not any(i["code"].startswith("INVALID_") for i in gate["issues"]):
+            from .inspection.workflow_records import engineering_identity, prior_job_requirements, read_object
+            from .redraw_evidence import prepare_redraw_inputs
+            redraw = traced_call(
+                "validate_reconstruction", prepare_redraw_inputs,
+                explicit_source.resolve(strict=True) if explicit_source else spec_path,
+                paths.input, spec, _write_new_file,
+            )
+            redraw.apply(gate)
+            from .comparison_inputs import prepare_comparison
+            comparison = traced_call(
+                "validate_comparison", prepare_comparison,
+                explicit_source.resolve(strict=True) if explicit_source else spec_path,
+                spec_path, paths.input, spec, _write_new_file,
+            )
+            comparison.apply(gate, "comparison")
+            duplicates = [p / "drawing-spec.json" for p in (paths.input, paths.work, paths.output)]
+            more = []
+            source_identity = engineering_identity(json.loads(spec_source.payload))
+            if any(os.path.lexists(p) and p != spec_path and engineering_identity(read_object(p)) != source_identity
+                   for p in duplicates):
+                more.append(_gate_issue("AMBIGUOUS_SPEC", "同一任务存在互相冲突的规约，须先核定原始输入"))
+            changed = [] if more else traced_call(
+                "prior_job_requirements", prior_job_requirements,
+                paths.root, spec.model_dump(mode="json"), canonical_spec.artifact.sha256,
+                canonical=canonical_spec.path, reconstruction=redraw.scope, comparison=comparison.scope,
+            )
+            if changed:
+                more.append(_gate_issue("REQUIREMENTS_WEAKENED",
+                                        "本次重跑删改了已绑定的工程要求。请恢复原要求，已核准的新设计使用独立任务。" +
+                                        "、".join(changed)))
+            if more:
+                gate["issues"].extend(more)
+                gate.update(status="failed", draft_allowed=False, delivery_allowed=False)
+        _merge_review_issues(preflight_issues, gate)
+    except Exception as error:
+        canonical_spec.close()
+        return _failed_result(paths, "PREFLIGHT_FAILED", str(error))
+    if not gate["draft_allowed"] or any(issue["severity"] == "error" for issue in preflight_issues):
+        canonical_spec.close()
         return _failed_spec_validation_result(
             paths,
             spec_path,
             preflight_issues,
+            preflight=gate,
             spec_source_sha256=spec_source.sha256,
             spec_canonical_sha256=hashlib.sha256(canonical_spec_bytes).hexdigest(),
         )
@@ -361,6 +431,7 @@ def run_task(
             standard=standard,
             fonts=fonts,
             preflight_issues=preflight_issues,
+            preflight=gate,
             extraction_path=extraction_path,
             selected=selected,
             ent_context=ent_context,
@@ -423,7 +494,7 @@ def _construct_enterprise_compliant_drawing(
     raw_plan = None
     for _step_idx in range(4):
         try:
-            raw_plan = plan_layout(working_spec, pre_layout_standard)
+            raw_plan = traced_call("plan_layout", plan_layout, working_spec, pre_layout_standard)
             break
         except LayoutOverflowError as err:
             next_sc = next_smaller_standard_scale(working_spec.sheet.scale, suggested=err.suggested_scale)
@@ -444,9 +515,9 @@ def _construct_enterprise_compliant_drawing(
     precheck_dxf = iter_dir / "precheck.dxf"
     drawing_dxf = iter_dir / "drawing.dxf"
 
-    write_dxf(working_spec, pre_layout_standard, fonts, source_dxf)
+    traced_call("write_dxf", write_dxf, working_spec, pre_layout_standard, fonts, source_dxf)
     document = ezdxf.readfile(source_dxf)
-    finalized = apply_annotations(
+    finalized = traced_call("apply_annotations", apply_annotations,
         document,
         plan_for_render,
         working_spec,
@@ -456,13 +527,13 @@ def _construct_enterprise_compliant_drawing(
 
     # Verify core layout/semantic/standard invariants on pre-titleblock geometry before finalizing enterprise sheet
     save_dxf_deterministic(document, precheck_dxf)
-    core_report = inspect_drawing(working_spec, precheck_dxf, finalized, pre_layout_standard, fonts)
+    core_report = traced_call("inspect_drawing", inspect_drawing, working_spec, precheck_dxf, finalized, pre_layout_standard, fonts)
     precheck_dxf.unlink(missing_ok=True)
 
     # Construct enterprise sheet frame, `INSERT+ATTRIB` title block, countersign bar, and custom blocks in-memory
     sheet_w = float(finalized.sheet_bounds.max_x - finalized.sheet_bounds.min_x)
     sheet_h = float(finalized.sheet_bounds.max_y - finalized.sheet_bounds.min_y)
-    constructed_meta = construct_enterprise_pack_on_document(
+    constructed_meta = traced_call("construct_enterprise_pack_on_document", construct_enterprise_pack_on_document,
         document,
         manifest=ent_manifest,
         pack_standard=ent_pack_std,
@@ -473,8 +544,8 @@ def _construct_enterprise_compliant_drawing(
     )
 
     # Single-pass deterministic DXF write + SVG/PNG preview render (0 post-hoc file rewrites or entity repairs)
-    save_dxf_deterministic(document, drawing_dxf)
-    preview = render_preview(
+    traced_call("save_dxf_deterministic", save_dxf_deterministic, document, drawing_dxf)
+    preview = traced_call("render_preview", render_preview,
         drawing_dxf,
         iter_dir / "drawing.svg",
         iter_dir / "drawing.png",
@@ -483,7 +554,7 @@ def _construct_enterprise_compliant_drawing(
     core_report = _resolve_render_verification(core_report, preview)
 
     # Read-only enterprise pack audit verifying Compliance-by-Construction (`post_hoc_repairs == 0`)
-    ent_audit = audit_enterprise_pack(drawing_dxf, ent_pack_path)
+    ent_audit = traced_call("audit_enterprise_pack", audit_enterprise_pack, drawing_dxf, ent_pack_path)
     post_hoc_repairs = 0
     constructed_compliant = bool(ent_audit["passed"] and core_report.passed and post_hoc_repairs == 0)
 
@@ -547,15 +618,17 @@ def _run_staged_pipeline(
     standard: object,
     fonts: Mapping[str, ResolvedFont],
     preflight_issues: list[dict[str, object]],
+    preflight: dict[str, Any],
     extraction_path: Path,
     selected: PipelineOptions,
     ent_context: tuple[Any, Any, Path] | None = None,
 ) -> PipelineResult:
     enterprise_compliance_report: dict[str, Any] | None = None
+    immutable = _engineering_payload(spec)
     try:
         if ent_context is not None:
             ent_manifest, ent_pack_std, ent_pack_path = ent_context
-            repair, enterprise_compliance_report = _construct_enterprise_compliant_drawing(
+            repair, enterprise_compliance_report = traced_call("enterprise_layout", _construct_enterprise_compliant_drawing,
                 spec=spec,
                 pre_layout_standard=standard,
                 fonts=fonts,
@@ -567,10 +640,11 @@ def _run_staged_pipeline(
             )
         else:
             eff_iters = 1 if selected.strict_by_construction else max(1, selected.max_repair_iterations)
-            repair = run_repair_loop(
+            repair = traced_call("run_repair_loop", run_repair_loop,
                 GenerationContext(spec, standard, fonts, run_root),
                 max_iterations=eff_iters,
             )
+        _assert_engineering_payload(repair.spec, immutable)
     except Exception as error:
         return _failed_result(
             paths,
@@ -629,15 +703,20 @@ def _run_staged_pipeline(
 
         gear_drawing = _open_generated_dxf(source_artifacts["drawing.dxf"].payload)
         parameters = repair.spec.geometry.parameters
-        reference_errors = _reference_errors(paths, spec, gear_drawing)
+        from .redraw_evidence import check_reconstruction, source_directory
+        redraw = traced_call("review_reference", check_reconstruction,
+                             source_directory(spec_source.source), spec, gear_drawing)
+        reference_errors = redraw.errors
+        expected = preflight.get("reconstruction", {}).get("inputs", {})
+        if redraw.public()["inputs"] != expected:
+            reference_errors.append("整图转绘原件或清单在绘图过程中已发生变化")
         if reference_errors:
             core_passed = False
-            source_artifacts.clear()
             issues.extend({
                 "code": "REFERENCE_INCOMPLETE", "category": "geometry", "severity": "error",
                 "message": message, "entity_handles": [], "repairable": False,
             } for message in reference_errors)
-        contours = review_gears(
+        contours = traced_call("review_gears", review_gears,
             gear_drawing, name=repair.spec.project.name,
             required=parameters.get("part_family") in {"spur-gear", "gear-section"},
         )
@@ -646,7 +725,6 @@ def _run_staged_pipeline(
             gear_check = contours
         if not can_deliver(contours):
             core_passed = False
-            source_artifacts.clear()
             issues.append({
                 "code": "GEAR_CONTOUR_REVIEW", "category": "geometry", "severity": "error",
                 "message": gear_summary(contours), "entity_handles": [], "repairable": False,
@@ -658,11 +736,97 @@ def _run_staged_pipeline(
                 "repairable": False,
             } for item in contours["issues"])
 
+    if not core_passed or repair.last_dxf is None:
+        source_artifacts.clear()
+        dfm_audit: dict[str, object] = {"status": "not-run", "issue_count": 0, "issues": []}
+    elif repair.spec.project.drawing_type == "assembly":
+        dfm_audit = {
+            "status": "skipped",
+            "reason": "assembly_drawing",
+            "issue_count": 0,
+            "issues": [],
+        }
+    else:
+        view_by_handle = {
+            str(h).upper(): (v.name, float(v.scale))
+            for v in (repair.plan.views if repair.plan is not None else ())
+            for h in v.source_handles
+        }
+        p_family = str(repair.spec.geometry.parameters.get("part_family") or "")
+        ignore_conc = p_family in {"spur-gear", "gear-section", "stepped-shaft"}
+        try:
+            dfm_audit = traced_call(
+                "audit_mechanical_dfm", audit_mechanical_dfm, dxf_path=repair.last_dxf,
+                spec_dict=repair.spec.model_dump(mode="json"), view_scale=repair.spec.sheet.scale,
+                view_by_handle=view_by_handle or None, ignore_concentric_steps=ignore_conc,
+            )
+        except Exception as error:
+            canonical_spec.close()
+            return _failed_result(paths, "DFM_AUDIT_FAILED", str(error), category="dfm")
+        # Co-projected outlines may belong to different faces or depths.
+        # Keep every DFM finding, but scope what a 2D measurement can prove.
+        dfm_prefix = ""
+        if repair.spec.geometry.parameters.get("projected_from_3d_file"):
+            dfm_prefix = "二维投影待复核。"
+            dfm_audit["basis"] = "projected_2d_screening"
+            dfm_audit["geometry_3d_verified"] = False
+            dfm_audit["scope_note"] = (
+                "以下为二维投影筛查。不同深度的轮廓可能重合，孔边距和壁厚须在三维实体中复核。"
+            )
+        for d_issue in dfm_audit.get("issues", []):  # type: ignore[union-attr]
+            if isinstance(d_issue, Mapping):
+                issues.append(
+                    {
+                        "code": str(d_issue.get("code", "DFM_WARNING")),
+                        "severity": "error" if d_issue.get("severity") == "error" else "warning",
+                        "category": "dfm",
+                        "message": dfm_prefix + str(d_issue.get("message_zh") or d_issue.get("code", "DFM warning")),
+                        "entity_handles": [str(h) for h in (d_issue.get("handles") or [])],
+                        "repairable": False,
+                    }
+                )
+
+    workflow = None
+    permit_native = False
+    if core_passed:
+        from .inspection.workflow import review_drawing, staged_run
+
+        artifact = source_artifacts["drawing.dxf"]
+        try:
+            _revalidate_canonical_materialization(paths, canonical_spec)
+            _revalidate_validated_artifact(spec_source)
+            _revalidate_validated_artifact(artifact)
+            workflow = traced_call(
+                "review_drawing", review_drawing, artifact.source,
+                spec_path=spec_source.source, formal=selected.run_autocad,
+                audit=staged_run(artifact.sha256, spec_source.sha256),
+            )
+            _revalidate_validated_artifact(artifact)
+            _revalidate_validated_artifact(spec_source)
+            reviewed = workflow.get("reference", {}).get("reconstruction", {}).get("inputs", {})
+            if reviewed != expected:
+                raise ValueError("整图转绘原件或清单与绘图开始时不一致")
+            frozen = preflight.get("comparison", {}).get("inputs", {})
+            bindings = workflow["bindings"]
+            for role in ("reference_mapping", "reference_dxf", "reference_approval"):
+                if bindings.get(role, {}).get("sha256") != frozen.get(role):
+                    raise ValueError("样图、对照表或复核记录在绘图期间发生变化或未参与比对")
+            _merge_review_issues(issues, workflow)
+        except Exception as error:
+            canonical_spec.close()
+            return _failed_result(paths, "WORKFLOW_REVIEW_FAILED", str(error))
+        permit_native = (
+            preflight.get("status") == "passed" and preflight.get("delivery_allowed") is True
+            and workflow.get("status") == "passed" and workflow.get("delivery_allowed") is True
+            and workflow.get("origin") == "controlled_pipeline"
+            and dfm_audit.get("status") in {"passed", "warnings", "skipped"}
+            and not any(i["severity"] == "error" for i in issues)
+        )
     autocad = {"status": "disabled", "evidence": ["AutoCAD execution was not requested"]}
-    if core_passed and selected.run_autocad:
+    if core_passed and selected.run_autocad and permit_native:
         autocad_output = run_root / "autocad-output"
         autocad_output.mkdir()
-        autocad_result = execute_autocad(
+        autocad_result = traced_call("execute_autocad", execute_autocad,
             AutoCADRequest(
                 input_dxf=source_artifacts["drawing.dxf"].source,
                 output_dir=autocad_output,
@@ -712,6 +876,12 @@ def _run_staged_pipeline(
                     _sanitize_text(detail, paths),
                 ],
             }
+    elif selected.run_autocad and core_passed:
+        autocad = {
+            "status": "not-run",
+            "evidence": ["Native output blocked by the specification, engineering checks or drawing review."],
+        }
+        issues.append(_gate_issue("NATIVE_OUTPUT_BLOCKED", "图纸尚未通过全部前置检查，仅保留审阅副本。"))
     elif not core_passed:
         autocad = {
             "status": "not-run",
@@ -723,53 +893,6 @@ def _run_staged_pipeline(
     autocad_issue = _autocad_audit_issue(autocad)
     if core_passed and autocad_issue is not None:
         issues.append(autocad_issue)
-
-    if not core_passed or repair.last_dxf is None:
-        dfm_audit: dict[str, object] = {"status": "not-run", "issue_count": 0, "issues": []}
-    elif repair.spec.project.drawing_type == "assembly":
-        dfm_audit = {
-            "status": "skipped",
-            "reason": "assembly_drawing",
-            "issue_count": 0,
-            "issues": [],
-        }
-    else:
-        view_by_handle = {
-            str(h).upper(): (v.name, float(v.scale))
-            for v in (repair.plan.views if repair.plan is not None else ())
-            for h in v.source_handles
-        }
-        p_family = str(repair.spec.geometry.parameters.get("part_family") or "")
-        ignore_conc = p_family in {"spur-gear", "gear-section", "stepped-shaft"}
-        dfm_audit = audit_mechanical_dfm(
-            dxf_path=repair.last_dxf,
-            spec_dict=repair.spec.model_dump(mode="json"),
-            view_scale=repair.spec.sheet.scale,
-            view_by_handle=view_by_handle or None,
-            ignore_concentric_steps=ignore_conc,
-        )
-        # Co-projected outlines may belong to different faces or depths.
-        # Keep every DFM finding, but scope what a 2D measurement can prove.
-        dfm_prefix = ""
-        if repair.spec.geometry.parameters.get("projected_from_3d_file"):
-            dfm_prefix = "二维投影待复核。"
-            dfm_audit["basis"] = "projected_2d_screening"
-            dfm_audit["geometry_3d_verified"] = False
-            dfm_audit["scope_note"] = (
-                "以下为二维投影筛查。不同深度的轮廓可能重合，孔边距和壁厚须在三维实体中复核。"
-            )
-        for d_issue in dfm_audit.get("issues", []):  # type: ignore[union-attr]
-            if isinstance(d_issue, Mapping):
-                issues.append(
-                    {
-                        "code": str(d_issue.get("code", "DFM_WARNING")),
-                        "severity": "warning",
-                        "category": "dfm",
-                        "message": dfm_prefix + str(d_issue.get("message_zh") or d_issue.get("code", "DFM warning")),
-                        "entity_handles": [str(h) for h in (d_issue.get("handles") or [])],
-                        "repairable": False,
-                    }
-                )
 
     severity_order = {"error": 0, "warning": 1, "info": 2}
     issues.sort(
@@ -810,6 +933,11 @@ def _run_staged_pipeline(
     audit_value = {
         "schema_version": "1.0",
         "status": status,
+        "artifact_role": "working_copy" if core_passed else "diagnostic",
+        "delivery_allowed": False,
+        "preflight": preflight,
+        "workflow": workflow,
+        "pipeline_calls": drawing_calls(),
         "summary": {
             "errors": sum(issue["severity"] == "error" for issue in issues),
             "warnings": sum(issue["severity"] == "warning" for issue in issues),
@@ -845,6 +973,10 @@ def _run_staged_pipeline(
     evidence_stage.mkdir()
     audit_source = evidence_stage / "audit.json"
     report_source = evidence_stage / "audit-report.md"
+    from .inspection.workflow_records import engineering_identity, seal_published_audit
+    audit_value["provenance"]["engineering_sha256"] = engineering_identity(
+        DrawingSpec.model_validate(json.loads(spec_source.payload)).model_dump(mode="json"))
+    seal_published_audit(audit_value)
     audit_source.write_bytes(_canonical_json(audit_value, pretty=True))
     report_source.write_text(
         _chinese_report(status, audit_value), encoding="utf-8", newline="\n"
@@ -878,7 +1010,7 @@ def _run_staged_pipeline(
             publication_artifacts,
             names,
             additional_manifest_records=additional_records,
-            guard_artifacts=(canonical_spec.artifact,),
+            guard_artifacts=(canonical_spec.artifact, spec_source),
         )
     except (OSError, ValueError, PipelineInputError) as error:
         canonical_spec.close()
@@ -893,6 +1025,7 @@ def _run_staged_pipeline(
         destinations["audit.json"],
         enterprise_compliance_report=enterprise_compliance_report,
         published_sheet_scale=repair.spec.sheet.scale if core_passed else None,
+        workflow=workflow,
         drawing_time_plan=effort,
         gear_contours=gear_check,
     )
@@ -906,6 +1039,25 @@ def _find_spec(paths: TaskPaths) -> Path:
     raise PipelineInputError(
         f"drawing specification not found at {candidates[0]} or {candidates[1]}"
     )
+
+
+def _gate_issue(code: str, message: str, severity: str = "error") -> dict[str, object]:
+    return {"code": code, "severity": severity, "message": message, "category": "workflow",
+            "entity_handles": [], "repairable": False}
+
+
+def _merge_review_issues(issues: list[dict[str, object]], gate: Mapping[str, Any]) -> None:
+    for issue in gate.get("issues", []):
+        code, message = str(issue["code"]), str(issue["message"])
+        if any(i["code"] == code and (i["message"] == message or code in {"SPEC_MISSING", "SPEC_CONFLICT"})
+               for i in issues):
+            continue
+        severity = issue.get("severity", "error")
+        if severity == "pending":
+            # Preserve the actual pending status in workflow/preflight. The existing
+            # issue summaries only count errors, warnings and informational notes.
+            severity = "warning" if gate.get("draft_allowed", True) else "error"
+        issues.append(_gate_issue(code, message, severity if severity in {"info", "warning", "error"} else "error"))
 
 
 def _spec_validation_issues(spec: DrawingSpec) -> list[dict[str, object]]:
@@ -957,33 +1109,6 @@ def _autocad_audit_issue(autocad: dict[str, object]) -> dict[str, object] | None
         "entity_handles": [],
         "repairable": False,
     }
-
-
-def _reference_errors(paths: TaskPaths, spec: DrawingSpec, drawing) -> list[str]:
-    from .reference_review import review_reference
-
-    files = {file.name: file for file in _validated_input_files(paths)}
-    checklist = files.get("reconstruction.json")
-    if checklist is None:
-        if spec.geometry.parameters.get("reference_redraw"):
-            return ["Full redraw requires input/reconstruction.json"]
-        return []
-    try:
-        payload = _snapshot_artifact(checklist, "json", "input/reconstruction.json").payload
-        sources = {
-            file.name: (_sha256(file), file) for file in files.values()
-            if file.suffix.lower() in {".pdf", ".pptx", ".dxf", ".png", ".jpg", ".jpeg", ".tif", ".tiff"}
-        }
-
-        def read_dxf(file: Path):
-            artifact = _snapshot_artifact(file, "dxf", "input/" + file.name)
-            if artifact.sha256 != sources[file.name][0]:
-                raise ValueError("reference changed")
-            return _open_generated_dxf(artifact.payload)
-
-        return review_reference(payload, sources, spec, drawing, read_dxf=read_dxf)
-    except (OSError, ValueError, ezdxf.DXFError) as error:
-        return [f"Cannot validate reconstruction evidence: {type(error).__name__}"]
 
 
 def _extract_inputs(paths: TaskPaths) -> list[object]:
@@ -1984,6 +2109,9 @@ def _write_controlled_input_audit(
     audit = {
         "schema_version": "1.0",
         "status": "failed",
+        "artifact_role": "diagnostic",
+        "delivery_allowed": False,
+        "pipeline_calls": drawing_calls(),
         "summary": {"errors": 1, "warnings": 0, "info": 0},
         "issues": [
             {
@@ -2061,6 +2189,9 @@ def _publication_failure_result(paths: TaskPaths, message: str) -> PipelineResul
     audit = {
         "schema_version": "1.0",
         "status": "failed",
+        "artifact_role": "diagnostic",
+        "delivery_allowed": False,
+        "pipeline_calls": drawing_calls(),
         "summary": {"errors": 1, "warnings": 0, "info": 0},
         "issues": [issue],
         "font_render": {"verified_roles": [], "evidence": []},
@@ -2093,12 +2224,17 @@ def _failed_spec_validation_result(
     spec_path: Path,
     issues: list[dict[str, object]],
     *,
+    preflight: dict[str, Any],
     spec_source_sha256: str,
     spec_canonical_sha256: str,
 ) -> PipelineResult:
     audit_value = {
         "schema_version": "1.0",
         "status": "failed",
+        "preflight": preflight,
+        "artifact_role": "diagnostic",
+        "delivery_allowed": False,
+        "pipeline_calls": drawing_calls(),
         "summary": {
             "errors": sum(issue["severity"] == "error" for issue in issues),
             "warnings": sum(issue["severity"] == "warning" for issue in issues),
@@ -2133,6 +2269,7 @@ def _chinese_report(status: str, audit: dict[str, object]) -> str:
         f"- 警告：{summary['warnings']}",
         f"- 信息：{summary['info']}",
         f"- AutoCAD：{audit['autocad']['status']}",
+        "- 本报告记录制图与工作副本检查。正式交付需单独通过交付级验收。",
         *([f"- {plan_summary(audit['drawing_time_plan'])}"] if audit.get("drawing_time_plan") else []),
         "",
         "## 问题明细",

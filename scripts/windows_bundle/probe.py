@@ -73,7 +73,8 @@ def main():
               "离线组件与版本清单不符 "+lib.__name__)
     router = (bundle / "skills/cad-operations/SKILL.md").read_text("utf8")
     check("solidworks-mcp.md" in router and "local-drawing.md" in router and
-          "cad-cn.exe" in router and "--bundle-info" in router, "技能主指引缺少私有运行入口")
+          all(word in router for word in ("cad-cn.exe", "--bundle-info", "--runtime-info", "--doctor --json",
+                                         "drawing-workflow.md", "$cadHome")), "技能主指引缺少私有运行入口或验收指引")
     guide = (bundle / "skills/cad-operations/references/gear-sections.md").read_text("utf8")
     check("gear-sections.md" in router and "check-gears" in guide and "--expect-sections" in guide,
           "缺少齿轮剖视检查指引")
@@ -130,7 +131,22 @@ def main():
         check(len(cad_cn.LAYERS)==8 and all(found["layers"].get(name) == aci for name,aci in cad_cn.LAYERS.values()),
               "中文图层或打印配色不一致")
         check((out / "sheet.dwg").read_bytes()[:6] == b"AC1032", "DWG 文件头不完整")
+        # Test the second implementation itself, not a fallback that could
+        # actually repeat the successful primary conversion.
+        from cad_skill_core.cad_drivers import offline_engines as engines, libredwg
+        from cad_skill_core.cad_drivers.roundtrip import verify_dxf_structural_equivalence
+        check(engines.packaged_tool("dwgread") and engines.packaged_tool("dwgwrite")
+              and engines.sharp_worker(), "备用转换组件完整性检查失败")
+        sharp=engines.sharp_convert(out/"sheet.dxf",tmp/"second","check",reading=False,timeout=40)
+        check(sharp["status"]=="succeeded","备用 DWG 写入器自检失败")
+        reopened=engines.sharp_convert(Path(sharp["dwg_path"]),tmp/"second","read",reading=True,timeout=40)
+        check(reopened["status"]=="succeeded","备用 DWG 读取器自检失败")
+        rb=Path(reopened["dxf_path"])
+        eq=verify_dxf_structural_equivalence(out/"sheet.dxf",rb,compare_edit_geometry=True)
+        check(eq.status=="passed" and libredwg.compare_native_dimensions(out/"sheet.dxf",rb)==1,
+              "第二引擎未通过几何或标注回读检查")
         print(json.dumps(dict(version=cad_skill_core.__version__,bundle_id=metadata["bundle_id"],
+                   verified_engines=["libredwg","acadsharp"],backup_programs=True,
                    driver="LibreDWG 0.15",dwg="AC1032",native_desktop_checked=False,
                    dimensions=1,layers=8,bylayer=True,gear_sections=gears["detected"],
                    sw_features=len(flange.steps),pending=result["pending"]),ensure_ascii=False))

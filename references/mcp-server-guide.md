@@ -4,50 +4,53 @@
 
 用资源 `cad://tools/search?q=暖通` 或 `cad://tools/search?q=hvac` 可查找同一组暖通工具。按完整名称查询时，例如 `cad://tools/search?q=cad_generate_hvac`，只返回当前会话可见的对应工具。以 `cad_` 开头的名称按全名匹配，查找一组生成工具可使用关键词 `generate`。只读模式、专业域和白名单继续生效。搜索仅列出工具和参数。
 
-日常建模、投影、改图和预览都在文件上完成。工作台启动时不探测桌面 CAD。DWG 导入、导出和开源回读使用 LibreDWG，缺少相应工具时可继续使用 DXF。仅在用户要求验收时，用指定 CAD 检查单独的成品副本。下文的实时会话和重画接口为旧客户端保留。
+日常建模、投影、改图和预览都在文件上完成。工作台启动时不探测桌面 CAD。Windows 整合包优先用 LibreDWG，主程序不可用时可尝试同组 `dwgwrite`、`dwgread` 或独立的 ACadSharp。包内转换失败时保留原件和报告，不从外部 PATH 借用程序。仅在用户要求原生验收时，用指定 CAD 检查单独的成品副本。下文的实时会话和重画接口为旧客户端保留。
+
+`cad-skill convert` 生成工作副本。核对 `output_path`、`engine_attempts`、`engine_id` 和 `readback_engine_id`。导出 DWG 要求 `roundtrip_verified=true`，单向导入 DXF 时该值为 `false`。工作副本的 `delivery_allowed=false`，正式出图另做[分级验收](unified-acceptance-and-delivery.md)。
 
 > **组件版本与兼容边界说明**
-> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.17.3`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
-> - **MCP 服务端版本** `serverInfo.version` 与运行时一致，本版为 `2.17.3`。`/mcp` 使用 JSON-RPC 2.0，提供 42 项工具，可通过 `--domain` 按专业裁剪。初始化默认协商 MCP `2025-06-18`，也支持 `2025-03-26` 和 `2024-11-05`。
+> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.17.6`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
+> - **MCP 服务端版本** `serverInfo.version` 与运行时一致，本版为 `2.17.6`。`/mcp` 使用 JSON-RPC 2.0，提供 42 项工具，可通过 `--domain` 按专业裁剪。初始化默认协商 MCP `2025-06-18`，也支持 `2025-03-26` 和 `2024-11-05`。
 
 ---
 
 ## 1. 本地 AI 客户端接入（`stdio` 模式）
 
-支持 Claude Desktop、Cursor、Codex、Antigravity 等所有兼容 MCP `2024-11-05` / `2025-03-26` JSON-RPC `stdio` 协议的客户端。
+可连接 Claude Desktop、Cursor、Codex、Antigravity 等支持上述 MCP 版本及 `stdio` 的客户端。协议兼容范围与安装器可自动更新的客户端范围不同。
+
+在准备使用的 2.17.6 安装目录打开 PowerShell，运行 `.\cad-skill.exe --doctor --json` 或 `.\cad-skill.exe --bundle-info`。两者返回同一份报告。核对 `bundle_id`、`active`、`runtime`、`python_isolated` 和 `launcher_integrity`。检查 `registration`、`guide_differences`、`bindings` 和 `path_resolution`，处理旧指引或入口冲突。普通终端的 PATH 和其他 Python 环境保持原样，客户端应直接调用本包的绝对路径。
 
 ### `mcpServers` 配置示例
+
+首次接入时，核对安装目录中的 `mcp-example.json`，仅合并所需服务。下面的两个占位符均须换成实际绝对路径。Windows 路径在 JSON 中应写双反斜杠。每个项目使用独立的 `--workspace`，保留客户端原有权限和其他服务。Codex 使用 `config.toml` 的 `mcp_servers` 表，按相同的 `command` 和 `args` 填写。
 
 ```json
 {
   "mcpServers": {
     "cad-operations-skill": {
-      "command": "C:\\Projects\\cad-operations-skill\\.venv\\Scripts\\python.exe",
-      "args": [
-        "-B",
-        "-m",
-        "cad_skill_core.cli",
-        "mcp-stdio",
-        "--workspace",
-        "C:\\Projects\\cad-operations-skill\\output\\mcp_workspace"
-      ],
-      "env": {
-        "PYTHONPATH": "C:\\Projects\\cad-operations-skill\\runtime\\cad-2d-skill\\src"
-      }
+      "command": "<当前安装目录中 cad-skill.exe 的绝对路径>",
+      "args": ["mcp-stdio", "--workspace", "<项目工作目录的绝对路径>"]
     }
   }
 }
 ```
 
+### 安装、更新与还原
+
+安装器只检查受支持的当前用户配置。Codex 使用 `%CODEX_HOME%\config.toml`，未设置时用 `%USERPROFILE%\.codex\config.toml`。另检查 Claude Code 的 `%USERPROFILE%\.claude.json`、Claude Desktop 的 `%APPDATA%\Claude\claude_desktop_config.json` 和 Cursor 的 `%USERPROFILE%\.cursor\mcp.json`。
+
+对可识别且参数受支持的既有 `cad-skill mcp-stdio` 服务，安装器只更新 `command`，保留工作目录、参数和其他设置。不会新建或启用服务。项目级配置、自定义脚本、虚拟环境入口、特殊参数和归属不清的项目留给用户核对。安装后重启相关客户端，通过 `bindings` 和安装目录 `logs` 中的 `BINDING` 记录检查结果。
+
+更新时仅备份 MCP 的原命令片段和校验信息。要撤销最近一次有效更新，关闭工作台和客户端，使用安装时相同的 `CODEX_HOME`，在 `history` 对应记录目录运行 `.\restore.cmd`，核对提示后确认。该操作还会还原同次变更的受管入口，其他 MCP 字段保留。若受管命令已被修改，先检查冲突。
+
 ---
 
 ## 2. 自动出图网站与远程 Agent 接入（HTTP 模式）
 
-启动命令：
+从开始菜单打开 **CAD Skill Shell**，或双击已核对安装目录的 `CAD Shell.exe`。切换到项目目录后运行下列命令。该窗口使用包内私有 Python，专用 PATH 仅作用于该窗口和子进程。
 
-```powershell
-$env:PYTHONPATH="C:\Projects\cad-operations-skill\runtime\cad-2d-skill\src"
-C:\Projects\cad-operations-skill\.venv\Scripts\python.exe -B -m cad_skill_core.cli mcp-http --host 127.0.0.1 --port 8765
+```text
+cad-skill mcp-http --host 127.0.0.1 --port 8765 --workspace ".\output\mcp_workspace"
 ```
 
 ### 核心 HTTP 端点
@@ -58,7 +61,7 @@ C:\Projects\cad-operations-skill\.venv\Scripts\python.exe -B -m cad_skill_core.c
 | `/studio` | `GET` | 内置中文 **CAD 智能自动出图与精改工作台（Web Studio 2.0）**（支持二维矢量点选/框选、红绿叠图 Diff、三维拖拽检视与步骤回放） |
 | `/mcp` | `POST` | 标准 MCP Streamable HTTP JSON-RPC 2.0 接口 |
 | `/api/v1/health` | `GET` | 服务状态、协议版本、已注册工具数、鉴权开启状态与沙箱路径 |
-| `/api/v1/drivers` | `GET` | 本机 AutoCAD（2021–2026）与国产 CAD（中望/浩辰/CAXA/ODA/LibreDWG）实时探测矩阵 |
+| `/api/v1/drivers` | `GET` | 按需探测本机 AutoCAD（2021–2026）、中望、浩辰、CAXA 及转换器。包内离线转换能力另见 `--bundle-info` 的 `conversion.offline_engines` |
 | `/api/v1/standards` | `GET` | 列出内置 4 套多行业制图标准预设包（机械精加工 / 重工夹具 / 市政土建 / ISO 国际蓝图） |
 | `/api/v1/standards/enterprise-pack` | `POST` | 创建、检视或套用企业院标包（`.cad-pack.zip`，封装 `INSERT+ATTRIB` 属性图框、`.ctb` 与标准件 `BLOCK` 符号库） |
 | `/api/v1/uploads` | `POST` | 上传本地 `.dxf` / `.dwg` / `.step` / `.docx` / `.doc` / `.pdf` / `.cad-pack.zip` / `.ctb` 至受控沙箱 |
@@ -96,7 +99,7 @@ C:\Projects\cad-operations-skill\.venv\Scripts\python.exe -B -m cad_skill_core.c
 
 ## 3. 已暴露的 MCP Tools（当前 42 个，以 `tools/list` / `/api/v1/health` 返回为准；支持 `--domain core|mechanical|3d|civil|hvac|electrical|environmental|revision|standards` 按 9 个专业域动态挂载）
 
-1. `cad_doctor`：诊断 Python 渲染栈、本机中文字体覆盖率、三维内核能力与多厂商 CAD 驱动状态。
+1. `cad_doctor` 检查代码环境、Python 渲染栈、本机中文字体覆盖率和三维内核能力。默认跳过桌面 CAD 探测。整合包启动绑定另用 `cad-skill.exe --doctor --json` 核对。
 2. `cad_compile_spec`：解析项目书/手册/CSV/DOCX/PDF，编译 `DrawingSpec`（自动融合已确认的项目制图偏好记忆）并拦截缺失尺寸与冲突参数。
 3. `cad_validate_spec`：严格校验 `DrawingSpec` 结构、尺寸锚点与溯源完整性。
 4. `cad_learn_standard`：从参考样图 `.dxf`、施工图册文件夹（多张 `.dxf`）及学院参考说明书 `.docx` 自动反向提取图层、线宽、字高、`DIMSTYLE`、图号前缀习惯以及 Word 页边距/封面栏标签/三级标题字号/三线表样式，沉淀至 `.cad-memory/`（自动剥离样本学生个人信息）。
@@ -110,7 +113,7 @@ C:\Projects\cad-operations-skill\.venv\Scripts\python.exe -B -m cad_skill_core.c
 12. `cad_generate_3d`：生成并独立回测水密流形三维模型（`model.step` AP214 / `.stl` / `.obj` / `.glb` / `model3d.dxf` / `iso.png` / `audit-3d.json`）。
 13. `cad_project_3d_to_2d`：将三维规约 `Model3DSpec` 正交/剖视投影为多视图二维 `DrawingSpec`。
 14. `cad_list_drivers`：只读探测本机安装的 AutoCAD（2021–2026）、中望 CAD（ZWCAD）、浩辰 CAD（GstarCAD）、CAXA 电子图板及 ODA 转换器矩阵。
-15. `cad_verify_roundtrip`：核验 DWG ↔ DXF 双向往返前后的图层、块、布局、样式、图元数与总包围盒结构无损性。
+15. `cad_verify_roundtrip` 比较 DWG 与 DXF 往返前后的图层、块、布局、样式、图元数与总包围盒。结构比较不能代替正式交付验收或实际打印预览。
 16. `cad_compile_3d_spec`：将中英文口语化描述或项目书文档编译为三维 `Model3DSpec`。
 17. `cad_open_viewer`：打开 MCP App 常驻交互式蓝图与三维审图台。
 18. `cad_app_load_scene`：供 MCP App 画布内部加载二维矢量图元与三维棱线网格（默认附带 `process`：步骤日志与检查标记）。
@@ -127,7 +130,7 @@ C:\Projects\cad-operations-skill\.venv\Scripts\python.exe -B -m cad_skill_core.c
 29. `cad_get_drawing_process`：说明一张图是怎么画出来的——按顺序的制图阶段（生成时实录，或按图层推断并明确标注）及每步依据参数，加上按坐标标注的检查发现、已通过项与未检查项（只读）。
 30. `cad_live_draw` 支持 Windows COM 新文档、监听 DXF 和仅生成脚本。用 `entities_planned`、`entities_drawn`、`skipped_by_type` 和 `font_warnings` 区分计划、确认写入、未支持对象及待核实字体。
 31. `cad_propagate_fixture_change`：声明式三维/二维装配联动工程变更引擎（支持 `drilling_jig`、`flange_bolted_joint`、`bearing_cap_assembly` 多体 STEP/GLB 贴合面与同轴度实测校核、`GB/T 70.1` / `5782` 紧固件自动选型、二维全剖视图与 BOM 明细表同步及工程师决策一键重算）。
-32. `cad_run_acceptance` 默认执行 `light` 文件检查。正式交付用 `tier="delivery"`，默认通过 LibreDWG 回读并用双引擎核验 PDF。仅做轻量检查时省略驱动字段，或传 `run_native_delivery=false`。为兼容旧客户端，显式传 `driver_preference="opensource"` 且未指定运行开关会触发交付验证。
+32. `cad_run_acceptance` 默认执行 `light` 文件检查。正式交付用 `tier="delivery"` 和 `driver_preference="opensource"`，要求回读实际 DWG 并比较两份独立绘制的 PDF。仅做轻量检查时省略驱动字段，或传 `run_native_delivery=false`。为兼容旧客户端，显式传 `driver_preference="opensource"` 且未指定运行开关会触发交付验证。
 33. `cad_project_external_3d` 支持 STEP、STL、GLB 的消隐投影和剖视。用 `inspect_catpart` 预检原生单件，`read_xcaf_bom` 查看装配记录，`convert_step` 导出待复核的 STEP。显式指定的 `companion_step_path` 提供出图几何，`reference_step_path` 仅作原生零件几何对照。详见 [CATIA 输入和结果判读](catia-v5-and-step.md)。
     单件 STEP 或 CATPart 需补查杆径时，使用 `project_hlr`、未剖切三视图和布尔值 `review_shaft_diameter=true`。核对 `dimension_metadata.shaft_review`，成功出图仍为 `partial`，仅用于审图。
     原生单件中有可追溯的独立平面片时可用 `{"model_path":"part.CATPart","action":"review_solid_and_fills"}`。下载本次 ZIP 并核对 `bundle_sha256`。包内保留混合 STEP、独立实体 STEP、三视图和复核记录。图上只标实体宽、高、深，排除的片面可能伸出轮廓。结果为 `partial`，不可用于加工。

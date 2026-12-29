@@ -69,7 +69,7 @@ class SheetReferences:
             "missing_evidence": ["sheet_reference_match"] if errors or pending else [],
         }
 
-    def readback(self, delivery: dict[str, Any]) -> dict[str, Any]:
+    def readback(self, delivery: dict[str, Any], *, live_native: bool = False) -> dict[str, Any]:
         """Accept only the DWG in verified, fresh evidence or the just-produced delivery."""
         from cad_skill_core.cad_cn import load
 
@@ -82,7 +82,23 @@ class SheetReferences:
         if path.suffix.lower() != ".dwg" or sha256_file(path) != ref["sha256"]:
             raise ValueError("交付 DWG 与本次验收记录不一致。")
         with tempfile.TemporaryDirectory(prefix="cad-sheet-readback-") as root:
-            document = load(path, Path(root) / "readback")
+            driver = delivery.get("driver") or {}
+            scratch = Path(root) / "readback"
+            if live_native:
+                from cad_skill_core.cad_drivers.delivery_evidence import readback_via_selected_console
+
+                result = readback_via_selected_console(path, scratch, driver)
+                if (result.get("status") != "succeeded" or result.get("driver_id") != driver.get("driver_id")
+                        or result.get("readback_dwg_sha256") != ref["sha256"]):
+                    raise ValueError("指定原生控制台未能核实 DWG 图框或尺寸。")
+                dxf = Path(result["dxf_path"])
+                if sha256_file(dxf) != result["readback_dxf_sha256"]:
+                    raise ValueError("原生控制台的回读结果已更改。")
+                document = load(dxf, scratch)
+            else:
+                # Saved records can never authorize executing a desktop CAD program.
+                reader = driver.get("readback_engine_id")
+                document = load(path, scratch, **({"reader": reader} if reader else {}))
             result = self.check(document, ref["sha256"], readback=True)
         if sha256_file(path) != ref["sha256"]:
             raise ValueError("图框和尺寸核对期间交付 DWG 有变化。")

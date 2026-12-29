@@ -20,6 +20,39 @@ def box():
     return build_solid_mesh(Box3D(kind="box", width=60, depth=40, height=20, source_id="src"))
 
 
+def test_projection_review_requires_the_exact_source_run(box, tmp_path):
+    from cad_skill_core.inspection.workflow import review_drawing
+
+    src = export_3d_dxf(box, tmp_path / "box.dxf")
+    result = project_external_3d_file_to_2d(src, tmp_path / "model")
+    sheet = Path(result["dxf_path"])
+    task = Path(result["task_dir"])
+    master = task / "output" / "drawing.dxf"
+    review = review_drawing(sheet)
+    assert review["origin"] == "controlled_pipeline"
+    assert review["status"] == "passed", review["issues"]
+    assert Path(review["bindings"]["projection_master"]["path"]) == master
+    assert Path(review["bindings"]["drawing_spec"]["path"]) == task / "work" / "drawing-spec.json"
+
+    copy = tmp_path / "copy.dxf"
+    copy.write_bytes(sheet.read_bytes())
+    detached = review_drawing(copy)
+    assert detached["origin"] == "external"
+    assert not detached["delivery_allowed"]
+
+    original = master.read_bytes()
+    for path in (master, sheet):
+        doc = ezdxf.readfile(path)
+        doc.modelspace().add_line((10, 20), (30, 40))
+        doc.saveas(path)
+        changed = review_drawing(sheet)
+        assert changed["origin"] == "external"
+        assert not changed["delivery_allowed"]
+        path.write_bytes(original)
+    (task / "work" / "drawing-spec.json").write_bytes(b"{}")
+    assert not review_drawing(sheet)["delivery_allowed"]
+
+
 def test_repeat_projection_retains_first_drawings_and_audit(box, tmp_path):
     src = export_3d_dxf(box, tmp_path / "box.dxf")
     out = tmp_path / "result"

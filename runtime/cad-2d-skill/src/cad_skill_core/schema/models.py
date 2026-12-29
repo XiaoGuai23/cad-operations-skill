@@ -165,7 +165,9 @@ class GDTFrame(SchemaModel):
 
 
 DimensionOrigin = Literal["user_specified", "derived", "system_assumed"]
-DrawingReadiness = Literal["fit_ready", "schematic_only", "incomplete"]
+DrawingReadiness = Literal[
+    "fit_ready", "schematic_only", "incomplete", "blocked", "failed", "pending_confirmation",
+]
 
 
 class ParameterProvenance(SchemaModel):

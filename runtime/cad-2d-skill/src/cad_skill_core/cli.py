@@ -25,6 +25,12 @@ def _parser() -> argparse.ArgumentParser:
     validate.add_argument("path", type=Path)
     validate.add_argument("--json", action="store_true", dest="as_json")
 
+    trace = commands.add_parser("trace-reference", help="extract a PDF page or PPTX slide as a review-only DXF")
+    trace.add_argument("source", type=Path)
+    trace.add_argument("page", type=int, help="1-based page or slide")
+    trace.add_argument("new_directory", type=Path)
+    trace.add_argument("--json", action="store_true", dest="as_json")
+
     inventory = commands.add_parser("inventory", help="list editable modelspace objects and the current DXF hash")
     inventory.add_argument("source", type=Path)
     inventory.add_argument("--json", action="store_true", dest="as_json")
@@ -302,6 +308,14 @@ def _parser() -> argparse.ArgumentParser:
     setup_dwg_cmd.add_argument('--check-only', action='store_true', dest='check_only', help='Probe local DWG converter readiness without downloading or installing.')
     setup_dwg_cmd.add_argument('--json', action='store_true', dest='as_json')
 
+    convert = commands.add_parser("convert", help="离线转换 DXF ↔ DWG，自动切换可用引擎并校验输出")
+    convert.add_argument("source", type=Path, help="原始 DXF 或 DWG 文件")
+    convert.add_argument("--output-dir", type=Path, required=True, help="输出目录，已有文件会保留")
+    convert.add_argument("--output-stem", help="输出文件名，不含路径和扩展名，默认沿用原图名称")
+    convert.add_argument("--timeout", type=float, default=120.0, help="转换进程单次超时秒数，默认 120")
+    convert.add_argument("--expect-sections", type=int, help="至少应识别的齿轮轴向剖视数，须为正整数")
+    convert.add_argument("--json", action="store_true", dest="as_json")
+
     rt_cmd = commands.add_parser('verify-roundtrip', help='verify lossless DWG <-> DXF structural equivalence across layers, blocks, layouts, styles, and entities')
     rt_cmd.add_argument('before', type=Path)
     rt_cmd.add_argument('after', type=Path)
@@ -376,6 +390,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     acc_cmd.add_argument('target', type=Path, help='Target .dxf file or task directory.')
     acc_cmd.add_argument('--tier', choices=('light', 'delivery'), default='light')
+    acc_cmd.add_argument('--spec', '--drawing-spec', type=Path, default=None, dest='drawing_spec_path',
+                         help='Authoritative DrawingSpec or external drawing requirements JSON.')
     acc_cmd.add_argument('--baseline', type=Path, default=None, dest='baseline_dxf')
     acc_cmd.add_argument('--frame', type=Path, help='Original frame DXF/DWG supplied for this drawing.')
     acc_cmd.add_argument('--dimension-baseline', type=Path,
@@ -397,7 +413,8 @@ def _parser() -> argparse.ArgumentParser:
                          help="Plot a layout by name, repeat in page order, or select auto/all.")
     acc_cmd.add_argument('--supersede-stale', action='store_true', dest='supersede_stale')
     acc_cmd.add_argument('--fail-on-pending', action='store_true', dest='fail_on_pending')
-    acc_cmd.add_argument('--allow-pending', action='store_true', dest='allow_pending')
+    acc_cmd.add_argument('--allow-pending', action='store_true', dest='allow_pending',
+                         help="兼容旧脚本。待确认的交付级验收仍返回非零状态。")
     acc_cmd.add_argument('--delivery-dir', type=Path, default=None, dest='delivery_output_dir', help='Persistent directory for formal DWG/PDF delivery artifacts.')
     acc_cmd.add_argument('--editability-rules', type=Path, help='Project editability rules JSON for the saved delivery DWG (--tier delivery).')
     acc_cmd.add_argument('--quality-rules', type=Path, help='Drawing quality JSON (cad-drawing-quality/v1) for light or delivery acceptance.')
@@ -698,6 +715,9 @@ def _dispatch(arguments: argparse.Namespace) -> int:
         return 0 if result["verified"] else (1 if review["status"] == "failed" else 2)
     if arguments.command == "validate-spec":
         return _validate_spec(arguments.path, arguments.as_json)
+    if arguments.command == "trace-reference":
+        from .mechanical_trace import trace_command
+        return trace_command(arguments)
     if arguments.command in {"doctor", "review", "check-comments"}:
         return _diagnostic_command(arguments)
     if arguments.command in {"inventory", "revise"}:
@@ -721,6 +741,8 @@ def _dispatch(arguments: argparse.Namespace) -> int:
         return 0 if result["status"] == "passed" else 1
     if arguments.command in {'validate-3d-spec', 'generate-3d', 'project-step', 'boolean-step', 'project-3d'}:
         return _phase3_command(arguments)
+    if arguments.command == "convert":
+        return _convert_command(arguments)
     if arguments.command in {'drivers', 'setup-dwg', 'verify-roundtrip'}:
         return _phase4_command(arguments)
     if arguments.command in {'score-drawing', 'benchmark-cad1k'}:
@@ -944,9 +966,13 @@ def _phase2_command(arguments: argparse.Namespace) -> int:
                 confirmed_parameters=(confirmed_map or None),
                 output_path=arguments.output_path,
             )
-            has_blocking = bool(spec.validation.missing or spec.validation.conflicts)
+            from .inspection.workflow import preflight
+            gate = preflight(spec)
+            has_blocking = not gate["draft_allowed"]
             payload = {
                 "command": "compile-spec",
+                "preflight": gate,
+                "delivery_allowed": False,
                 "output_path": str(arguments.output_path.resolve()),
                 "status": "incomplete" if has_blocking else "compiled",
                 "readiness": spec.validation.readiness,
@@ -1176,6 +1202,126 @@ def _phase3_command(arguments: argparse.Namespace) -> int:
         return 1
 
 
+def _convert_offline(args: argparse.Namespace) -> dict:
+    """Convert a private snapshot. Publish only a checked output from this invocation."""
+    from math import isfinite
+    from tempfile import TemporaryDirectory
+
+    from .autocad.models import _reject_reparse_components
+    from .cad_drivers import native_ops
+    from .delivery_copy import _checked_source, _snapshot
+    from .dimension_labels import dimension_summary
+    from .dxf_safety import inspect_dxf_safety_limits, safe_readfile
+    from .inspection.gear_review import can_deliver, gear_summary, needs_gear_review, review_gears
+    from .revision.common import sha256_file
+
+    if not isfinite(args.timeout) or args.timeout <= 0:
+        raise ValueError("--timeout 须为有限正数")
+    if args.expect_sections is not None and args.expect_sections < 1:
+        raise ValueError("--expect-sections 须为正整数")
+    source = _checked_source(args.source)
+    stem = source.stem if args.output_stem is None else args.output_stem
+    native_ops._checked_output_stem(stem)
+    if args.output_stem is not None and stem.lower().endswith((".dwg", ".dxf")):
+        raise ValueError("--output-stem 请填写不含 DXF 或 DWG 扩展名的文件名")
+    writing_dwg = source.suffix.lower() == ".dxf"
+    ext = ".dwg" if writing_dwg else ".dxf"
+    out = args.output_dir.expanduser()
+    _reject_reparse_components(out, "output_dir")
+    if out.exists() and not out.is_dir():
+        raise ValueError("--output-dir 须为目录，不能与输入文件相同")
+    destination = out.resolve() / (stem + ext)
+    _reject_reparse_components(destination, "output")
+    if destination.exists() and (not destination.is_file() or destination.samefile(source)):
+        raise ValueError("输出文件不能是原图或目录")
+    expected = args.expect_sections
+    if expected is None and (needs_gear_review(source.stem) or needs_gear_review(stem)):
+        expected = 1
+    with TemporaryDirectory(prefix="cad-") as temp:
+        folder = Path(temp).resolve()
+        snapshot, source_sha = _snapshot(source, folder)
+        products = folder / "out"
+        if writing_dwg:
+            inspect_dxf_safety_limits(snapshot)
+            result = native_ops.convert_dxf_to_dwg_verified(
+                snapshot, products, output_stem=stem, timeout_seconds=args.timeout,
+                preserve_default_color=True, expected_gear_sections=expected,
+            )
+        else:
+            result = native_ops.convert_dwg_to_dxf_verified(
+                snapshot, products, output_stem=stem, timeout_seconds=args.timeout,
+            )
+        key = "dwg_path" if writing_dwg else "dxf_path"
+        result = {"command": "convert", "source_sha256": source_sha,
+                  "source_format": source.suffix[1:].lower(), "output_format": ext[1:],
+                  "driver_id": None, "engine_id": None, "native_dimensions": None,
+                  "readback_driver_id": None, "readback_engine_id": None, "roundtrip_verified": False,
+                  "engine_attempts": [], "fallback_used": False, **result,
+                  "artifact_role": "working_copy", "delivery_allowed": False}
+        candidate = result.pop(key, None)
+        if result["status"] != "succeeded":
+            return result
+        try:
+            path = products / destination.name
+            _reject_reparse_components(path, "converted_file")
+            if not candidate or Path(candidate).resolve() != path.resolve() or not path.is_file():
+                raise ValueError("未找到本次转换产生的目标图纸")
+            digest = sha256_file(path)
+            if writing_dwg:
+                if result.get("roundtrip_verified") is not True:
+                    raise ValueError("DWG 尚未通过回读校验")
+                native_ops._validate_dwg_header(path)
+            else:
+                doc = safe_readfile(path)
+                result["native_dimensions"] = dimension_summary(doc)
+                result["roundtrip_verified"] = False  # This is a one-way source import.
+                review = review_gears(doc, name=source.name, expected_count=expected)
+                result["gear_contours"] = review
+                if not can_deliver(review):
+                    return {**result, "status": "failed", "error_code": "gear-contour-review",
+                            "message_zh": gear_summary(review)}
+            if sha256_file(source) != source_sha or sha256_file(snapshot) != source_sha:
+                raise ValueError("转换期间原始图纸发生变化")
+            published = native_ops._publish_output_safe(path, destination, expected_sha256=digest)
+        except Exception:
+            return {**result, "status": "failed", "error_code": "output-invalid",
+                    "message_zh": "转换结果未发布，请核对原图、回读校验结果和输出目录。"}
+        from .inspection.drawing_log import record_export
+        record_export(Path(published), operation="convert", origin="external_conversion",
+                      source_sha256=source_sha, engine_attempts=result["engine_attempts"],
+                      roundtrip_verified=result["roundtrip_verified"])
+        return {**result, key: str(published), "output_path": str(published), "output_sha256": digest}
+
+
+def _convert_command(arguments: argparse.Namespace) -> int:
+    from ezdxf.lldxf.const import DXFError
+
+    try:
+        result = _convert_offline(arguments)
+    except (ValueError, OSError, OverflowError, DXFError) as error:
+        _write_error(str(error), arguments.as_json)
+        return 2
+    except Exception as error:
+        _write_error(f"离线转换失败，{error}", arguments.as_json)
+        return 1
+    ok = result["status"] == "succeeded"
+    if arguments.as_json:
+        print(_stable_json(result))
+    elif ok:
+        engine = result.get("engine_id") or result.get("driver_id")
+        note = "（已自动切换）" if result.get("fallback_used") else ""
+        print(f"已用 {engine}{note} 转换，输出文件为 {result['output_path']}")
+        print("输出为工作副本。正式交付需通过交付级验收。")
+        if result.get("roundtrip_verified"):
+            reader = result.get("readback_engine_id") or result.get("readback_driver_id") or engine
+            print(f"已用 {reader} 回读并核对 DWG。")
+        else:
+            print("DXF 已可读取，原始 DWG 的等价性仍需核对。")
+    else:
+        print(result.get("message_zh") or "离线转换未通过校验，未发布目标文件。", file=sys.stderr)
+    return 0 if ok else 1
+
+
 def _phase4_command(arguments: argparse.Namespace) -> int:
     try:
         if arguments.command == "drivers":
@@ -1251,7 +1397,8 @@ def _cad1k_command(arguments: argparse.Namespace) -> int:
                 )
             )
             report_dict.setdefault("passed", report_passed)
-            payload = {"command": "score-drawing", **report_dict}
+            payload = {"command": "score-drawing", **report_dict,
+                       "artifact_role": "diagnostic", "delivery_allowed": False}
             print(_stable_json(payload) if arguments.as_json else json.dumps(payload, ensure_ascii=False, indent=2))
             return 0 if report_passed else 1
 
@@ -1693,6 +1840,39 @@ def _civil_command(arguments: argparse.Namespace) -> int:
         return 1
 
 
+def _acceptance_directory_target(root: Path) -> Path:
+    """Never fall back to an older drawing or a work-stage file after a failed rerun."""
+    import re
+    from .inspection.workflow_records import read_object, regular
+    from .revision.common import sha256_file
+
+    folder = root / "output" if (root / "output").is_dir() else root
+    if folder.resolve(strict=True) != folder:
+        raise ValueError("验收输出目录不能经过链接。")
+    markers = {}
+    for path in folder.glob("pipeline-owned*.json"):
+        match = re.fullmatch(r"pipeline-owned(?:-v([1-9]\d{0,8}))?\.json", path.name)
+        if match:
+            markers[int(match.group(1) or 1)] = path
+    if markers:
+        version = max(markers)
+        marker = markers[version]
+        data = read_object(marker)
+        name = f"drawing-v{version}.dxf" if version > 1 else "drawing.dxf"
+        target = folder / name
+        items = [item for item in data.get("artifacts", []) if isinstance(item, dict)
+                 and item.get("type") == "dxf" and item.get("path") == "output/" + name]
+        if (data.get("commit_marker") is not True or len(items) != 1 or not regular(target)
+                or sha256_file(target) != items[0].get("sha256")):
+            raise ValueError("最近一次任务没有可验证的 DXF，未选取旧版本。")
+        return target
+    choices = [p for p in folder.iterdir() if p.suffix.lower() == ".dxf"
+               and p.name.lower() != "model3d.dxf" and regular(p)]
+    if len(choices) != 1:
+        raise ValueError("目录中没有唯一的二维成图，请指定需验收的 DXF。")
+    return choices[0]
+
+
 def _acceptance_command(arguments: argparse.Namespace) -> int:
     import os
     from ezdxf.lldxf.const import DXFError
@@ -1701,21 +1881,7 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
 
     try:
         raw_target = arguments.target.expanduser().resolve(strict=True)
-        if raw_target.is_dir():
-            candidates = [
-                raw_target / "output" / "drawing.dxf",
-                raw_target / "output" / "revised.dxf",
-                raw_target / "output" / "sheet2d.dxf",
-                raw_target / "drawing.dxf",
-            ]
-            dxf_target = next((c for c in candidates if c.is_file()), None)
-            if dxf_target is None:
-                found = [p for p in sorted(raw_target.rglob("*.dxf")) if p.name.lower() != "model3d.dxf"]
-                if not found:
-                    raise ValueError(f"no 2D DXF file found under directory: {raw_target}")
-                dxf_target = found[0]
-        else:
-            dxf_target = raw_target
+        dxf_target = _acceptance_directory_target(raw_target) if raw_target.is_dir() else raw_target
 
         will_run_delivery = (
             bool(arguments.run_native_delivery)
@@ -1743,6 +1909,7 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
         report = run_unified_acceptance(
             dxf_target,
             tier=arguments.tier,
+            drawing_spec_path=getattr(arguments, "drawing_spec_path", None),
             baseline_dxf=arguments.baseline_dxf,
             frame=getattr(arguments, "frame", None),
             dimension_baseline=getattr(arguments, "dimension_baseline", None),
@@ -1767,7 +1934,15 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
             emit_redline_png_path=getattr(arguments, "emit_redline_png", None),
             merkle_manifest=bool(getattr(arguments, "merkle_manifest", False)),
         )
-        if eff_delivery_dir is not None and eff_delivery_dir.is_dir():
+        approved = (arguments.tier == "delivery" and report.get("status") == "passed"
+                    and report.get("delivery_allowed") is True)
+        if (not approved and arguments.tier == "delivery" and arguments.run_native_delivery is True
+                and getattr(arguments, "delivery_output_dir", None) is None and arguments.delivery_evidence is None
+                and eff_delivery_dir is not None and eff_delivery_dir != dxf_target.parent):
+            from .inspection._delivery_release import publish_diagnostic
+
+            publish_diagnostic(report, dxf_target.parent / "delivery-evidence.json")
+        if approved and eff_delivery_dir is not None and eff_delivery_dir.is_dir():
             report["delivery_output_dir"] = str(eff_delivery_dir)
             from .cad_drivers.delivery_evidence import publish_companion_evidence
             binding = report.get("bound_artifacts", {}).get("delivery_evidence")
@@ -1821,7 +1996,7 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
         return 1
     if arguments.fail_on_pending and report["status"] != "passed":
         return 1
-    if arguments.tier == "delivery" and report["status"] != "passed" and not getattr(arguments, "allow_pending", False):
+    if arguments.tier == "delivery" and not approved:
         return 1
     return 0
 
@@ -2577,22 +2752,33 @@ def _mcp_command(arguments: argparse.Namespace) -> int:
 
 def _validate_spec(path: Path, as_json: bool) -> int:
     try:
+        from cad_skill_core.inspection.workflow import preflight
         from cad_skill_core.schema.io import load_spec
         resolved = path.expanduser().resolve(strict=True)
-        load_spec(resolved)
+        from cad_skill_core.redraw_evidence import check_reconstruction, source_directory
+        spec = load_spec(resolved)
+        gate = preflight(spec)
+        check_reconstruction(source_directory(resolved), spec).apply(gate)
+        from cad_skill_core.comparison_inputs import prepare_comparison
+        prepare_comparison(resolved, resolved, None, spec).apply(gate, "comparison")
     except Exception as error:
         _write_error(f"invalid drawing specification: {path}: {error}", as_json)
         return 2
     payload = {
         "command": "validate-spec",
         "path": str(resolved),
-        "status": "valid",
+        "status": "valid" if gate["draft_allowed"] else "blocked_by_spec_validation",
     }
+    # Keep the original machine-readable success envelope for existing clients.
+    if gate["status"] != "passed":
+        payload.update(readiness=gate["readiness"], preflight=gate, delivery_allowed=False)
     if as_json:
         print(_stable_json(payload))
     else:
-        print(f"valid: {resolved}")
-    return 0
+        print(f"{payload['status']}: {resolved} ({gate['readiness']})")
+        for item in gate["issues"]:
+            print(f"{item['code']} {item['message']}")
+    return 0 if gate["draft_allowed"] else 1
 
 
 def _write_result(command: str, result: PipelineResult, as_json: bool) -> None:
@@ -2602,6 +2788,9 @@ def _write_result(command: str, result: PipelineResult, as_json: bool) -> None:
         "outputs": [str(path) for path in result.outputs],
         "status": result.status,
         "task_dir": str(result.task_dir),
+        "artifact_role": getattr(result, "artifact_role", "working_copy" if result.status != "failed" else "diagnostic"),
+        "delivery_allowed": False,
+        "workflow": getattr(result, "workflow", None),
     }
     plan = getattr(result, "drawing_time_plan", None)
     if plan is not None:
@@ -2613,6 +2802,8 @@ def _write_result(command: str, result: PipelineResult, as_json: bool) -> None:
         print(_stable_json(payload))
         return
     print(f"status: {result.status}")
+    if payload["artifact_role"] == "working_copy":
+        print("当前为审阅用工作副本。正式交付需单独完成交付级验收。")
     if plan is not None:
         print(plan_summary(plan))
     if gears:

@@ -2,7 +2,11 @@
 
 本文档说明 `cad-unified-acceptance/v1` 统一分级验收入口、`cad-delivery-evidence/v1` 正式交付四项文件证据，以及 `examples/public-regressions/` 公开可复现反例集。
 
-默认用代码生成交付文件。正式交付采用 `opensource`，通过 LibreDWG 回读图纸，并比较两个独立引擎输出的 PDF。缺少读写工具时保留可用的 PDF，DWG 相关证据标为 `pending_confirmation`。转换失败或回读不一致时报告失败。整个过程不会切换到桌面 CAD。
+使用 Windows 2.17.6 整合包时，在选定安装目录打开 PowerShell，运行 `.\cad-skill.exe --doctor --json` 或 `.\cad-skill.exe --bundle-info`。核对 `bundle_id`、`active`、`runtime`、`python_isolated`、`launcher_integrity` 和 `conversion.offline_engines`。遇到旧指引或客户端入口时查看 `registration`、`bindings` 和 `path_resolution`。在开始菜单的 **CAD Skill Shell** 或同一目录的 `CAD Shell.exe` 中进入项目目录，运行下文示例。专用 PATH 只影响该窗口及子进程。
+
+`cad-skill convert` 生成工作副本，实际文件见 `output_path`。检查 `engine_attempts`、`engine_id`、`readback_engine_id` 和 `roundtrip_verified`。导出 DWG 必须通过回读，单向导入 DXF 时 `roundtrip_verified=false`。即使往返成功，`artifact_role="working_copy"` 的副本仍为 `delivery_allowed=false`。正式放行须检查与最终文件对应的统一报告，确认 `tier="delivery"`、`status="passed"` 和 `delivery_allowed=true`。
+
+正式交付采用 `opensource`。整合包优先尝试 LibreDWG，可换用同组 `dwgwrite`、`dwgread` 或独立的 ACadSharp。转换与回读可走不同程序。另用两个独立绘图引擎比较 PDF。缺少读写工具时保留可用的 PDF，DWG 相关证据标为 `pending_confirmation`。可用路线均转换失败或回读不一致时报告失败。此流程不会自动切换到桌面 CAD。
 
 只有在用户要求原生验收时，才用指定 CAD 检查独立副本。记录实际打开的成品、文件哈希、软件版本和检查项。桌面 CAD 另存或重打的文件只作核对。发现问题后修改代码或参数，重新生成文件并验收。开源验证通过不能证明桌面 CAD 的显示、夹点操作或关联更新已经通过。
 
@@ -121,7 +125,7 @@ cad-skill acceptance source.dxf --tier delivery --editability-rules project-rule
 
 旧记录缺少图层、可编辑几何或文字样式定义比对，或只有未标版本的几何摘要时，状态为 `pending_confirmation`。即使几何摘要标为 v1，仍应确认 `text_styles` 存在。缺少该记录时会提示 `text_style_check`，请在新目录重新验收。已记录但内容无效或前后不一致的证据不能通过。摘要不证明字体文件一致、同层同类对象之间的关联唯一，也无法证明原生 CAD 中的夹点编辑效果。请按项目规则和成图补验。
 
-发现 `ROUNDTRIP_LAYER_STATE_CHANGED` 时，请检查明细中的图层和变化字段。例如，LibreDWG 0.15 在本机将图纸视口层的 `plottable` 从 `false` 改成了 `true`。PDF 仍可能隐藏该边框。遇到这种情况应保留源图和规则，换用能保留设置的可信转换器重新验收，并在 CAD 打印预览中复核。
+发现 `ROUNDTRIP_LAYER_STATE_CHANGED` 时，请检查明细中的图层和变化字段。例如，LibreDWG 0.15 曾将某张图纸中视口层的 `plottable` 从 `false` 改成了 `true`。PDF 仍可能隐藏该边框。遇到这种情况应保留源图和规则，换用能保留设置的可信转换器重新验收，并在 CAD 打印预览中复核。
 
 若图纸空间只有浮动视口，LibreDWG 路径会在转换副本中补建主视口，避免首个浮动视口变成纸面整体视口。回读核对浮动视口的图层、中心、比例及锁定状态。转换器可能重新编号，只有项目指定 `viewport_id` 时才按原编号匹配。
 
@@ -136,7 +140,7 @@ cad-skill acceptance source.dxf --tier delivery --editability-rules project-rule
 用[机械板示例规则](../examples/project-editability.json)可在仓库根目录复核[毫米样图](../examples/public-regressions/case-01-fake-dim-wrong-geometry/inputs/fixed-mm.dxf)。为每次执行指定独立目录，复查 `acceptance.json`、Markdown 摘要、DWG、PDF、证据 JSON 及清单。
 
 ```text
-python -m cad_skill_core acceptance examples/public-regressions/case-01-fake-dim-wrong-geometry/inputs/fixed-mm.dxf --tier delivery --driver opensource --layout Model --editability-rules examples/project-editability.json --visual-gate --merkle-manifest --out output/plate-check/acceptance.json --delivery-dir output/plate-check/products --json
+cad-skill acceptance examples/public-regressions/case-01-fake-dim-wrong-geometry/inputs/fixed-mm.dxf --tier delivery --driver opensource --layout Model --editability-rules examples/project-editability.json --visual-gate --merkle-manifest --out output/plate-check/acceptance.json --delivery-dir output/plate-check/products --json
 ```
 
 ### 三端统一调用方式
@@ -144,13 +148,13 @@ python -m cad_skill_core acceptance examples/public-regressions/case-01-fake-dim
 1. **CLI**：
    ```bash
    # 日常改图轻量核验
-   python -m cad_skill_core.cli acceptance path/to/drawing.dxf --tier light --json
+   cad-skill acceptance path/to/drawing.dxf --tier light --json
 
    # 正式交付核验，待补证据时返回非零退出码
-   python -m cad_skill_core.cli acceptance path/to/drawing.dxf --tier delivery --fail-on-pending --out output/acceptance-report.json --delivery-dir output/products --json
+   cad-skill acceptance path/to/drawing.dxf --tier delivery --driver opensource --fail-on-pending --out output/acceptance-report.json --delivery-dir output/products --json
    ```
 2. **MCP**：
-   - `cad_run_acceptance` 使用 `tier="delivery"`。`cad_score_drawing` 需要 `include_unified_acceptance=true` 和 `acceptance_tier="delivery"`。二者均可传 `editability_rules_path` 和 `plot_layouts`，规则文件需位于允许读取的目录。
+   - `cad_run_acceptance` 使用 `tier="delivery"` 和 `driver_preference="opensource"`。`cad_score_drawing` 需要 `include_unified_acceptance=true` 和 `acceptance_tier="delivery"`。二者均可传 `editability_rules_path` 和 `plot_layouts`，规则文件需位于允许读取的目录。
    - 读取任务资源 `cad://tasks/{task_id}/acceptance`。
 3. **HTTP & Web Studio (`/studio`)**：
    - `POST /api/v1/tasks/acceptance` / `GET /api/v1/tasks/{task_id}/acceptance`；
@@ -160,7 +164,7 @@ python -m cad_skill_core acceptance examples/public-regressions/case-01-fake-dim
 
 ## 2. 正式 DWG/PDF 交付四项证据链 (`cad-delivery-evidence/v1`)
 
-`cad_skill_core.cad_drivers.delivery_evidence.run_formal_delivery_verification` 将四项检查与文件 SHA-256 一起写入 `delivery-evidence.json`。默认流程审计 LibreDWG 回读的 DXF，复制并移动其中的代表性对象，核对原件未变，再比较图层、可编辑几何和两份独立绘制的 PDF。
+`cad_skill_core.cad_drivers.delivery_evidence.run_formal_delivery_verification` 将四项检查与文件 SHA-256 一起写入 `delivery-evidence.json`。默认流程审计从实际 DWG 回读的 DXF，复制并移动其中的代表性对象，核对原件未变，再比较图层、可编辑几何和两份独立绘制的 PDF。
 
 另行指定 `--driver autocad`、`--driver zwcad` 或 `--driver gstarcad` 可调用原生控制台验收。以下四项描述原生验收的执行方式。比较报告时请以实际运行的驱动为准。
 
@@ -177,14 +181,14 @@ python -m cad_skill_core acceptance examples/public-regressions/case-01-fake-dim
 - 轮廓页无法直接提取文字。按相同纸面坐标对照主图和复绘，逐项查看 ⌀、Ø、∅、±、° 和 ²。字体替换会引起字宽和字距差异，保留字体选择记录。仅凭页幅、图像相似度或存在笔画都不能证明文字正确。
 
 - 重复 `--layout` 指定页序。`auto` 优先使用有内容的图纸空间布局，没有时使用 Model。`all` 包括 Model 和所有图纸空间布局。中文布局可用开源出图路径，原生控制台不能安全表示名称时会拒绝，避免漏页。
-- `--driver opensource` 只用配套的 LibreDWG 工具转换 DWG，以磁盘上保存的 DXF 为准。所有尺寸的图纸都解析 DWG 回读数据。`checks.dwg_reopen_audit` 记录 `readback_dxf_sha256` 和 `conversion_reused`。后者为真时复用同一源图和工具版本的转换文件，每次仍在独立副本上检查对象并重打。主 PDF 由 ReportLab 按 CTB 输出，对照 PDF 由 Matplotlib 绘制。
+- `--driver opensource` 以磁盘上保存的 DXF 为准。查看 `delivery-evidence.json` 中的 `driver.engine_attempts`、`driver.engine_id`、`driver.readback_engine_id` 和 `driver.fallback_used`，确认实际采用的程序。所有尺寸的图纸都解析 DWG 回读数据。`checks.dwg_reopen_audit` 记录 `readback_dxf_sha256` 和 `conversion_reused`。后者为真时复用同一源图和工具版本的转换文件，每次仍在独立副本上检查对象并重打。主 PDF 由 ReportLab 按 CTB 输出，对照 PDF 由 Matplotlib 绘制。
 - 对照 PDF 按回读图中的图层线宽和实体覆盖值重打，将毫米换算成 PDF 点，线宽不随模型单位改变。自定义 CTB 的改色和线宽请以主 PDF 的打印样式检查为准。中心线应在 DXF 图层或实体上显式指定 `CENTER` 或 `DASHDOT`。如果只将图层命名为 `CENTER` 并保留连续线型，主图按图层用途绘制的点划线可能在独立重打时变为实线。
 - 开源矢量出图对普通文字按所用字体的大写字母高度换算 PDF 字号。复核 `TEXT` 的宽度因子、`MTEXT` 的行距和旋转后的锚点。`MTEXT.width` 是换行框宽度，不能当作字宽倍数。启用可编辑几何比对时会检查多行文字的行距因子与行距样式。复杂行内格式、自动换行、替代字体和转轮廓的文字需要在两份 PDF 中放大复核。
 - 按模型内容自适应纸幅时会为实际排字宽度留出空间。已有图纸空间仍按指定纸幅和视口打印。升级出图程序或更换字体后重新出图和验收，抽查数字字高、中文标题、工程符号和相邻标注的净距，不沿用旧预览作新图证据。
 - `checks.representative_object_editability.probe` 记录从未锁定、未冻结图层选取的回读对象。开源检查复制一个 LINE、CIRCLE、ARC、LWPOLYLINE、TEXT 或 MTEXT，核实副本位移、移除副本并检查原件未移动。没有合适对象时保留 `pending_confirmation`。项目要求的标注、关联填充和视口请另配 `--editability-rules`。原生界面中的夹点、关联更新及指定打印机效果仍待单独验证。
 - 需要核对已渲染尺寸文字、定义点测量值、单位及比例。双引擎比对还会核对可提取的中文字形及工程符号。`PDF_PAGE_SOURCE_TEXT_MISMATCH` 表示与源图标注不符，不能用 Φ 直接代替 ⌀、Ø 或 ∅。重打页面的文字可能是轮廓，应同时检查实际 PDF 和放大预览。
 - `--visual-gate` 可配合 `--emit-redline-dxf` 与 `--emit-redline-png` 定位冲突。为图框和标题栏提供可识别的边界，报告未识别的区域应另行人工复核。
-- 复用已有证据时可指定 `--no-native --delivery-evidence <证据文件>`，并传入相同的布局页序与规则。旧开源证据缺少回读哈希或对象编辑记录时保留 `pending_confirmation`。请在新目录用 `--tier delivery --run-native --driver opensource` 重新生成证据。
+- 复用已有证据时可指定 `--no-native --delivery-evidence <证据文件>`，并传入相同的布局页序与规则。旧开源证据缺少回读哈希或对象编辑记录时保留 `pending_confirmation`。请在新目录用 `--tier delivery --run-native --driver opensource` 重新生成证据。这里的 `--run-native` 是兼容旧版的验收执行开关。配合 `--driver opensource` 时仍用离线引擎，无需启动桌面 CAD。
 - 归档源 DXF、交付物、规则和证据原件。即使未指定项目规则，复核已通过的交付报告时也会核对独立证据、DWG 和 PDF 的 SHA-256、页数、逐页结论和开源 CTB 页序。文件哈希相符但报告缺少转换复用标记时仍需补证。原生控制台使用相同引擎重打，两个文件可逐字节相同。
 - 更改源文件、规则、交付文件或页序后重新验收。DWG、PDF 同名时交付程序分配版本后缀，以报告的实际路径为准。结构回读比较使用已保存的文件。启用可编辑几何比对时，也核对文字位置、方向、字高、宽度及对象隐藏和线宽设置。外框范围相同的图纸仍可能存在这些差异。
 

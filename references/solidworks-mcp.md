@@ -2,7 +2,9 @@
 
 ## 用图形界面建模
 
-安装 Windows 2.17.3 一键整合包后，打开 **CAD Studio → SOLIDWORKS 工作树**。也可双击安装目录中的 `CAD SolidWorks.exe`。离线建模、预览及交换文件导出均无需启动桌面 CAD。
+安装 Windows 2.17.6 一键整合包后，打开 **CAD Studio → SOLIDWORKS 工作树**。也可双击安装目录中的 `CAD SolidWorks.exe`。离线建模、预览及交换文件导出均无需启动桌面 CAD。
+
+若入口仍指向旧版本，在选定安装目录打开 PowerShell，运行 `.\cad-skill.exe --doctor --json` 或 `.\cad-skill.exe --bundle-info`。核对 `bundle_id`、`active`、`runtime`、`python_isolated`、`launcher_integrity` 和 `bindings`。安装器可修复已确认归属的旧快捷方式，保留自定义目标和特殊参数。`path_resolution` 只反映外部 PATH 的静态检查结果。
 
 1. 选择“新建”中的示例，或导入 `.swmodel.json`。旧版三维参数 `model-3d-spec.json` 可在导入时转换。
 2. 在左侧展开特征和草图，在右侧改尺寸。可增加凸台、切除或孔组，调整顺序、压缩某步、回滚查看中间状态。父特征被压缩或排到子特征之后时，先修复子特征的起始参考。
@@ -18,15 +20,22 @@
 - 支持旧参数结构中的方块、圆柱、法兰、阶梯轴、长槽支架、组合体和多边形拉伸。以实际输入校验结果为准。对网格、照片、STEP 或任意已有 SLDPRT，不声称可由导入自动恢复原始设计历史。
 - 用户要求原生建模或交付 SLDPRT 时，使用 `--native`。两个 Python 包均提供离线工作树入口，支持的平台默认安装三维组件。原生组件随 Windows 整合包提供。常规检查和其他 CAD 任务不运行此组件。
 
-```powershell
-$cad = Join-Path $env:LOCALAPPDATA 'CAD-Skill'
-& "$cad\cad-skill.exe" solidworks --example flange --out ".\法兰示例" --json
-& "$cad\cad-skill.exe" solidworks ".\法兰示例\part.swmodel.json" --out ".\法兰复核" --json
-# 仅在需要原生零件且已打开 SOLIDWORKS 时执行
-& "$cad\cad-skill.exe" solidworks ".\法兰复核\part.swmodel.json" --out ".\法兰原生件" --native --json
+从开始菜单打开 **CAD Skill Shell**，或双击相同目录的 `CAD Shell.exe`，进入项目目录。专用窗口使用私有 Python 和进程内 PATH。下面两条命令可离线运行。
+
+```text
+cad-skill solidworks --example flange --out ".\法兰示例" --json
+cad-skill solidworks ".\法兰示例\part.swmodel.json" --out ".\法兰复核" --json
+```
+
+仅在明确要求原生零件、已打开 SOLIDWORKS 且满足下文实机验收条件时运行第三条命令。
+
+```text
+cad-skill solidworks ".\法兰复核\part.swmodel.json" --out ".\法兰原生件" --native --json
 ```
 
 `--example` 可选 `flange`、`shaft`、`fixture`、`slot`、`bracket`。`--out` 必须是尚不存在的目录。默认写入可编辑工程、STEP、STL、GLB 和 `result.json`。指定原生输出时另有 `sw-plan.json` 和 `sw-report.json`。退出码 0 为请求成功，1 为已生成离线文件但原生步骤未通过，2 为输入、重建或写入错误。
+
+若项目另有二维 DWG 图纸，`cad-skill convert` 生成工作副本。LibreDWG 和 ACadSharp 的 DWG 回读只核对二维转换。二维成品另做[正式交付验收](unified-acceptance-and-delivery.md)，原生 SLDPRT 须单独核对下文的特征树和实机回读。
 
 ## 毫米制工作树格式
 
@@ -79,11 +88,10 @@ $cad = Join-Path $env:LOCALAPPDATA 'CAD-Skill'
 
 ### Runtime setup
 
-Set `SOLIDWORKS_MCP_HOME` to the local checkout of a SolidWorks MCP server such as `SolidworksMCP-python`:
+For a separately installed server such as `SolidworksMCP-python`, open a separate PowerShell window in its verified checkout. Use its own virtual environment. These settings apply only to that session. For the bundled CAD server, follow the [MCP setup guide](mcp-server-guide.md).
 
 ```powershell
-$env:SOLIDWORKS_MCP_HOME = "$env:USERPROFILE\.codex\mcp\SolidworksMCP-python"
-Set-Location -LiteralPath $env:SOLIDWORKS_MCP_HOME
+$env:SOLIDWORKS_MCP_HOME = (Get-Location).Path
 & ".\.venv\Scripts\python.exe" -m solidworks_mcp.server
 ```
 

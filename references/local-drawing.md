@@ -2,6 +2,10 @@
 
 齿轮零件和总装另按[剖视投影与漏线检查](gear-sections.md)逐轮核对。预先清点应出现的剖视，在当次图框和最终文件上复验。
 
+使用 Windows 2.17.6 整合包时，按[选定本次安装](drawing-workflow.md#选定本次安装)核验一次。沿用本次已核准的绝对目录 `$cadHome`，在该目录打开 PowerShell 用 `.\cad-skill.exe --runtime-info` 核对 `bundle_id`、`command`、`active`、`runtime`、`python`、`core` 和 `python_isolated`。若路径或版本不符，先修复所选入口，不自动改用其他安装。
+
+需要核对用户注册或绑定时，再运行同目录的 `.\cad-skill.exe --doctor --json` 或 `.\cad-skill.exe --bundle-info`。检查 `launcher_integrity`、`registration`、`guide_differences` 和 `bindings`。若有独立的 `cad-delivery-copy`，请对照实际选定目录核实。该指引中含便携路径时也会收到复核提示。`path_resolution` 只反映静态 PATH，不能判断 PowerShell 的别名和函数。
+
 ## 自动工时与实际计时
 
 新建、修改与交付不等待时间输入。先据已有图幅或图纸粗估，完成后使用生成、中文出图、修订、交付核对或验收报告中的 `drawing_time_plan`。多张图按文件汇总。同一张图的 DXF、DWG、预览和重试只计一次。局部修改优先看 `scope=revision` 的结果。
@@ -10,7 +14,7 @@
 
 ## 默认交付检查
 
-每次新绘、转绘、套图框、局部修改或导出 DXF / DWG 时，自动处理可选的写入字段，无需额外提示或确认。使用 2.17.3 或更高版本。本次报告已核对实际交付文件的校验值、`writer_fields_remaining` 为空列表且有 `native_dimensions` 时可直接使用该结果。外部工具生成的成图、旧版报告或其他没有核对结果的文件，交付前自动执行第一行。仅在查到待处理字段时执行第二行，把副本作为交付候选再复核。多张图逐张处理，已通过的文件不再多转一次。
+每次新绘、转绘、套图框、局部修改或导出 DXF / DWG 时，自动处理可选的写入字段，无需额外提示或确认。使用 2.17.6 或更高版本。本次报告已核对实际交付文件的校验值、`writer_fields_remaining` 为空列表且有 `native_dimensions` 时可直接使用该结果。外部工具生成的成图、旧版报告或其他没有核对结果的文件，交付前自动执行第一行。仅在查到待处理字段时执行第二行，把副本作为交付候选再复核。多张图逐张处理，已通过的文件不再多转一次。
 
 只读检查、上传、图框、尺寸基准、回滚文件和中间过程记录保留原状。用户只问图纸情况时只执行第一行。仅检查或制作副本时不询问出图时间，不连接商业 CAD。Windows 整合包使用安装目录下的 `cad-skill.exe`。
 
@@ -29,7 +33,7 @@ cad-skill clean-copy "机架.dwg" --out "机架交付" --json
 
 按用户本次明确指定、当次上传的对应图框、专业默认模板的次序选用。逐张按图号、专业、图幅和横竖向匹配，多份模板确实无法区分时再问。不得把上次附件直接用于新任务。原文件只读，保存哈希。已有图的局部修订默认保留原图框。
 
-- 对 DWG 使用 `convert_dwg_to_dxf_verified(..., libredwg_only=True)` 读取完整工作副本。对 DXF 原件复制后读取。先核对单位、模型空间与布局、视口、实际边框、可用绘图区、属性块、标题栏、纸幅和打印设置。可用 `cad-skill learn-template --dxf 图框副本.dxf --out 独立目录 --candidate-only --json` 辅助检查。提取规则后仍应在实际图框副本上制图。
+- 对 DWG 图框，先在专用窗口运行 `cad-skill convert "图框.dwg" --output-dir "图框工作" --output-stem "图框副本" --json`，按 `output_path` 打开完整的 DXF 工作副本。同名文件会自动编号。对 DXF 原件复制后读取。先核对单位、模型空间与布局、视口、实际边框、可用绘图区、属性块、标题栏、纸幅和打印设置。可用 `cad-skill learn-template --dxf 图框副本.dxf --out 独立目录 --candidate-only --json` 辅助检查。提取规则后仍应在实际图框副本上制图。
 - 保留模板的外框、图签、块定义、图层、已有样式、比例约定、CTB 和布局。只填本次明确的数据，未提供的人员签字不能代填。按可用区域排图，调整视口或出图比例，不拉伸图框或偷偷改实物尺寸。禁用绘图器自动添加的另一套图框。需分图时按对应模板逐张检查。外参缺失、代理对象未识别或模板不兼容时保留原件和差异说明。
 - 仅上传 PDF 或图片图框时依已知图幅和尺寸校准后复建，说明重建范围和未核准项。尺寸无依据时请用户补齐，不能直接换默认框。
 
@@ -58,31 +62,30 @@ cad-skill clean-copy "机架.dwg" --out "机架交付" --json
 
 ### Windows 一键整合包
 
-在图纸所在目录打开 PowerShell。下列命令使用随包安装的独立环境。
+双击所选目录的 `CAD Shell.exe`，或使用确认指向该目录的 **CAD Skill Shell** 开始菜单入口。进入图纸所在目录后运行。专用窗口使用包内私有 Python，仅为该窗口和子进程配置 PATH。普通 PowerShell 中可直接按同一安装目录的绝对路径调用 `cad-cn.exe` 和 `cad-skill.exe`。
 
-```powershell
-$tool = Join-Path $env:LOCALAPPDATA 'CAD-Skill\cad-cn.exe'
-& $tool 新机械图.dxf --generated --out 独立新目录 --minimum 3 --require 中文原文 --dwg
-& $tool 已套图.dxf --frame 当次图框.dxf --out 另一新目录 --minimum 3 --dwg
-& $tool 成图.dxf --frame 当次图框.dxf --dimension-baseline 已核准尺寸图.dxf --out 复核目录 --dwg
-& $tool 现有图.dwg --minimum 3
+```text
+cad-cn 新机械图.dxf --generated --out 独立新目录 --minimum 3 --require 中文原文 --dwg
+cad-cn 已套图.dxf --frame 当次图框.dxf --out 另一新目录 --minimum 3 --dwg
+cad-cn 成图.dxf --frame 当次图框.dxf --dimension-baseline 已核准尺寸图.dxf --out 复核目录 --dwg
+cad-cn 现有图.dwg --minimum 3
 ```
 
 ### 命令行安装
 
-安装 Python 包后可运行 `cad-cn 现有图.dwg --minimum 3`，或用 `python -m cad_skill_core.cad_cn` 加相同参数。DWG 转换需要可用的 LibreDWG 读写工具。只用 DXF 时省略 `--dwg`。
+单独安装 Python 包时，在该项目的环境中运行 `cad-cn 现有图.dwg --minimum 3`，或用 `python -m cad_skill_core.cad_cn` 加相同参数。自行安装的环境要另行核对 LibreDWG 读写能力。只做 DXF 检查可省略 `--dwg`。
 
 `--generated` 只适用于本次可统一样式的新绘机械图。禁止用于原图、已套模板的图或局改。它按八个角色整理图层、线型、对象色、默认色和标注样式。对线性、对齐、直径和半径标注，核对定义点、比例、显示精度和可见值后再恢复测量占位符。自动读数的原生距离缓存按图形单位写入并回读，显示比例只应用一次。缺字回退后复核文本宽度、标注和边界。仅审核时不改文件。输出目录须不存在。退出码 0 表示本次检查通过，2 表示有待复核项，1 表示阻断。先查报告，禁止把暂存文件当合格成品。
 
 ## 检查范围和交付
 
-正式交付可用同一套图框和尺寸基准核对成图 DXF 与最终 DWG。单独安装 Python 包时将下方命令入口换成 `cad-skill`。沿用当次实际用过的图框。没有已核准的原生尺寸图时省略 `--dimension-baseline`，另列缺少的依据。
+正式交付可用同一套图框和尺寸基准核对成图 DXF 与最终 DWG。沿用当次实际用过的图框。没有已核准的原生尺寸图时省略 `--dimension-baseline`，另列缺少的依据。
 
-```powershell
-& "$env:LOCALAPPDATA\CAD-Skill\cad-skill.exe" acceptance 成图.dxf --frame 当次图框.dxf --dimension-baseline 已核准尺寸图.dxf --tier delivery --driver opensource --delivery-dir 交付目录 --json
+```text
+cad-skill acceptance 成图.dxf --frame 当次图框.dxf --dimension-baseline 已核准尺寸图.dxf --tier delivery --driver opensource --delivery-dir 交付目录 --out 交付报告.json --fail-on-pending --json
 ```
 
-核对 `sheet_references`、`delivered_sheet_references` 和 `formal_dwg_pdf_delivery` 的结果。前两项仅在提供相应依据、具备核验条件时出现。纸空间打印预览还应检查视口内容和视口边框的打印开关。复杂裁剪、特殊投影与未声明的视口图层需人工核对。
+`convert` 输出的 `working_copy` 仅供工作使用。只有[正式验收](unified-acceptance-and-delivery.md)报告同时满足 `tier="delivery"`、`status="passed"` 和 `delivery_allowed=true`，才进入交付。核对 `sheet_references`、`delivered_sheet_references` 和 `formal_dwg_pdf_delivery` 的结果。前两项仅在提供相应依据、具备核验条件时出现。纸空间打印预览还应检查视口内容和视口边框的打印开关。复杂裁剪、特殊投影与未声明的视口图层需人工核对。
 
 如源图明确要求自动时间而建图工具留下模板时间，用 `cad-skill drawing-time 输入.dxf --out 时间复核副本.dxf --auto-time --json`。只有元数据能印证时才校正，检查 `time_corrections` 和最终文件。不要把估计值作为已核实的原始记录。
 
@@ -90,8 +93,8 @@ $tool = Join-Path $env:LOCALAPPDATA 'CAD-Skill\cad-cn.exe'
 - 检查会识别跨图层的独立数字与成对箭线、尺寸前后缀和显示块损坏，核对简单十进制线性标注的显示与前后缀。复杂引线、特殊公差和缺少箭头的散线仍需人工核对。`--require` 可重复传入，未插入的块定义不能证明文字已出现在图纸上。
 - `--frame` 核验在本次图框副本上完成的绘制。它按同源句柄比较布局、打印设置、原层、固定对象、视口目标与比例，检查重复边框和新增几何能否进入基本矩形视口。允许按任务填写 ATTRIB 值。异形裁剪、特殊投影和曲线的边界判断仍需复核实际打印预览。需变更视口时，先按本次授权制作并核准新的同源模板副本。
 - 图框、图签、图片、PDF 底图和外部引用不能证明已完成原生转绘。若需保留底图，单独标为参考文件。对照原稿核实轮廓、孔、剖面和尺寸，并逐页复查实际输出，报告中的 `source_geometry_coverage` 为未自动判定。
-- 使用整合包中的 LibreDWG 导出时，中文命令和开源正式验收均保护明确指定的随层颜色。若要完整验收，在新的目录运行 `cad-skill acceptance 成图.dxf --tier delivery --driver opensource --delivery-dir 正式交付 --out 正式报告.json --json`。有图框和尺寸基准时附上 `--frame 当次图框.dxf --dimension-baseline 已核准尺寸图.dxf`。整合包用户请用同目录的 `cad-skill.exe`。对正式目录里的最终 DWG 再运行 `cad-cn` 只读复核，核对文件哈希、中文、图层、编辑性、测量值、各布局打印预览和出图时间。保留与交付文件对应的报告，避免用另一次导出的文件覆盖它。
+- 整合包优先使用 LibreDWG，主程序不可用时可尝试同组 `dwgwrite`、`dwgread` 或独立的 ACadSharp。使用 `cad-cn --dwg` 时在 `conversion` 中检查 `engine_attempts`、`engine_id`、`readback_engine_id` 和 `roundtrip_verified`。导出 DWG 要通过回读，单向导入 DXF 不产生往返结论。保留明确指定的随层颜色，核对颜色是否按图层继承。对正式目录里的最终 DWG 再运行 `cad-cn` 只读复核，核对文件哈希、中文、图层、编辑性、测量值、各布局打印预览和出图时间。保留与交付文件对应的报告，避免用另一次导出的文件覆盖它。
 
 ## 本机验签
 
-常规优化、预览和转绘用代码和 LibreDWG，不运行 `drivers`、`live-session`、`native_regression` 或系统验签。`doctor` 和 `doctor --refresh` 默认均只检查代码环境。用 `cad-skill setup-dwg --check-only --json` 核对转换器。不要把历史验签结果当作本次优化失败。需运行环境自检又不查本机原生 CAD 时用 `cad-skill doctor --skip-native --json`。用户要求原生验收或排查签名时单独复查 `cad-skill doctor --native --refresh --json`，区分 acad.exe、accoreconsole.exe、插件、图纸证书和图签。HashMismatch 指程序文件内容与签名摘要不一致，保留拒绝启动，不绕过校验。不要沿用上次验签结论。原生未实测须如实说明。
+常规优化、预览和转绘用代码和离线转换引擎，不运行 `drivers`、`live-session`、`native_regression` 或系统验签。`doctor` 和 `doctor --refresh` 默认均只检查代码环境。用 `cad-skill setup-dwg --check-only --json` 核对转换器。不要把历史验签结果当作本次优化失败。需运行环境自检又不查本机原生 CAD 时用 `cad-skill doctor --skip-native --json`。用户要求原生验收或排查签名时单独复查 `cad-skill doctor --native --refresh --json`，区分 acad.exe、accoreconsole.exe、插件、图纸证书和图签。HashMismatch 指程序文件内容与签名摘要不一致，保留拒绝启动，不绕过校验。不要沿用上次验签结论。原生未实测须如实说明。

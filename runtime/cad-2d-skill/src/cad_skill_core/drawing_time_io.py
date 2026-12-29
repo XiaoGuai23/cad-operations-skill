@@ -115,13 +115,12 @@ def _recover_template_dates(source: Path, h: dict[str, float]) -> dict[str, tupl
 
 def _read_dwg(path: Path) -> DrawingTime:
     # DXFOUT adds the current editing session. Read DWG values directly instead.
-    from .cad_drivers._libredwg_plot import supported
+    from .cad_drivers._libredwg_plot import verified_cli
     from .cad_drivers.native_ops import _find_libredwg_cli, _minimal_cli_tool_env
 
-    writer = _find_libredwg_cli("dxf2dwg")
-    if writer is None or not supported(writer):
+    reader = _find_libredwg_cli("dwgread")
+    if reader is None or reader.name.lower() != "dwgread.exe" or not verified_cli(reader):
         raise ValueError("核验 DWG 时间需要已验证的 LibreDWG 0.15 Win64 工具包。仍可核验 ASCII DXF。")
-    reader = writer.with_name("dwgread.exe")
     with tempfile.TemporaryDirectory(prefix="cad-time-") as folder:
         tmp = Path(folder)
         # Isolate the tool and avoid passing a user-controlled command option.
@@ -133,6 +132,8 @@ def _read_dwg(path: Path) -> DrawingTime:
                     cwd=tmp, stdout=output, stderr=subprocess.PIPE, timeout=90, check=True,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
+            if not verified_cli(reader):
+                raise ValueError("DWG 时间读取工具或其依赖已变化")
             with (tmp / "data.json").open("rb") as stream:
                 data = json.load(stream)
         except (subprocess.SubprocessError, UnicodeError, json.JSONDecodeError) as exc:

@@ -1,83 +1,124 @@
-CAD Skill  ·  Windows x64 离线整合包  ·  2.17.5
+CAD Skill  ·  Windows x64 离线整合包  ·  2.17.6
 
-开始绘图
-  重新打开 Codex，创建新对话。可以直接说
-  “请用 CAD Skill 按这次上传的图框转绘机械图，保留中文和可编辑尺寸。”
+开始使用
+  重新打开 Codex 并新建会话。例如可以说
+  “请按这次上传的图框转绘机械图，保留中文和可编辑尺寸。”
 
-  也可以在安装目录双击 CAD Studio.exe。工作台在本机浏览器运行。
-  工作台窗口关闭后本地服务停止。项目文件保存在 workspace 内。
+  在开始菜单的 CAD Skill 文件夹中选择入口。
+  CAD Studio       打开本机浏览器工作台。保持服务窗口打开，结束时按 Ctrl+C。
+  CAD SolidWorks   打开零件工作树，编辑草图和特征并重建。
+  CAD Skill Shell  打开专用命令行。下方的 cad-skill 命令在这个窗口里运行。
 
-默认交付检查
-  新绘、转绘和改图交付时自动处理可选写入字段，无需另外提出。
-  尺寸按原生对象、自动读数和文字覆盖分别核对，轮廓联动需另验。
-  只检查用 cad-skill.exe clean-copy 工件.dwg --check-only
-  生成副本用 cad-skill.exe clean-copy 工件.dwg --out 新交付目录
-  支持文本 DXF 和 AC1032 DWG。原图、图纸时间及后台记录保持不变。
+  若未找到开始菜单入口，在资源管理器地址栏输入 %LOCALAPPDATA%\CAD-Skill
+  可直接打开 CAD Studio.exe、CAD SolidWorks.exe 或 CAD Shell.exe。
+  若使用独立副本，请始终打开已核对版本的同一个安装目录。
 
-齿轮剖视检查
-  零件图默认核对轮缘、轴孔和腹板孔的可见轮廓，总装图逐轮核对轴身与啮合遮挡。
-  例如图中应有两处轴向剖视，可在安装目录用 PowerShell 运行
-  .\cad-skill.exe check-gears 总装图.dwg --expect-sections 2
-  该命令只读检查。漏线会标出位置，斜剖、复杂遮挡和数量不足时应对照原图复核。
+检查当前版本
+  在本次选定的安装目录打开 PowerShell，先只核对整合包。
+  .\cad-skill.exe --runtime-info
 
-SOLIDWORKS 零件建模
-  在 CAD Studio 点“SOLIDWORKS 工作树”，或双击 CAD SolidWorks.exe。
-  从左侧展开草图与特征，修改尺寸并重建。先用“保存工作树”保存
-  .swmodel.json 工程，可再次导入。STEP 为分面实体，STL 和 GLB 为网格。
-  原生零件需要已打开的 SOLIDWORKS 桌面版和空白零件模板。点“生成
-  SLDPRT”并确认后，在新零件中建立草图和特征，保存再重开验证。
-  建模中不要切换文档。标注时可能临时关闭输入尺寸提示，随后恢复。
-  仅将回读成功的结果当作原生交付。请保存下载的文件到项目目录。
+  此命令不读取用户技能注册、客户端配置、快捷方式或外部 PATH 诊断数据。
+  退出码应为 0，JSON 中 version 应为 2.17.6，command 应指向本目录。
+  runtime 应为本目录下的 v\<active>，python 和 core 都应位于该运行目录。
+  python_isolated 应为 true。核验失败时停止，不自动改用旧版或其他 Python。
 
-文件位置
-  在资源管理器地址栏输入 %LOCALAPPDATA%\CAD-Skill 可随时回来。
-  cad-skill.exe   绘图命令行和 MCP 入口
-  cad-cn.exe      中文图层、图框及标注检查
-  python-cad.exe  供脚本使用的专用解释器
-  mcp-example.json  手工配置其他客户端的参考，单独使用 Codex 技能无需操作
-  history         升级记录、备份文件和还原命令
-  logs            安装日志
-  v               程序、开源组件和许可资料，当前版本目录名见 active.txt
+  若脚本已明确指定绝对安装根 $cadHome，始终使用同一根目录。
+  & (Join-Path $cadHome 'cad-skill.exe') --runtime-info
+  仅未指定时才使用默认的 %LOCALAPPDATA%\CAD-Skill。
 
-制图习惯
-  按当次上传的图框逐张匹配，保留图签、布局、打印设置和已有样式。
-  无模板的新绘或重绘机械图采用粗实线、细实线、标注线、中心线、
-  虚线、剖面线、文字、图框八层，按原配色和 ByLayer 处理。
-  选中原对象并更改其图层，才能让随层颜色跟着变化。
-  只切换当前图层会影响后续新画的对象。同色层换层后视觉上相同。
-  检查文字内容和字形。已有问号及散线标注需有原始资料才能准确恢复。
-
-日常检查
-  在此目录打开 PowerShell，可用以下命令检查当前整合包
+检查用户注册、启动入口和转换能力
+  在同一安装目录的 PowerShell 中，运行以下任一条命令。
+  .\cad-skill.exe --doctor --json
   .\cad-skill.exe --bundle-info
+
+  两条命令返回相同的整合包报告，不启动桌面 CAD。
+  bundle_id 应为 CAD-Skill-2.17.6-Win64。active 对应 runtime 末级目录。
+  python 应位于当前运行目录的 py 下，python_isolated 和 launcher_integrity
+  中的各项应为 true。status 为 review 或 degraded 时查看 issues。
+  path_resolution 显示外部 PATH 的静态查找结果，不判断 PowerShell 别名。
+  bindings 列出快捷方式和客户端。registration 列出技能和额外的交付指引。
+  guide_differences 的 file 是本机文件，reference 是随包参考文件。
+  conversion.offline_engines 显示各组转换程序的读写能力。
+
+  包内使用私有 Python 3.12.10。仅给启动的子进程设置专用 PATH，
+  不改系统或用户 PATH、其他 Python 环境以及 DWG、Python 文件关联。
+  普通终端里的同名命令可能仍指向旧版。可在安装目录用 PowerShell 运行
+  & '.\CAD Shell.exe' --check
   .\cad-skill.exe doctor --skip-native --json
   .\cad-skill.exe setup-dwg --check-only --json
   .\cad-cn.exe --help
 
-  请使用上面的完整相对路径，避免调用电脑里其他版本的 CAD Skill。
-  bundle_id 应显示 CAD-Skill-2.17.5-Win64。runtime 是当前运行目录。
-  offline_components 显示中文检查、DWG 转换、工作树等组件的实际位置。
-  guide_differences 列出主指引、齿轮剖视、中文出图、工作树和版本记录的差异，
-  file 是本机文件，reference 是随包参考文件。分享前请遮盖个人目录名。
+一键修复并更新
+  仅选择修复时，先备份，再停用可确认的同名旧副本入口。
+  保留其他文件，并更新当前用户 Codex 指引中的 CAD 段落。
+  普通安装和更新不改全局指引。可从 history 撤销。
 
-维护
-  再次运行整合包即可检查、修复或升级。请事先保存并关闭工作台。
-  如果本地技能有自定义修改，安装器会保留修改。请先对照日志 MERGE
-  列出的参考版本合并关键指引，避免 Codex 继续引用旧工具。
-  cad-cn.exe 固定调用整合包里的中文出图模块。若本地另有定制脚本，
-  它会保留在原技能目录中。核对脚本内容后，可在安装目录运行
-  .\python-cad.exe "定制脚本的完整路径" --help 查看用法。
-  要撤销一次更新，先关闭工作台及相关任务，然后在 history 中找到最近
-  一次有效记录，双击 restore.cmd 并确认。还原不清理项目或个人资料。
-  2.16.1 普通版与 SW1 安装器遇到新版记录会停止。不要删除记录来降级。
-  如安装时临时指定了 CODEX_HOME，需在使用相同设置的终端中执行还原。
-  不要直接删除 v 目录，备份还原和已安装的入口会用到它。
+PDF 和 PPTX 转绘
+  在 CAD Skill Shell 选择原件和新目录，页码从 1 开始。
+  cad-skill trace-reference "D:\图纸\原图.pdf" 1 "D:\图纸\复核第1页" --json
+  查看 review.json 和 draft.dxf。核对纸面毫米比例、视图与遮挡线。
+  扫描线仅为估算，需按原件重建原生尺寸。草稿不能用于正式交付。
 
-范围
-  包含十个技能、隔离运行环境、Web Studio、PDF 和开源 DWG 工具。
-  使用已装的系统字体，字形不足时会提示复核。无需安装桌面 CAD。
-  不更改 AutoCAD 程序、授权、签名、系统 PATH 或客户端 MCP 设置。
-  随包提供工作树建模内核和 SOLIDWORKS 接口。商业软件和授权需自备。
-  开源回读验证文件层面的结果，商业软件显示及夹点关联需单独确认。
+双引擎转换
+  在 CAD Skill Shell 中把以下路径换成实际的源图和输出目录。
+  cad-skill convert "D:\图纸\轴套.dxf" --output-dir "D:\图纸\输出" --json
+  cad-skill convert "D:\图纸\轴套.dwg" --output-dir "D:\图纸\回读" --json
 
-一键修复并更新会备份并停用可核实的重复技能入口，更新 Codex 全局 CAD 指引。请重启 Codex 并新建会话。可从 history 下对应的 restore.cmd 撤销。
+  优先使用 LibreDWG，异常时尝试备用 dwgwrite、dwgread 和独立的 ACadSharp。
+  engine_attempts 记录尝试过程，engine_id 和 readback_engine_id 标识转换和回读程序。
+  导出 DWG 须通过回读，roundtrip_verified 为 true。单向导入 DXF 时此项为 false。
+  输出为工作副本，实际路径见 output_path。已有同名文件保留，新文件自动编号。
+  全部工具失效时停止转换，不从外部 PATH 调程序。请保留原图并核对报告。
+
+制图和交付
+  按当次上传的图框逐张匹配，保留图签、布局、打印设置和已有样式。
+  无模板的新绘或重绘机械图采用粗实线、细实线、标注线、中心线、
+  虚线、剖面线、文字、图框八层，沿用原配色并将对象颜色设为 ByLayer。
+  切换当前图层影响后续绘图。已有对象要选中后换层，同色层视觉上相同。
+  复核中文字形、原生尺寸和自动读数。已有问号和散线尺寸需对照原始资料。
+  零件图检查轮缘、孔口的可见轮廓，总装图还检查轴身和啮合遮挡。
+  下例的 2 表示应有两处轴向剖视，按实际图纸调整。
+  cad-skill check-gears "D:\图纸\总装.dwg" --expect-sections 2
+
+  交付检查默认处理可选写入字段。保留原图、真实图纸时间和后台记录。
+  以下命令分别用于只读检查和生成副本，支持文本 DXF 和 AC1032 DWG。
+  cad-skill clean-copy "D:\图纸\工件.dwg" --check-only
+  cad-skill clean-copy "D:\图纸\工件.dwg" --out "D:\图纸\新交付目录"
+  开源回读验证文件内容，商业 CAD 显示和尺寸几何关联需单独确认。
+
+SOLIDWORKS 零件建模
+  用“保存工作树”导出 .swmodel.json 工程，可再次导入。STEP 为分面实体，
+  STL 和 GLB 为网格。仅当需要原生 SLDPRT 时才打开已授权的 SOLIDWORKS，
+  准备空白零件模板并确认生成。建模中不要切换文档。标注时可能临时关闭
+  输入尺寸提示，随后恢复。保存并重开核验特征树后再交付原生零件。
+
+安装和更新范围
+  适用 Windows 10 或 11 x64，需 .NET Framework 4.8。无需自行安装 Python。
+  安装器未签名。请核对可信发布页的 SHA-256，来源不明或摘要不符时停止。
+  保留系统安全防护。安装器不更改桌面 CAD 程序、签名或授权。
+
+  更新当前用户的 .agents\skills 和 .codex\skills。若已设置 CODEX_HOME，
+  后者使用 %CODEX_HOME%\skills。自定义指引和脚本会保留。若有单独的
+  cad-delivery-copy，请核对其入口是否仍指向旧便携版。
+  cad-cn.exe 使用包内中文出图模块。运行可信自定义脚本请用 python-cad.exe。
+
+  默认在当前用户开始菜单提供三个入口。桌面只修复能确认归属的旧
+  CAD Studio 和 CAD SolidWorks 快捷方式，不新增桌面图标。
+  对已有的 Codex、Claude Code、Claude Desktop、Cursor 用户级 MCP 设置，
+  可将符合条件的 cad-skill mcp-stdio 服务的 command 改为本包完整路径。
+  不新增或启用服务。项目级配置、自定义脚本、特殊参数、权限和无法确认
+  归属的入口保留。请重启相关客户端。手工接入示例见 mcp-example.json。
+
+日志和还原
+  安装目录的 logs 存放安装日志。查看最近记录中的 BINDING 和 REVIEW。
+  KEEP 表示保留本机修改，MERGE 给出需合并的指引路径。分享前请遮盖个人路径。
+  文件被占用时先保存并关闭相关程序，再重跑可信的当前安装包。
+  启动失败或组件不一致时，请保留安装记录并核对日志，避免误用旧版。
+
+  实际变更的备份在 history 下。MCP 只备份原命令片段和校验信息。
+  如需撤销最近一次有效更新，先关闭工作台和客户端，找到对应记录，
+  双击 restore.cmd，核对提示后输入 YES 并回车。若安装时设置了 CODEX_HOME，
+  在使用相同设置的终端进入备份目录，运行 .\restore.cmd。
+  还原保留其他 MCP 设置和 workspace 项目。受管文件或目标命令已变化、
+  旧运行目录损坏时会停止还原。不要删除 v、active.txt、.cad-skill-state.json
+  或 history，也不要通过旧安装包强行降级。

@@ -912,16 +912,161 @@ class WebTianzhengReconstructRequest(BaseModel):
     tianzheng_bim_graph: bool = False
 
 
+_DWG_ENGINES = ("libredwg", "libredwg-alt", "acadsharp")
+_DWG_CODES = {
+    "not-installed", "engine-unavailable", "engine-crashed", "timeout", "conversion-failed", "verification-failed",
+    "gear-contour-review", "gear-contour-readback", "output-invalid", "process-failed",
+}
+
+
+def _dwg_id(value: Any) -> str | None:
+    return value if value in (*_DWG_ENGINES, "dxf-passthrough") else None
+
+
+def _dwg_code(value: Any) -> str | None:
+    return value if isinstance(value, str) and value in _DWG_CODES else None
+
+
+def _dwg_job_artifact(result: dict[str, Any], expected: Path) -> bool:
+    """Never promote or clean up an arbitrary path returned by a converter."""
+    from cad_skill_core.autocad.models import _reject_reparse_components
+    from cad_skill_core.cad_drivers.native_ops import _validate_dwg_header
+
+    key = "dwg_path" if expected.suffix == ".dwg" else "dxf_path"
+    try:
+        if not result.get(key) or Path(result[key]) != expected:
+            return False
+        _reject_reparse_components(expected, "converted_file")
+        if not expected.is_file() or not expected.stat().st_size:
+            return False
+        if key == "dwg_path":
+            _validate_dwg_header(expected)
+        return True
+    except (TypeError, ValueError, OSError):
+        return False
+
+
+def _dwg_public_status(result: dict[str, Any]) -> dict[str, Any]:
+    """Retain the diagnostics contract, but keep executable and install paths local to the CLI."""
+    state: dict[str, Any] = {key: result.get(key) is True for key in ("ready", "import_ready", "export_ready", "can_auto_install")}
+    driver = result.get("active_driver")
+    driver = driver if driver in _DWG_ENGINES else None
+    version = result.get("driver_version")
+    listed = result.get("available_engines")
+    engines = [k for k in _DWG_ENGINES if k in listed] if isinstance(listed, list) else ([driver] if driver else [])
+    caps = result.get("offline_engines")
+    caps = caps if isinstance(caps, dict) else {}
+    abilities = {
+        k: {direction: caps[k].get(direction) is True for direction in ("read", "write")}
+        for k in _DWG_ENGINES if isinstance(caps.get(k), dict)
+    }
+    if state["ready"]:
+        hint = "离线 DWG 导入、写出与回读校验可用。"
+        if "acadsharp" in engines and "libredwg" in engines:
+            hint += "转换失败时会尝试其他可用引擎并重新校验。"
+        elif driver == "acadsharp":
+            hint += "当前使用 ACadSharp，LibreDWG 读写组件不完整。"
+    elif state["import_ready"]:
+        hint = "当前仅可导入 DWG，缺少可用的写入程序。"
+    elif any(info["write"] for info in abilities.values()):
+        hint = "缺少 DWG 读取程序，无法导入，也无法校验写出的 DWG。"
+    else:
+        hint = "未找到通过检查的离线 DWG 转换器，请使用 DXF 或修复整合包。"
+    state.update({
+        "active_driver": driver,
+        "driver_version": version if isinstance(version, str) and re.fullmatch(r"v?[0-9.]{1,32}", version) else None,
+        "available_engines": engines, "offline_engines": abilities, "hint_zh": hint,
+        "dwg2dxf_path": None, "dxf2dwg_path": None, "native_skip_reason": None,
+    })
+    if result.get("status") in ("already_ready", "installed", "manual_action_required"):
+        state.update(status=result["status"], message_zh=hint)
+    if "install_dir" in result:
+        state["install_dir"] = None
+    if "license_note" in result:
+        state["license_note"] = "GNU LibreDWG (GPLv3, standalone external CLI)"
+    return state
+
+
+def _dwg_setup_error(exc: Exception) -> str:
+    from subprocess import TimeoutExpired
+    from urllib.error import URLError
+    from zipfile import BadZipFile
+
+    if isinstance(exc, (TimeoutError, TimeoutExpired)):
+        return "DWG 转换器下载或自检超时。"
+    if isinstance(exc, URLError):
+        return "无法下载 DWG 转换器，请检查网络连接。"
+    if isinstance(exc, PermissionError):
+        return "无法访问转换器安装目录，请检查目录权限或文件占用。"
+    if isinstance(exc, (ValueError, BadZipFile)):
+        return "DWG 转换器安装包损坏或未通过安全校验，已停止安装。"
+    if isinstance(exc, RuntimeError) and str(exc).startswith("unsupported Windows architecture"):
+        return "当前系统架构不支持此 DWG 转换器。"
+    return "DWG 转换器安装或自检失败，请运行本地检查命令 cad-skill setup-dwg --check-only。"
+
+
+def _dwg_public_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Only expose stable attribution, counts and outcome codes, never converter logs or paths."""
+    driver = _dwg_id(result.get("driver_id"))
+    passthrough = driver == "dxf-passthrough"
+    attempts = []
+    raw = result.get("engine_attempts")
+    if isinstance(raw, list) and not passthrough:
+        for step in raw:
+            if not isinstance(step, dict) or step.get("engine_id") not in _DWG_ENGINES:
+                continue
+            if step.get("operation") not in ("read", "write", "readback", "verify"):
+                continue
+            if step.get("status") not in ("succeeded", "failed", "unavailable"):
+                continue
+            count = step.get("warnings")
+            attempts.append({
+                "engine_id": step["engine_id"], "operation": step["operation"], "status": step["status"],
+                "error_code": _dwg_code(step.get("error_code")),
+                "warnings": count if type(count) is int and count >= 0 else 0,
+            })
+    version = result.get("dwg_version")
+    public = {
+        "dwg_version": version if isinstance(version, str) and re.fullmatch(r"AC10[0-9]{2}|DXF-TEXT", version) else None,
+        "conversion_driver": driver, "driver_id": driver,
+        "engine_id": driver if passthrough else _dwg_id(result.get("engine_id")),
+        "readback_driver_id": _dwg_id(result.get("readback_driver_id")),
+        "readback_engine_id": _dwg_id(result.get("readback_engine_id")),
+        "fallback_used": not passthrough and result.get("fallback_used") is True,
+        "roundtrip_verified": not passthrough and result.get("roundtrip_verified") is True,
+        "engine_attempts": attempts,
+    }
+    dims = result.get("native_dimensions")
+    if isinstance(dims, dict):
+        summary = {k: dims[k] for k in ("count", "top_level", "in_blocks", "measured", "overridden", "suppressed")
+                   if type(dims.get(k)) is int and dims[k] >= 0}
+        if isinstance(dims.get("types"), dict):
+            summary["types"] = {
+                k: v for k, v in dims["types"].items()
+                if k in {"linear", "aligned", "angular", "diameter", "radius", "angular_3p", "ordinate", "other"}
+                and type(v) is int and v >= 0
+            }
+        if dims.get("geometry_association") == "not_verified":
+            summary["geometry_association"] = "not_verified"
+        public["native_dimensions"] = summary
+    return public
+
+
 def _dwg_conversion_error(result: dict[str, Any]) -> JSONResponse:
     unavailable = result.get("status") == "unavailable"
+    code = _dwg_code(result.get("error_code"))
+    detail = {
+        "timeout": "离线转换超时，未发布结果。请保留原图并重试。",
+        "verification-failed": "DWG 回读或图纸一致性校验失败，未发布结果。请核对源 DXF。",
+        "gear-contour-review": "源图的齿轮剖视需要复核，请检查可见轮廓及剖视数量。",
+        "gear-contour-readback": "DWG 回读后的齿轮剖视未通过校验，请核对原图。",
+    }.get(code, "离线 DWG 转换器不可用，请使用 DXF。" if unavailable else "图纸转换未通过验证，未发布结果。")
     return JSONResponse(
         status_code=422,
         content={
             "status": "dwg_converter_unavailable" if unavailable else "dwg_conversion_failed",
-            "detail": result.get("message_zh") or ("DWG 转换器不可用" if unavailable else "图纸转换未通过验证"),
-            "error_code": result.get("error_code"),
-            "dwg_version": result.get("dwg_version"),
-            "driver_reason": result.get("native_reason"),
+            "detail": detail, "error_code": code, "driver_reason": None,
+            **_dwg_public_result(result),
             **({"gear_contours": result["gear_contours"]} if result.get("gear_contours") else {}),
         },
     )
@@ -1632,7 +1777,7 @@ def create_mcp_http_app(
     def get_dwg_converter_status() -> dict[str, Any]:
         from cad_skill_core.cad_drivers.native_ops import probe_dwg_converter_status
 
-        return probe_dwg_converter_status(libredwg_only=True)
+        return _dwg_public_status(probe_dwg_converter_status(libredwg_only=True))
 
     @app.post("/api/v1/drivers/setup-dwg")
     def setup_dwg_converter_endpoint(request: Request) -> JSONResponse:
@@ -1662,12 +1807,9 @@ def create_mcp_http_app(
         try:
             res = setup_libredwg_converter()
         except Exception as exc:
-            return JSONResponse(
-                status_code=502,
-                content={"status": "error", "detail": f"自动配置 DWG 转换器失败：{exc}"},
-            )
+            return JSONResponse(status_code=502, content={"status": "error", "detail": _dwg_setup_error(exc)})
         code = 200 if res.get("ready") else 422
-        return JSONResponse(status_code=code, content=res)
+        return JSONResponse(status_code=code, content=_dwg_public_status(res))
 
     @app.get("/api/v1/standards")
     def get_standards() -> dict[str, Any]:
@@ -1832,15 +1974,20 @@ def create_mcp_http_app(
                 )
             except ValueError as exc:
                 dest.unlink(missing_ok=True)
-                shutil.rmtree(conv_work, ignore_errors=True)
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise HTTPException(status_code=400, detail="请提供有效的 AC10xx DWG 文件或原始 DXF。") from exc
+            except (OSError, RuntimeError):
+                dest.unlink(missing_ok=True)
+                return _dwg_conversion_error({"status": "failed", "error_code": "conversion-failed"})
             finally:
                 shutil.rmtree(conv_work, ignore_errors=True)
 
             if conv.get("status") != "succeeded":
                 dest.unlink(missing_ok=True)
                 return _dwg_conversion_error(conv)
-            raw_conv_dxf = Path(str(conv["dxf_path"])).resolve()
+            raw_conv_dxf = sandbox.uploads_root / f"{ascii_stem}.dxf"
+            if not _dwg_job_artifact(conv, raw_conv_dxf):
+                dest.unlink(missing_ok=True)
+                return _dwg_conversion_error({**conv, "status": "failed", "error_code": "output-invalid"})
             friendly_dxf = (sandbox.uploads_root / f"{dest.stem}.converted.dxf").resolve()
             created_paths.extend([raw_conv_dxf, friendly_dxf])
             sandbox._assert_within(friendly_dxf, sandbox.uploads_root)
@@ -1861,8 +2008,7 @@ def create_mcp_http_app(
             payload["original_dwg_path"] = str(validated_path)
             payload["uploaded_path"] = str(cad_dxf_path)
             payload["source_format"] = "dwg"
-            payload["dwg_version"] = conv.get("dwg_version")
-            payload["conversion_driver"] = conv.get("driver_id")
+            payload.update(_dwg_public_result(conv))
         elif ext == ".dxf":
             cad_dxf_path = validated_path
             payload["source_format"] = "dxf"
@@ -1887,6 +2033,8 @@ def create_mcp_http_app(
             payload["is_ctb_style"] = True
 
         if cad_dxf_path is not None:
+            # Uploaded files have no controlled generation receipt in this task.
+            payload.update(origin="external", artifact_role="working_copy", delivery_allowed=False)
             inv_res = call_mcp_tool(sandbox, "cad_inventory_dxf", {"dxf_path": str(cad_dxf_path)})
             if not inv_res["isError"]:
                 payload["inventory"] = inv_res["structuredContent"]
@@ -1900,7 +2048,7 @@ def create_mcp_http_app(
                     "supersede_stale_acceptance": True,
                 },
             )
-            if "structuredContent" in score_res and score_res["structuredContent"].get("status") == "scored":
+            if "unified_acceptance" in score_res.get("structuredContent", {}):
                 sc = score_res["structuredContent"]
                 payload["rubric_score"] = sc
                 payload["unified_acceptance"] = sc.get("unified_acceptance")
@@ -1963,7 +2111,7 @@ def create_mcp_http_app(
         out_dir.mkdir(parents=True, exist_ok=True)
         # Verify and convert the same bytes even if an in-place rollback happens during export.
         try:
-            with tempfile.TemporaryDirectory(prefix="dwg-source-", dir=exp_dir) as temp:
+            with tempfile.TemporaryDirectory(prefix="d-", dir=exp_dir) as temp:
                 source_copy = Path(temp) / "source.dxf"
                 shutil.copyfile(src_dxf, source_copy)
                 source_sha = sha256_file(source_copy)
@@ -1975,21 +2123,26 @@ def create_mcp_http_app(
                 if count is None and (needs_gear_review(src_dxf.stem) or needs_gear_review(req.output_filename or "")):
                     count = 1
                 conv = convert_dxf_to_dwg_verified(
-                    source_copy, out_dir, output_stem="exported_cad", work_dir=Path(temp) / "work",
+                    source_copy, out_dir, output_stem="exported_cad", work_dir=Path(temp),
                     preserve_default_color=True,
                     **({"expected_gear_sections": count} if count else {}),
                 )
         except HTTPException:
             shutil.rmtree(exp_dir, ignore_errors=True)
             raise
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             shutil.rmtree(exp_dir, ignore_errors=True)
-            raise HTTPException(status_code=422, detail=f"无法读取或转换 DXF：{exc}") from exc
+            raise HTTPException(status_code=422, detail="无法读取或转换 DXF，请核对源文件。") from exc
+        produced_dwg = out_dir / "exported_cad.dwg"
+        if conv.get("status") == "succeeded":
+            if conv.get("roundtrip_verified") is not True:
+                conv = {**conv, "status": "failed", "error_code": "verification-failed"}
+            elif not _dwg_job_artifact(conv, produced_dwg):
+                conv = {**conv, "status": "failed", "error_code": "output-invalid"}
         if conv.get("status") != "succeeded":
             shutil.rmtree(exp_dir, ignore_errors=True)
             return _dwg_conversion_error(conv)
 
-        produced_dwg = Path(str(conv["dwg_path"])).resolve()
         raw_desired = (req.output_filename or src_dxf.stem).strip()
         if raw_desired.lower().endswith(".converted"):
             raw_desired = raw_desired[: -len(".converted")]
@@ -2007,15 +2160,18 @@ def create_mcp_http_app(
             "status": "exported",
             "task_id": exp_task_id,
             "domain": "dwg_export",
+            "artifact_role": "working_copy",
+            "delivery_allowed": False,
             "source_sha256": source_sha,
-            "checked_native_dimensions": conv.get("checked_native_dimensions"),
-            "dwg_version": conv.get("dwg_version"),
-            "conversion_driver": conv.get("driver_id"),
+            "checked_native_dimensions": (conv["checked_native_dimensions"]
+                                          if type(conv.get("checked_native_dimensions")) is int else None),
+            **_dwg_public_result(conv),
             **({"gear_contours": conv["gear_contours"]} if conv.get("gear_contours") else {}),
             "artifacts": [
                 {
                     "name": final_dwg.name,
                     "path": str(final_dwg),
+                    "artifact_role": "working_copy",
                     "size": final_dwg.stat().st_size,
                     "sha256": sha256_file(final_dwg),
                 }
@@ -2084,6 +2240,8 @@ def create_mcp_http_app(
             headers={
                 "Content-Disposition": f'attachment; filename="{quote(clean_dxf_name)}"',
                 "X-CAD-SHA256": actual_sha,
+                "X-CAD-Artifact-Role": "working_copy",
+                "X-CAD-Delivery-Allowed": "false",
             },
         )
 
@@ -4909,7 +5067,7 @@ def create_mcp_http_app(
         return _attach_download_urls(meta)
 
     @app.get("/api/v1/tasks/{task_id}/artifacts/{filename}")
-    def download_artifact(task_id: str, filename: str) -> FileResponse:
+    def download_artifact(task_id: str, filename: str) -> Response:
         try:
             if task_id.casefold().startswith(CATPART_REVIEW_TASK_PREFIX + "-"):
                 # A failed or incomplete review must never expose a staging file by name.
@@ -4930,6 +5088,21 @@ def create_mcp_http_app(
                 artifact_path = Path(bundle["path"])
             else:
                 artifact_path = sandbox.resolve_task_artifact(task_id, filename)
+                if artifact_path.suffix.lower() in {".dwg", ".pdf"}:
+                    # Send exactly the bytes checked against the approved digest, even if
+                    # another process changes the path before the response is consumed.
+                    with artifact_path.open("rb") as source:
+                        data = source.read(32 * 1024 * 1024 + 1)
+                    if len(data) > 32 * 1024 * 1024:
+                        raise HTTPException(status_code=413, detail="Artifact exceeds the download limit.")
+                    digest = hashlib.sha256(data).hexdigest()
+                    role = sandbox.check_published_product(task_id, artifact_path, digest=digest)
+                    return Response(content=data, media_type=_MEDIA_TYPES.get(artifact_path.suffix.lower()), headers={
+                        "Content-Disposition": f"attachment; filename*=utf-8''{quote(artifact_path.name)}",
+                        "X-CAD-Artifact-Role": role,
+                        "X-CAD-Delivery-Allowed": "true" if role == "delivery" else "false",
+                        "X-CAD-SHA256": digest,
+                    })
         except MCPSandboxError as exc:
             raise HTTPException(status_code=_sandbox_http_status(exc, missing_status=404), detail=str(exc)) from exc
         media_type = _MEDIA_TYPES.get(artifact_path.suffix.lower(), "application/octet-stream")

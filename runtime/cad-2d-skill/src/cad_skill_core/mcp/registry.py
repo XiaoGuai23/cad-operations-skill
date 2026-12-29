@@ -84,7 +84,7 @@ from cad_skill_core.revision.nl_revise import execute_nl_region_revision
 from cad_skill_core.revision.operations import operation_catalog
 from cad_skill_core.revision.preview import preview_file
 from cad_skill_core.revision.workflow import apply_revision, inventory_drawing
-from cad_skill_core.schema.io import load_spec, save_spec
+from cad_skill_core.schema.io import save_spec
 from cad_skill_core.schema.models import DrawingSpec
 from cad_skill_core.standards.preference_memory import (
     default_preference_memory_path,
@@ -111,6 +111,7 @@ from .sandbox import (
     MCPResourceNotFoundError,
     MCPSandboxError,
     MCPWorkspaceSandbox,
+    approved_delivery,
     default_runtime_root,
     resolve_safe_child_path,
     validate_safe_single_name,
@@ -1391,12 +1392,16 @@ def _handle_compile_spec(
         confirmed_parameters=args.confirmed_parameters,
         output_path=spec_out,
     )
-    has_blocking = bool(spec.validation.missing or spec.validation.conflicts)
+    from cad_skill_core.inspection.workflow import preflight
+    gate = preflight(spec)
+    has_blocking = not gate["draft_allowed"]
     status = "incomplete" if has_blocking else "compiled"
     val_dump = spec.validation.model_dump(mode="json")
     meta = {
         "domain": "compile_spec",
         "status": status,
+        "preflight": gate,
+        "delivery_allowed": False,
         "readiness": spec.validation.readiness,
         "preflight_message_zh": spec.validation.preflight_message_zh,
         "preflight_message_en": spec.validation.preflight_message_en,
@@ -1425,12 +1430,18 @@ def _handle_validate_spec(
         raise ValueError("provide exactly one of spec or spec_path")
     if args.spec is not None:
         validated = DrawingSpec.model_validate(args.spec)
+        from .spec_source import inline_preflight
+        gate = inline_preflight(validated)
     else:
         assert args.spec_path is not None
-        validated = load_spec(sandbox.resolve_readable_file(args.spec_path))
+        from .spec_source import prepare_spec_path
+        validated, gate = prepare_spec_path(sandbox, args.spec_path)
     return (
         {
-            "status": "valid",
+            "status": "valid" if gate["draft_allowed"] else "blocked_by_spec_validation",
+            "readiness": gate["readiness"],
+            "preflight": gate,
+            "delivery_allowed": False,
             "project": validated.project.model_dump(mode="json"),
             "views": validated.requirements.views,
             "entity_count": len(validated.geometry.entities),
@@ -1438,7 +1449,7 @@ def _handle_validate_spec(
             "validation": validated.validation.model_dump(mode="json"),
         },
         None,
-        False,
+        not gate["draft_allowed"],
     )
 
 
@@ -1542,6 +1553,8 @@ def _handle_generate_mechanical_2d(
     (task_dir / "work").mkdir()
 
     active_spec_obj: DrawingSpec
+    gate = None
+    job_spec = task_dir / "work" / "drawing-spec.json"
     if args.markdown_brief is not None:
         brief_path = task_dir / "input" / "project.md"
         brief_path.write_text(args.markdown_brief, encoding="utf-8")
@@ -1553,77 +1566,36 @@ def _handle_generate_mechanical_2d(
             preference_memory_path=default_preference_memory_path(sandbox.workspace_root),
             supplemental_text=args.supplemental_brief,
             confirmed_parameters=args.confirmed_parameters,
-            output_path=task_dir / "work" / "drawing-spec.json",
+            output_path=job_spec,
         )
-        if compiled.validation.missing or compiled.validation.conflicts:
-            payload = {
-                "task_id": task_id,
-                "domain": "mechanical_2d",
-                "status": "blocked_by_spec_validation",
-                "drawing_readiness": compiled.validation.readiness,
-                "preflight_message_zh": compiled.validation.preflight_message_zh,
-                "validation": compiled.validation.model_dump(mode="json"),
-                "artifacts": [],
-            }
-            sandbox.write_task_metadata(task_id, payload)
-            return payload, None, True
-        if args.require_fit_ready and compiled.validation.readiness == "schematic_only":
-            val_d = compiled.validation.model_dump(mode="json")
-            payload = {
-                "task_id": task_id,
-                "domain": "mechanical_2d",
-                "status": "needs_mating_confirmation",
-                "drawing_readiness": compiled.validation.readiness,
-                "preflight_message_zh": compiled.validation.preflight_message_zh,
-                "preflight_message_en": compiled.validation.preflight_message_en,
-                "unconfirmed_mating_params": list(compiled.validation.unconfirmed_mating_params),
-                "parameter_provenance": val_d["parameter_provenance"],
-                "validation": val_d,
-                "artifacts": [],
-            }
-            sandbox.write_task_metadata(task_id, payload)
-            return payload, None, False
         active_spec_obj = compiled
     elif args.spec is not None:
-        validated = DrawingSpec.model_validate(args.spec)
-        save_spec(validated, task_dir / "work" / "drawing-spec.json")
-        active_spec_obj = validated
+        active_spec_obj = DrawingSpec.model_validate(args.spec)
+        save_spec(active_spec_obj, job_spec)
     else:
         assert args.spec_path is not None
-        src_file = sandbox.resolve_readable_file(args.spec_path)
-        validated = load_spec(src_file)
-        save_spec(validated, task_dir / "work" / "drawing-spec.json")
-        active_spec_obj = validated
+        from .spec_source import prepare_spec_path
+        job_spec = task_dir / "input" / "drawing-spec.json"
+        active_spec_obj, gate = prepare_spec_path(sandbox, args.spec_path, destination=job_spec.parent)
 
-    if args.markdown_brief is None:
-        if active_spec_obj.validation.missing or active_spec_obj.validation.conflicts:
-            payload = {
-                "task_id": task_id,
-                "domain": "mechanical_2d",
-                "status": "blocked_by_spec_validation",
-                "drawing_readiness": active_spec_obj.validation.readiness,
-                "preflight_message_zh": active_spec_obj.validation.preflight_message_zh,
-                "validation": active_spec_obj.validation.model_dump(mode="json"),
-                "artifacts": [],
-            }
-            sandbox.write_task_metadata(task_id, payload)
-            return payload, None, True
-        if args.require_fit_ready and active_spec_obj.validation.readiness == "schematic_only":
-            val_d = active_spec_obj.validation.model_dump(mode="json")
-            payload = {
-                "task_id": task_id,
-                "domain": "mechanical_2d",
-                "status": "needs_mating_confirmation",
-                "drawing_readiness": active_spec_obj.validation.readiness,
-                "preflight_message_zh": active_spec_obj.validation.preflight_message_zh,
-                "preflight_message_en": active_spec_obj.validation.preflight_message_en,
-                "unconfirmed_mating_params": list(active_spec_obj.validation.unconfirmed_mating_params),
-                "parameter_provenance": val_d["parameter_provenance"],
-                "validation": val_d,
-                "artifacts": [],
-            }
-            sandbox.write_task_metadata(task_id, payload)
-            return payload, None, False
+    if gate is None:
+        from .spec_source import inline_preflight
+        gate = inline_preflight(active_spec_obj)
+    if not gate["draft_allowed"] or (args.require_fit_ready and not gate["delivery_allowed"]):
+        validation = active_spec_obj.validation.model_dump(mode="json")
+        blocked = not gate["draft_allowed"]
+        payload = {
+            "task_id": task_id, "domain": "mechanical_2d",
+            "status": "blocked_by_spec_validation" if blocked else "needs_mating_confirmation",
+            "drawing_readiness": gate["readiness"],
+            "preflight": gate, "validation": validation, "artifacts": [],
+            "artifact_role": "diagnostic", "delivery_allowed": False,
+            **{name: validation[name] for name in (
+                "preflight_message_zh", "preflight_message_en", "unconfirmed_mating_params", "parameter_provenance",
+            )},
+        }
+        sandbox.write_task_metadata(task_id, payload)
+        return payload, None, blocked
 
     ent_pack_p = (
         sandbox.resolve_readable_file(args.enterprise_pack_path)
@@ -1652,20 +1624,21 @@ def _handle_generate_mechanical_2d(
         }
         for p in sorted(result.outputs, key=lambda item: item.name)
     ]
-    dxf_out = task_dir / "output" / "drawing.dxf"
+    dxf_out = next((p for p in result.outputs if p.suffix.lower() == ".dxf"), None)
     rubric_dict = (
         score_dxf_drawing(dxf_out, audit_json_path=result.audit_path).to_dict()
-        if dxf_out.is_file()
+        if dxf_out is not None and dxf_out.is_file()
         else None
     )
     acceptance_dict = (
         run_unified_acceptance(
             dxf_out,
             tier="light",
+            drawing_spec_path=job_spec,
             supersede_stale_acceptance=True,
             output_report_path=task_dir / "output" / "acceptance-report.json",
         )
-        if dxf_out.is_file()
+        if dxf_out is not None and dxf_out.is_file()
         else None
     )
     if acceptance_dict is not None:
@@ -1687,6 +1660,11 @@ def _handle_generate_mechanical_2d(
         "task_id": task_id,
         "domain": "mechanical_2d",
         "status": "failed" if native_failed else result.status,
+        "artifact_role": getattr(result, "artifact_role", "working_copy" if result.status != "failed" else "diagnostic"),
+        "delivery_allowed": False,
+        "preflight": gate,
+        "workflow": audit.get("workflow"),
+        "review_status": (acceptance_dict or {}).get("status", "not-run"),
         "drawing_readiness": active_spec_obj.validation.readiness,
         "preflight_message_zh": active_spec_obj.validation.preflight_message_zh,
         "unconfirmed_mating_params": list(active_spec_obj.validation.unconfirmed_mating_params),
@@ -2403,7 +2381,7 @@ def _acceptance_artifacts(report: dict[str, Any], out: Path, *diagnostics: Path 
     """Publish only files created in this task. Never expose external inputs or scratch readbacks."""
     files: list[Path | str | None] = [out, out.with_suffix(".md"), *diagnostics]
     delivery = report["checks_by_id"]["formal_dwg_pdf_delivery"]["evidence"]
-    bound = delivery.get("bound_files") or {}
+    bound = (delivery.get("bound_files") or {}) if approved_delivery(report) else {}
     for raw, ext in (
         (delivery.get("evidence_path"), ".json"),
         ((bound.get("delivered_dwg") or {}).get("path"), ".dwg"),
@@ -2414,7 +2392,11 @@ def _acceptance_artifacts(report: dict[str, Any], out: Path, *diagnostics: Path 
         path = Path(raw)
         if not path.is_symlink() and path.suffix.lower() == ext and path.resolve().parent == out.parent.resolve():
             files.append(path)
-    return _collect_file_artifacts(files)
+    artifacts = _collect_file_artifacts(files)
+    for artifact in artifacts:
+        if Path(artifact["name"]).suffix.lower() in {".pdf", ".dwg"}:
+            artifact["artifact_role"] = "delivery"
+    return artifacts
 
 
 def _delivery_override(args: ScoreDrawingArgs | RunAcceptanceArgs) -> bool | None:
@@ -2442,15 +2424,23 @@ def _handle_score_drawing(
     quality_p = _quality_rules_path(sandbox, args.quality_rules_path)
     dxf_file, revision_meta = _acceptance_source(sandbox, args)
     audit_candidate = dxf_file.parent / "audit.json"
-    report = score_dxf_drawing(
-        dxf_file,
-        audit_json_path=(audit_candidate if audit_candidate.is_file() else None),
-        custom_rubric=args.custom_rubric,
-    )
+    audit_path = audit_candidate if audit_candidate.is_file() else None
+    if args.include_unified_acceptance and args.acceptance_tier == "light":
+        from cad_skill_core.dxf_safety import read_dxf_readonly_cached
+        from cad_skill_core.inspection.rubric_scorer import _score_dxf
+
+        report = _score_dxf(
+            dxf_file, draft_document=read_dxf_readonly_cached(dxf_file),
+            audit_json_path=audit_path, custom_rubric=args.custom_rubric,
+        )
+    else:
+        report = score_dxf_drawing(dxf_file, audit_json_path=audit_path, custom_rubric=args.custom_rubric)
     native_failed = not report.native_editability["passed"]
     payload: dict[str, Any] = {
         "status": "failed" if native_failed else "scored",
         "dxf_path": str(dxf_file),
+        "artifact_role": "diagnostic",
+        "delivery_allowed": False,
         **report.to_dict(),
     }
     is_err = native_failed
@@ -2503,7 +2493,9 @@ def _handle_score_drawing(
             output_report_path=out_rep_p,
         )
         payload["unified_acceptance"] = acc_rep
-        is_err = native_failed or acc_rep["status"] == "failed"
+        payload["delivery_allowed"] = approved_delivery(acc_rep)
+        is_err = (native_failed or acc_rep["status"] == "failed"
+                  or (args.acceptance_tier == "delivery" and not payload["delivery_allowed"]))
         task_id = payload.get("acceptance_task_id") or args.task_id
         if not sandbox.read_only and task_id and out_rep_p is not None and out_rep_p.is_file():
             published = _acceptance_artifacts(acc_rep, out_rep_p)
@@ -2512,7 +2504,10 @@ def _handle_score_drawing(
             meta = sandbox.read_task_metadata(task_id) if has_meta else {"domain": "acceptance"}
             meta["unified_acceptance"] = acc_rep
             refreshed = {a["name"] for a in published}
-            meta["artifacts"] = [a for a in meta.get("artifacts", []) if a.get("name") not in refreshed] + published
+            meta["artifacts"] = [
+                a for a in meta.get("artifacts", [])
+                if a.get("name") not in refreshed and a.get("artifact_role") != "delivery"
+            ] + published
             sandbox.write_task_metadata(task_id, meta)
     return payload, None, is_err
 
@@ -3549,7 +3544,7 @@ def _handle_run_acceptance(
     if args.merkle_manifest and merkle_file.is_file():
         payload["merkle_manifest_path"] = str(merkle_file)
     sandbox.write_task_metadata(acc_id, payload)
-    return payload, None, report.get("status") == "failed"
+    return payload, None, report.get("status") == "failed" or (args.tier == "delivery" and not approved_delivery(report))
 
 
 CATPART_REVIEW_TASK_PREFIX = "catfills"

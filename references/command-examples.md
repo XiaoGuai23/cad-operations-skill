@@ -1,8 +1,30 @@
 # Local command examples (CWD-independent `cad-skill` CLI)
 
-All commands below work from **any working directory** once `cad-2d-skill` (`2.17.3`) is installed (via `pip install` wheel or editable install).
+## Choose the 2.17.6 launcher
 
-Keep source files read-only and use separate working and output directories. Use code for drafting, projection, revisions, annotations, previews and delivery. For DWG input or export, use LibreDWG by default. If a required converter is missing, request DXF input or deliver the available DXF and report the unverified DWG step.
+On Windows, open PowerShell in the installation directory you intend to use. Both commands below produce the same bundle report without starting desktop CAD.
+
+```powershell
+.\cad-skill.exe --doctor --json
+.\cad-skill.exe --bundle-info
+```
+
+Check `bundle_id` (`CAD-Skill-2.17.6-Win64`), `active`, `runtime`, `python`, `python_isolated` and `launcher_integrity`. Review `registration`, `guide_differences`, `bindings` and `path_resolution` if a client opens another version. The PATH check is static and cannot see shell aliases or functions. Resolve any mismatch before continuing.
+
+Run the CAD commands in **CAD Skill Shell** from the Start menu or open `CAD Shell.exe` in that same directory. Change into your project directory for relative paths. The launchers use private Python and a process-local PATH. In a regular terminal, use the verified absolute paths to `cad-skill.exe`, `cad-cn.exe` and `python-cad.exe`. For a separate wheel or editable install, use the matching project environment. Bundle flags and bundled engines apply to the Windows package.
+
+## Convert a working copy
+
+Keep source files read-only. Use separate working and output directories. Use code for drafting, projection, revisions, annotations, previews and delivery.
+
+```text
+cad-skill convert "plate.dxf" --output-dir "output/work" --output-stem "plate" --json
+cad-skill convert "incoming.dwg" --output-dir "output/import" --output-stem "incoming" --json
+```
+
+The offline bundle prefers LibreDWG (`dxf2dwg` or `dwg2dxf`), can retry with `dwgwrite` or `dwgread` from the same family, and includes ACadSharp as an independent fallback. It never searches external PATH for replacement tools or starts desktop CAD. Check `conversion.offline_engines` in the bundle report. If no route can complete the requested step, keep the source and report the missing evidence.
+
+Read `output_path` because collisions produce numbered files. Check `engine_attempts`, `engine_id` and `readback_engine_id`. A successful DWG export requires `roundtrip_verified=true`. Single-pass DWG import reports `false`. Converted files have `artifact_role="working_copy"` and `delivery_allowed=false`. Use [delivery acceptance](unified-acceptance-and-delivery.md) on the reviewed drawing before release.
 
 ## Default delivery checks
 
@@ -115,10 +137,15 @@ For a projected sheet with previews, use the code-based projection path. Check t
 cad-skill project-3d part.step --views front top left --section half --out output/projected --json
 ```
 
-Install the optional backend in the environment that provides `cad-skill`. From a repository checkout:
+For a source checkout only, install the optional backend inside a dedicated project virtual environment. Run the following command from the checkout with that environment active. Leave the bundle’s private Python and other projects untouched.
 
 ```sh
 python -m pip install '.[step-hlr]'
+```
+
+With the backend available, use the matching launcher.
+
+```text
 cad-skill boolean-step base.step tool.step --op cut --out review/part.step --json
 cad-skill project-step review/part.step --out review/views.dxf --chord-tolerance 0.05 --json
 ```
@@ -141,7 +168,7 @@ cad-skill acceptance output/drawing.dxf --tier light --json
 cad-skill acceptance output/drawing.dxf --tier delivery --driver opensource --delivery-dir output/products --out output/acceptance.json --json
 ```
 
-Start the MCP Server (`stdio`) or Web Auto-Drafting Studio (`http://127.0.0.1:8765/studio`):
+For [MCP setup](mcp-server-guide.md), merge only the required entry from `mcp-example.json` and verify its absolute launcher and workspace paths. The installer can update an existing recognized user-level command. It does not enable new services. Start either the MCP server (`stdio`) or Web Auto-Drafting Studio (`http://127.0.0.1:8765/studio`) from the project directory.
 
 ```powershell
 cad-skill mcp-stdio --workspace output/mcp_workspace
@@ -150,8 +177,8 @@ cad-skill mcp-http --host 127.0.0.1 --port 8765 --workspace output/mcp_workspace
 
 ### Optional diagnostics and legacy interfaces
 
-Use `cad-skill setup-dwg --check-only --json` to check converter readiness separately. The installation command `cad-skill setup-dwg --json` downloads and configures LibreDWG. Neither is a required drafting step.
+Use `cad-skill setup-dwg --check-only --json` to check converter readiness. Repair a damaged offline bundle by rerunning the verified installer. For a standalone Python installation, `cad-skill setup-dwg --json` downloads and configures LibreDWG. Neither command is required for DXF drafting.
 
 Only when the user requests desktop CAD verification, follow the [finished-copy checks](review-and-environment.md#用户要求桌面-cad-验收时). For explicit environment diagnostics, `cad-skill drivers --json` probes AutoCAD (2021–2026), ZWCAD, GstarCAD, CAXA and ODA. Correct defects in code and regenerate the files before repeating the checks.
 
-Legacy installations may use `$env:AUTOCAD_EXE` or run the Python module `solidworks_mcp.server` from `$env:SOLIDWORKS_MCP_HOME`. These are compatibility references only. Do not attach to an active session or use it to generate deliverables.
+Legacy installations may use `$env:AUTOCAD_EXE` or run the Python module `solidworks_mcp.server` from `$env:SOLIDWORKS_MCP_HOME`. Keep these separate from the bundle. Do not attach to an active CAD session for ordinary drafting. For a requested native SLDPRT, follow the [SOLIDWORKS feature-tree workflow](solidworks-mcp.md).

@@ -163,8 +163,10 @@ def _main() -> None:
     home = writer.parent
     expected = _content(home, src.name)
     _expect(expected, header, styles)
+    if not supported(writer):
+        raise ValueError("LibreDWG components changed before ByLayer correction")
     _write(home, header, styles)
-    if candidate.is_symlink() or _content(home, candidate.name) != expected:
+    if not supported(writer) or candidate.is_symlink() or _content(home, candidate.name) != expected:
         raise ValueError("DWG content changed beyond the requested ByLayer fields")
     candidate.rename(dst)
 

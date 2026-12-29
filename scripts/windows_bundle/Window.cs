@@ -328,9 +328,9 @@ internal sealed class InstallerWindow : Form
         string heading = (busy ? "正在" : "") + Verb + " CAD Skill";
         WriteLine(g, heading, 29, true, Ink, X, 29, ContentWidth, 47);
         WriteLine(g, busy ? "安装程序正在处理本机文件，请保持窗口打开。" :
-            "内置 Python 运行环境，无需预先安装。", 14, false, Quiet, X, 78, ContentWidth, 26);
-        Feature(g, 0, 130, "10 个技能", "覆盖机械、桥梁道路、暖通、电气和给排水");
-        Feature(g, 1, 197, "离线 DWG 转绘", "在本机转换 DWG 和 DXF，无需安装桌面 CAD");
+                "使用独立 Python，不修改系统 PATH 或桌面 CAD。", 14, false, Quiet, X, 78, ContentWidth, 26);
+        Feature(g, 0, 130, "10 个技能与启动入口", "修复已识别的旧快捷方式和 MCP 命令，保留备份");
+        Feature(g, 1, 197, "双引擎离线转绘", "LibreDWG 与 ACadSharp 可自动切换，并回读核对");
         Feature(g, 2, 264, "SOLIDWORKS 工作树", "编辑草图和特征，可连接已打开的 SOLIDWORKS");
         using (var line = new Pen(Color.FromArgb(225, 231, 240)))
             g.DrawLine(line, X, 333, X + ContentWidth, 333);
@@ -439,7 +439,7 @@ internal sealed class InstallerWindow : Form
         }
         else
         {
-            Type(g, "打开 CAD Studio，选择 SOLIDWORKS 工作树。", Chinese, 14, false, Quiet,
+            Type(g, "开始菜单可打开 CAD Skill Shell 或 CAD Studio。", Chinese, 14, false, Quiet,
                 new RectangleF(X, top+162, ContentWidth, 29), StringAlignment.Center);
         }
     }

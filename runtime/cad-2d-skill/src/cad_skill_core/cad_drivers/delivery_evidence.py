@@ -1,6 +1,6 @@
 """Formal DWG/PDF delivery evidence chain (`cad-delivery-evidence/v1`).
 
-The default open-source path uses LibreDWG readback and two independent PDF
+The default open-source path uses verified offline readback and two independent PDF
 renderers. File evidence does not establish interactive desktop behavior.
 An explicit native acceptance driver performs the following checks on copies
 and binds the results to the exact SHA-256 digests of the artifacts.
@@ -35,6 +35,7 @@ import os
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import re
 import shutil
+import subprocess
 import tempfile
 from threading import Lock
 import time
@@ -67,11 +68,35 @@ from .native_ops import (
     _validate_dwg_header,
     _validate_dxf_file,
 )
+from .offline_engines import ALTERNATE, PRIMARY, SHARP
 from .registry import select_preferred_installation
 from .roundtrip import EDIT_GEOMETRY_SCHEMA, _edit_geometry_check, _layer_state_check, verify_dxf_structural_equivalence
 from .vendors import build_console_command
 
 DELIVERY_EVIDENCE_SCHEMA = "cad-delivery-evidence/v1"
+OFFLINE_ENGINE_DRIVERS = {PRIMARY: PRIMARY, ALTERNATE: PRIMARY, SHARP: SHARP}
+
+
+def _matched_offline_engines(driver: dict, reopened: dict) -> bool:
+    """The command that wrote the file and the one that read it may differ."""
+    keys = ("engine_id", "readback_driver_id", "readback_engine_id")
+    if (driver.get("version") != "1.2" and not any(k in driver or k in reopened for k in keys)
+            and driver.get("driver_id") != "acadsharp"):
+        return True  # Older receipts did not record the individual CLIs.
+    writer, reader = driver.get("engine_id"), driver.get("readback_engine_id")
+    return (
+        isinstance(writer, str) and writer in OFFLINE_ENGINE_DRIVERS
+        and isinstance(reader, str) and reader in OFFLINE_ENGINE_DRIVERS
+        and driver.get("requested") == "opensource"
+        and driver.get("driver_id") == OFFLINE_ENGINE_DRIVERS[writer]
+        and driver.get("readback_driver_id") == OFFLINE_ENGINE_DRIVERS[reader]
+        and driver.get("fallback_used") is (writer != PRIMARY or reader != PRIMARY)
+        and all(reopened.get(key) == driver[key] for key in keys)
+        and (reopened.get("conversion_reused") is not True or writer == reader == "libredwg")
+        and ("dimdec_evidence_sha256" not in reopened or OFFLINE_ENGINE_DRIVERS[reader] == "libredwg")
+    )
+
+
 REOPEN_AUDIT_SENTINEL = "CAD_SKILL_DWG_REOPEN_VERIFIED"
 EDITABILITY_PROBE_SENTINEL = "CAD_SKILL_EDITABILITY_VERIFIED"
 PLOT_CONVERT_SENTINEL = "CAD_SKILL_DWG_PLOT_VERIFIED"
@@ -84,8 +109,9 @@ ALL_FORMAL_DELIVERY_CHECKS: tuple[str, ...] = (
     "pdf_independent_replot_compare",
 )
 
-_AUDIT_NONZERO_ERRORS_RE = re.compile(
-    r"total\s+errors\s+found\s+([1-9]\d*)",
+_AUDIT_ERRORS_RE = re.compile(
+    r"(?:total\s+errors\s+found|(?:共)?(?:找到|发现)的错误总数|错误总数)\s*[:：=]?\s*(\d{1,12})"
+    r"|(?:共)?(?:找到|发现)\s*(\d{1,12})\s*(?:个|处)?错误",
     re.IGNORECASE,
 )
 
@@ -2582,15 +2608,18 @@ def _run_console_script(
     env = _minimal_driver_env(stage_dir, installation)
     base_exec = _get_base_exec()
 
-    with _hold_installation_binaries(installation):
-        outcome = base_exec._run_process(
-            argv,
-            cwd=stage_dir,
-            env=env,
-            timeout_seconds=timeout_seconds,
-            stdout_path=stdout_path,
-            stderr_path=stderr_path,
-        )
+    try:
+        with _hold_installation_binaries(installation):
+            outcome = base_exec._run_process(
+                argv,
+                cwd=stage_dir,
+                env=env,
+                timeout_seconds=timeout_seconds,
+                stdout_path=stdout_path,
+                stderr_path=stderr_path,
+            )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        return False, f"CAD console process failed ({type(exc).__name__})", stdout_path, stderr_path
 
     if outcome.timed_out:
         return False, f"{installation.product_name} timed out after {timeout_seconds}s", stdout_path, stderr_path
@@ -2603,21 +2632,68 @@ def _run_console_script(
         )
     try:
         base_exec._validate_process_logs(stdout_path, stderr_path, required_sentinel=required_sentinel)
+        combined = "\n".join(base_exec._decoded_log(p) for p in (stdout_path, stderr_path))
     except Exception as exc:
         return False, str(exc), stdout_path, stderr_path
 
-    combined = "\n".join(
-        p.read_text(encoding="utf-8", errors="replace") for p in (stdout_path, stderr_path) if p.is_file()
-    )
-    audit_bad = _AUDIT_NONZERO_ERRORS_RE.search(combined)
-    if audit_bad is not None:
+    errors = [int(first or second) for first, second in _AUDIT_ERRORS_RE.findall(combined)]
+    if "_.AUDIT" in script_text and not errors:
+        return False, "CAD AUDIT result was not available in the console log", stdout_path, stderr_path
+    if any(errors):
         return (
             False,
-            f"native CAD AUDIT reported {audit_bad.group(1)} error(s) during verification",
+            f"native CAD AUDIT reported {max(errors)} error(s) during verification",
             stdout_path,
             stderr_path,
         )
     return True, "ok", stdout_path, stderr_path
+
+
+_NATIVE_DXFOUT = (
+    "_.AUDIT\n_Yes\n"
+    "_.DXFOUT\nreadback.dxf\n_Version\n2018\n16\n"
+    f'(princ "\\n{_DXFOUT_SENTINEL}\\n")\n'
+    "_.QUIT\n_No\n"
+)
+
+
+def readback_via_selected_console(
+    source: Path, output: Path, driver: dict[str, Any], *, timeout_seconds: float = 120.0,
+) -> dict[str, Any]:
+    """Reopen a fresh copy with the exact trusted console selected in this live run."""
+    requested = driver.get("driver_id")
+    if requested not in ("autocad", "zwcad", "gstarcad") or driver.get("status") != "executed":
+        raise ValueError("A verified live native driver is required for DWG readback")
+    # Re-probe the vendor. Never execute an executable path read from a receipt.
+    installation, _, _ = select_preferred_installation(
+        driver_preference=requested, require_3dsolid=False, allow_oda=False,
+    )
+    if (installation is None or not installation.trusted or installation.console_exe is None
+            or installation.driver_id != requested or str(installation.console_exe) != driver.get("console_exe")
+            or installation.version != driver.get("version") or installation.release_code != driver.get("release_code")):
+        return {"status": "unavailable", "driver_id": requested, "message_zh": "原生回读程序身份已变或无法核验。"}
+    _reject_reparse_components(source, "native_readback_source")
+    _reject_reparse_components(output, "native_readback_dir")
+    _validate_dwg_header(source)
+    original = sha256_file(source)
+    output.mkdir(parents=True, exist_ok=False)
+    staged = output / "saved.dwg"
+    shutil.copyfile(source, staged)
+    if sha256_file(staged) != original:
+        raise ValueError("DWG changed before the native readback")
+    ok, message, _, _ = _run_console_script(
+        installation, stage_dir=output, input_file=staged, script_text=_NATIVE_DXFOUT,
+        required_sentinel=_DXFOUT_SENTINEL, timeout_seconds=timeout_seconds,
+    )
+    if not ok:
+        return {"status": "failed", "driver_id": requested, "message_zh": message}
+    readback = output / "readback.dxf"
+    _reject_reparse_components(readback, "native_readback_output")
+    _validate_dxf_file(readback)
+    if sha256_file(source) != original or sha256_file(staged) != original:
+        raise ValueError("DWG changed during the native readback")
+    return {"status": "succeeded", "driver_id": requested, "dxf_path": str(readback),
+            "readback_dwg_sha256": original, "readback_dxf_sha256": sha256_file(readback)}
 
 
 def _plot_layouts_via_console(
@@ -2739,15 +2815,11 @@ def run_formal_delivery_verification(
         require_3dsolid=False,
         allow_oda=False,
     )
-    # Fallback to `auto` if `autocad` specifically wasn't found yet another trusted console CAD is installed
-    if installation is None and driver_preference == "autocad":
-        installation, _, _ = select_preferred_installation(
-            driver_preference="auto",
-            allowed_versions=tuple(allowed_versions) if allowed_versions is not None else None,
-            configured_path=configured_path,
-            require_3dsolid=False,
-            allow_oda=False,
-        )
+    if installation is not None and (
+        installation.driver_id not in ("autocad", "zwcad", "gstarcad")
+        or driver_preference not in ("auto", installation.driver_id)
+    ):
+        installation, skip_reason, err_code = None, "Requested trusted console does not match.", "untrusted"
 
     if installation is None or installation.console_exe is None:
         pending_checks = {
@@ -2763,6 +2835,7 @@ def run_formal_delivery_verification(
         pdf_p = Path(delivered_pdf).expanduser().resolve() if delivered_pdf else None
         report = {
             "schema": DELIVERY_EVIDENCE_SCHEMA,
+            "delivery_allowed": False, "artifact_role": "verification_copy",
             "status": "pending_confirmation",
             "source_dxf_sha256": src_dxf_sha,
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -3003,17 +3076,11 @@ def run_formal_delivery_verification(
         s_dxfout.mkdir()
         dxfout_in = s_dxfout / "saved.dwg"
         shutil.copyfile(pub_dwg, dxfout_in)
-        dxfout_scr = (
-            "_.AUDIT\n_Yes\n"
-            "_.DXFOUT\nreadback.dxf\n_Version\n2018\n16\n"
-            f'(princ "\\n{_DXFOUT_SENTINEL}\\n")\n'
-            "_.QUIT\n_No\n"
-        )
         ok_dxfout, msg_dxfout, _, _ = _run_console_script(
             installation,
             stage_dir=s_dxfout,
             input_file=dxfout_in,
-            script_text=dxfout_scr,
+            script_text=_NATIVE_DXFOUT,
             required_sentinel=_DXFOUT_SENTINEL,
             timeout_seconds=timeout_seconds,
         )
@@ -3022,16 +3089,21 @@ def run_formal_delivery_verification(
         edit_geometry_check = None
         rt_payload: dict[str, Any] = {}
         rt_summary = msg_dxfout
+        readback_digest = None
         if ok_dxfout:
             readback_dxf = s_dxfout / "readback.dxf"
             try:
+                _reject_reparse_components(readback_dxf, "native_delivery_readback")
                 _validate_dxf_file(readback_dxf)
+                readback_digest = sha256_file(readback_dxf)
                 rt_report = verify_dxf_structural_equivalence(
                     src_dxf,
                     readback_dxf,
                     bbox_tolerance_mm=bbox_tolerance_mm,
                     compare_edit_geometry=True,
                 )
+                if sha256_file(dxfout_in) != pub_dwg_sha_initial or sha256_file(readback_dxf) != readback_digest:
+                    raise ValueError("Native readback snapshot changed")
                 rt_payload = rt_report.to_dict()
                 layer_state_check = _layer_state_check(rt_report)
                 edit_geometry_check = _edit_geometry_check(rt_report)
@@ -3049,6 +3121,9 @@ def run_formal_delivery_verification(
             "id": "dxf_readback_equivalence",
             "status": "passed" if rt_ok else "failed",
             "summary": rt_summary,
+            "readback_dwg_sha256": pub_dwg_sha_initial,
+            "readback_dxf_sha256": readback_digest,
+            "readback_driver_id": installation.driver_id,
             "roundtrip_report": rt_payload,
             "layer_state_check": layer_state_check,
             "edit_geometry_check": edit_geometry_check,
@@ -3112,6 +3187,7 @@ def run_formal_delivery_verification(
         pub_pdf_digest = compute_pdf_stream_digest(pub_pdf)
         report = {
             "schema": DELIVERY_EVIDENCE_SCHEMA,
+            "delivery_allowed": False, "artifact_role": "verification_copy",
             "status": "passed" if all_passed else "failed",
             "source_dxf_sha256": final_dxf_sha,
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -3151,6 +3227,7 @@ def run_formal_delivery_verification(
             "checks": checks_out,
             "missing_evidence": missing_ev,
         }
+        _seal_delivery_evidence(report)
         ev_path = out_root / safe_ev_name
         atomic_write_text(ev_path, json.dumps(report, ensure_ascii=False, indent=2))
         report["evidence_path"] = str(ev_path)
@@ -3181,6 +3258,7 @@ def _failed_delivery_report(
     }
     report: dict[str, Any] = {
         "schema": DELIVERY_EVIDENCE_SCHEMA,
+        "delivery_allowed": False, "artifact_role": "verification_copy",
         "status": "failed",
         "source_dxf_sha256": src_dxf_sha,
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -3607,11 +3685,69 @@ def _passing_plot_records(
             and pages_match(ctb, check_layout=True) and ctb.get("passed") is True)
 
 
+def _local_record(data: dict, *, domain: str, create: bool) -> dict | None:
+    """Authenticate the complete record under a purpose separate from the drawing run."""
+    from cad_skill_core.inspection.workflow_records import _local_key
+
+    try:
+        key = _local_key(create)
+        if not key:
+            return None
+        body = json.dumps(data, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        signature = hmac.digest(key, (domain + "\0" + digest).encode("ascii"), hashlib.sha256).hex()
+        return {"schema": domain, "payload_sha256": digest, "stamp": signature}
+    except (OSError, ValueError, TypeError, RuntimeError, RecursionError):
+        return None
+
+
+def _record_status(data: dict, claim: Any, *, domain: str) -> str:
+    if claim is None:
+        return "missing"
+    if (not isinstance(claim, dict) or set(claim) != {"schema", "payload_sha256", "stamp"}
+            or claim["schema"] != domain or not all(
+                isinstance(claim[k], str) and re.fullmatch("[0-9a-f]{64}", claim[k])
+                for k in ("payload_sha256", "stamp"))):
+        return "invalid"
+    local = _local_record(data, domain=domain, create=False)
+    if not local:
+        return "unavailable"
+    if local["payload_sha256"] != claim["payload_sha256"]:
+        return "changed"
+    return "valid" if hmac.compare_digest(local["stamp"], claim["stamp"]) else "unavailable"
+
+
+_DELIVERY_DOMAIN = "cad-local-delivery/v1"
+
+
+def _receipt_body(data: dict) -> dict:
+    # The on-disk receipt has no self-reference. Its path is attached only to
+    # the in-memory response, never used to select a bound drawing or backend.
+    return {k: v for k, v in data.items() if k not in ("local_delivery_receipt", "evidence_path")}
+
+
+def _seal_delivery_evidence(data: dict) -> bool:
+    """Called only at a verified conversion or publication boundary, never on input JSON."""
+    data.pop("local_delivery_receipt", None)
+    if data.get("status") != "passed":
+        return False
+    proof = _local_record(_receipt_body(data), domain=_DELIVERY_DOMAIN, create=True)
+    if proof is None:
+        return False
+    data["local_delivery_receipt"] = proof
+    return True
+
+
+def _delivery_record_status(data: dict) -> str:
+    return _record_status(_receipt_body(data), data.get("local_delivery_receipt"), domain=_DELIVERY_DOMAIN)
+
+
 def verify_delivery_evidence_freshness(
     evidence_or_path: dict[str, Any] | Path | str,
     *,
     expected_dxf_sha256: str | None = None,
     allowed_roots: Sequence[Path | str] | None = None,
+    require_local_receipt: bool = True,
 ) -> dict[str, Any]:
     """Validate that a `delivery-evidence.json` record still matches current on-disk file SHA-256 digests."""
     ev_path: Path | None = None
@@ -3650,6 +3786,14 @@ def verify_delivery_evidence_freshness(
     status = payload.get("status")
     if status not in ("passed", "failed", "pending_confirmation"):
         mismatches.append("invalid_delivery_status")
+    if "delivery_allowed" in payload or "artifact_role" in payload:
+        role = payload.get("artifact_role")
+        approved = role == "formal_delivery"
+        if (role not in ("formal_delivery", "verification_copy", "preview")
+                or payload.get("delivery_allowed") is not approved
+                or approved and (status != "passed" or payload.get("origin") not in ("controlled_pipeline", "external")
+                                 or not isinstance(payload.get("delivery_requirements"), dict))):
+            mismatches.append("delivery:invalid_approval_scope")
     layouts = payload.get("plot_layouts")
     if ("plot_layouts" in payload or status == "passed") and (
         not isinstance(layouts, list) or not layouts
@@ -3676,8 +3820,20 @@ def verify_delivery_evidence_freshness(
         driver = payload.get("driver")
         if (not isinstance(driver, dict) or not driver.get("driver_id")
                 or driver.get("status") != ("ready" if opensource else "executed")
-                or (not opensource and (backend is not None or driver.get("requested") == "opensource"))):
+                or (not opensource and (backend is not None
+                                         or driver.get("driver_id") not in ("autocad", "zwcad", "gstarcad")
+                                         or driver.get("requested") not in ("auto", driver.get("driver_id"))))):
             mismatches.append("driver:invalid_verification_backend")
+        if not mismatches and not opensource:
+            proof = checks["dxf_readback_equivalence"]
+            dwg = bound.get("delivered_dwg")
+            if "readback_dxf_sha256" not in proof:
+                missing_proof.append("native_dxf_readback")
+            elif (not isinstance(dwg, dict) or proof.get("readback_dwg_sha256") != dwg.get("sha256")
+                    or checks["dwg_reopen_audit"].get("dwg_sha256") != dwg.get("sha256")
+                    or proof.get("readback_driver_id") != driver["driver_id"]
+                    or not re.fullmatch(r"[0-9a-f]{64}", str(proof["readback_dxf_sha256"]))):
+                mismatches.append("dxf_readback_equivalence:invalid_native_binding")
         if not mismatches:
             pdf = bound.get("delivered_pdf")
             if not isinstance(pdf, dict) or not _passing_plot_records(
@@ -3737,6 +3893,8 @@ def verify_delivery_evidence_freshness(
             # readback and only tested a newly added line. Keep valid file
             # bindings but require a new probe before accepting those claims.
             reopened = checks["dwg_reopen_audit"]
+            if not _matched_offline_engines(driver, reopened):
+                mismatches.append("dwg_reopen_audit:engine_mismatch")
             dwg = bound.get("delivered_dwg")
             if "writer_fields_remaining" not in reopened:
                 missing_proof.append("writer_fields_remaining")
@@ -3854,6 +4012,14 @@ def verify_delivery_evidence_freshness(
             if expected_dxf_sha256 is not None and actual_sha.lower() != expected_dxf_sha256.lower():
                 mismatches.append("source_dxf:target_mismatch")
 
+    # Keep precise diagnostics for incomplete legacy records. Missing proof
+    # never authorizes a release, including when all file hashes still agree.
+    if status == "passed" and not missing_proof:
+        receipt = _delivery_record_status(payload)
+        if receipt in ("changed", "invalid"):
+            mismatches.append("delivery:receipt_mismatch")
+        elif receipt != "valid" and (require_local_receipt or payload.get("delivery_allowed") is True):
+            missing_proof.append("local_delivery_receipt")
     if mismatches:
         return {
             "fresh": False,

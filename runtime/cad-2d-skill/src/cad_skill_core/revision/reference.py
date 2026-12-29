@@ -125,11 +125,14 @@ def _html_report(report):
             + rows + '</table>' + ''.join(figures))
 
 
-def compare_reference(current_path: Path, reference_path: Path, mapping_path: Path, output_dir: Path) -> dict:
+def compare_reference(current_path: Path, reference_path: Path, mapping_path: Path, output_dir: Path,
+                      *, expected_mapping_sha256: str | None = None) -> dict:
     """Publish paired views and actual numerical evidence without editing either DXF."""
     mapping_path = Path(mapping_path).expanduser().resolve(strict=True)
     raw = mapping_path.read_bytes()
     map_hash = hashlib.sha256(raw).hexdigest()
+    if expected_mapping_sha256 is not None and map_hash != expected_mapping_sha256:
+        raise RevisionError('reference mapping changed after review')
     def invalid_constant(value):
         raise RevisionError(f'non-finite JSON constant: {value}')
     mapping = json.loads(raw.decode('utf-8-sig'), object_pairs_hook=_pairs, parse_constant=invalid_constant)

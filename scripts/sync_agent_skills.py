@@ -65,7 +65,7 @@ def _read_runtime_version(repo_root: Path = REPO_ROOT) -> str:
                 for target in node.targets:
                     if isinstance(target, ast.Name) and target.id == "__version__" and isinstance(node.value, ast.Constant):
                         return str(node.value.value)
-    return "2.17.5"
+    return "2.17.6"
 
 
 def _win_long_path(p: Path, *, tree: bool = False) -> Path:
@@ -970,6 +970,16 @@ def _install_root(root: Path, copy_function: CopyFn, post_swap_validator: Callab
 
 
 
+def default_skill_roots(home: Path, configured: str = "") -> list[Path]:
+    """Use the same two effective host roots as the per-user Windows installer."""
+    codex = Path(configured) if configured.strip() else home / ".codex"
+    if not codex.is_absolute() or ".." in codex.parts or (os.name == "nt" and not re.fullmatch(r"[A-Za-z]:", codex.drive)):
+        raise ValueError("CODEX_HOME must be an absolute local directory")
+    roots = list(dict.fromkeys((home / ".agents" / "skills", codex / "skills")))
+    if len(roots) == 2 and (roots[0].is_relative_to(roots[1]) or roots[1].is_relative_to(roots[0])):
+        raise ValueError("Host skill roots cannot be nested")
+    return roots
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sync CAD skills in-repo and optionally into global agent roots.")
     parser.add_argument(
@@ -981,7 +991,7 @@ def main(argv: list[str] | None = None) -> int:
         "--global",
         dest="sync_global",
         action="store_true",
-        help="Also install cad-operations + all 9 companion skills into ~/.agents/skills and ~/.codex/skills.",
+        help="Install the ten skills into ~/.agents/skills and CODEX_HOME/skills (default ~/.codex/skills).",
     )
     parser.add_argument(
         "--dest",
@@ -994,10 +1004,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--report", "--dry-run", action="store_true",
                         help="Report installed/source versions, pending upgrades and preserved paths without writing to destinations.")
     args = parser.parse_args(argv)
-    home = Path.home()
-    target_roots = [home / ".agents" / "skills"]
-    if (home / ".codex").exists():
-        target_roots.append(home / ".codex" / "skills")
+    target_roots = []
+    if args.sync_global or (args.report and not args.dest_roots):
+        target_roots = default_skill_roots(Path.home(), os.environ.get("CODEX_HOME", ""))
     if args.report:
         roots = list(args.dest_roots or [])
         if args.sync_global or not roots:

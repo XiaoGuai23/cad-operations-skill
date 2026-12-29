@@ -1,6 +1,22 @@
 # CAD Operations Skill 更新记录
 
+## v2.17.6 · 安装入口、绘图验收和 DWG 容错
+
+[一键下载 Windows x64 整合包](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.6/CAD-Skill-2.17.6-Win64.exe) · [SHA256SUMS.txt](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.6/SHA256SUMS.txt) · [安装与诊断](scripts/windows_bundle/README.md)
+
+- 整合包以私有 Python 和统一启动器运行。增加 `--runtime-info`、`--doctor --json`、独立 Shell、已识别客户端命令的迁移与回滚。保留用户自定义设置、其他虚拟环境和系统 PATH。
+- [绘图与交付流程](references/drawing-workflow.md)把规约核验、绘图、评分、样图比较和正式验收连在一起。外部图纸保留来源。未完成、未确认和失败结果不能作为正式成果下载。
+- 增加图框越界、视图重叠、几何退化、尺寸碰撞、结构和投影复核。任务重跑保留已绑定的尺寸、结构和要求。加入[重建的减速器箱体回归样例](runtime/cad-2d-skill/tests/fixtures/reducer_housing/README.md)。
+- 离线转换优先使用 LibreDWG，故障时尝试同库备用命令和独立的 ACadSharp。逐次记录超时、崩溃、写入和回读结果。原生 CAD 回读单列证据，继续要求可信的本机程序。
+- 正式 DWG、PDF 经同一轮必要检查并核对文件摘要后发布。工作副本、独立转换与实际交付分开记录。跨设备请重新验收。
+- 修正三维投影副本与原任务关联、预览缓存影响正式复核的问题。首次验收失败后仍保留必要条件，换输出目录不能跳过先前的工程要求。
+- 修正电气接地说明误判为箱体图名、桥梁外纸边误判越界、不同视图比例下的尺寸核验以及分段间距等式判读。
+- PDF、PPTX 整图转绘保留纸面比例、页码、源文件摘要及草稿身份，原始提取结果仅供复核。正式重建时检查原件和复核清单。
+- 整合一键修复并更新。重复技能、全局调用指引、启动器和客户端命令进入同一套备份和回退检查。
+
 ## v2.17.5 · 一键修复并更新
+
+[保留的原始发布和安装包校验值](https://github.com/XiaoGuai23/cad-operations-skill/releases/tag/v2.17.5)
 
 - 在 Windows 安装器中选择修复时，先备份再停用已核实的重复旧入口，保留个人文件和无法识别的目录。
 - 更新当前 Codex 全局指引的 CAD 专用段落，支持自定义 CODEX_HOME、重复运行和还原。普通安装和更新不改动全局指引。

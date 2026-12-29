@@ -31,6 +31,32 @@ _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,80}$")
 _SAFE_FILENAME_RE = re.compile(r"^[\w\u4e00-\u9fff][\w\u4e00-\u9fff. ()_-]{0,120}$")
 _MAX_INPUT_BYTES = 32 * 1024 * 1024  # 32 MiB guard against oversized uploads
 
+
+def approved_delivery(report: dict[str, Any]) -> bool:
+    """Only a complete delivery-tier report can authorize publication."""
+    if not isinstance(report, dict) or report.get("tier") != "delivery":
+        return False
+    if report.get("delivery_allowed") is not True or report.get("status") != "passed":
+        return False
+    workflow = report.get("workflow")
+    if not isinstance(workflow, dict) or workflow.get("status") != "passed" or workflow.get("delivery_allowed") is not True:
+        return False
+    checks = report.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return False
+    if any(not isinstance(c, dict) or c.get("status") == "failed" or (
+        c.get("required_for_tier") and c.get("status") != "passed"
+    ) for c in checks):
+        return False
+    indexed = report.get("checks_by_id")
+    formal = indexed.get("formal_dwg_pdf_delivery") if isinstance(indexed, dict) else None
+    decision = workflow.get("acceptance")
+    target = report.get("target_dxf")
+    return (isinstance(formal, dict) and formal.get("status") == "passed" and formal in checks
+            and isinstance(target, dict) and isinstance(decision, dict)
+            and decision.get("delivery_allowed") is True and decision.get("tier") == "delivery"
+            and decision.get("status") == "passed" and decision.get("target_sha256") == target.get("sha256"))
+
 # Per-context memo of DXF files that already passed the bomb pre-scan, keyed by file identity
 # (path, size, mtime_ns, inode, entity limit). Only active inside ``reuse_dxf_safety_scans()``.
 _DXF_SCAN_MEMO: ContextVar[set[tuple[Any, ...]] | None] = ContextVar("cad_dxf_scan_memo", default=None)
@@ -331,8 +357,141 @@ class MCPWorkspaceSandbox:
                     raise MCPSandboxError(f"artifact exceeds {_MAX_INPUT_BYTES} byte limit: {filename}")
                 if resolved.suffix.casefold() == ".dxf":
                     self._check_dxf_safety(resolved, st)
+                elif resolved.suffix.casefold() in {".dwg", ".pdf"}:
+                    self.check_published_product(task_id, resolved)
                 return resolved
         raise MCPSandboxError(f"artifact {filename!r} not found in task {task_id}")
+
+    def check_published_product(self, task_id: str, product: Path, *, digest: str | None = None) -> str:
+        """Use the current task's evidence, never a guessed download name or a previous revision."""
+        from cad_skill_core.revision.common import sha256_file
+
+        controlled = task_id.casefold().startswith(("accept-", "mech2d-", "dwgexp-"))
+        metadata = self.resolve_task_dir(task_id) / "task-meta.json"
+        if not controlled and not metadata.is_file():
+            return "working_copy"
+        try:
+            meta = self.read_task_metadata(task_id)
+            report = meta.get("unified_acceptance") or meta
+            row = next((item for item in meta.get("artifacts", ()) if item.get("name") == product.name), {})
+            published = row.get("artifact_role") == "delivery"
+            if not controlled and not published and meta.get("domain") not in {"acceptance", "mechanical_2d", "dwg_export"}:
+                # Preserve independent disciplinary deliverables. A stale formal
+                # drawing from a previous review is not part of their manifest.
+                if not row and meta.get("unified_acceptance"):
+                    raise ValueError("unlisted drawing")
+                return "working_copy"
+            if meta.get("task_id") != task_id or not row or Path(row["path"]) != product:
+                raise ValueError("unlisted drawing")
+            checksum = digest or sha256_file(product)
+            if row["sha256"] != checksum:
+                raise ValueError("stale drawing")
+            if task_id.startswith("dwgexp-") and meta.get("domain") == "dwg_export":
+                if (product.suffix.lower() == ".dwg" and meta.get("artifact_role") == "working_copy"
+                        and meta.get("delivery_allowed") is False and meta.get("roundtrip_verified") is True):
+                    return "working_copy"
+                raise ValueError("unverified conversion")
+            if not published or not approved_delivery(report):
+                raise ValueError("no delivery approval")
+            # A task can be rechecked in place. The latest persisted decision
+            # must still agree with the task metadata and its own bound bytes.
+            from cad_skill_core.inspection.workflow_records import read_object
+            record = next((item for item in meta["artifacts"]
+                           if item.get("name") in {"acceptance-report.json", "unified-acceptance.json"}), None)
+            if not record:
+                raise ValueError("missing delivery report")
+            record_path = product.parent / record["name"]
+            if (Path(record["path"]) != record_path or self.resolve_readable_file(record_path) != record_path
+                    or sha256_file(record_path) != record["sha256"]):
+                raise ValueError("stale delivery report")
+            persisted = read_object(record_path)
+            if not approved_delivery(persisted) or any(
+                persisted.get(k) != report.get(k) for k in (
+                    "schema", "target_dxf", "workflow", "checks", "checks_by_id", "bound_artifacts"
+                )
+            ):
+                raise ValueError("conflicting delivery decision")
+            evidence = persisted["checks_by_id"]["formal_dwg_pdf_delivery"]["evidence"]
+            role = "delivered_dwg" if product.suffix.lower() == ".dwg" else "delivered_pdf"
+            bound = evidence["bound_files"][role]
+            if Path(bound["path"]) != product or bound["sha256"] != checksum:
+                raise ValueError("unexpected delivered file")
+            # Recheck the approved drawing and workflow inputs even if someone
+            # edits them in place without updating the task record.
+            self._verify_published_report(persisted, product.parent)
+            return "delivery"
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, MCPSandboxError) as exc:
+            raise MCPSandboxError("blocked by the active delivery policy: unapproved or outdated drawing") from exc
+
+    def _verify_published_report(self, report: dict[str, Any], directory: Path) -> None:
+        """Recheck the approved bytes and discover new input conflicts before each release."""
+        from cad_skill_core.cad_drivers.delivery_evidence import verify_delivery_evidence_freshness
+        from cad_skill_core.inspection.unified_acceptance import (
+            UNIFIED_ACCEPTANCE_SCHEMA, _same_json_evidence, _verify_workflow,
+        )
+        from cad_skill_core.inspection.workflow_records import read_object, spec_candidates
+        from cad_skill_core.revision.common import sha256_file
+
+        if report.get("schema") != UNIFIED_ACCEPTANCE_SCHEMA:
+            raise ValueError("unsupported approval")
+        # With no resolved inputs the verifier authenticates the report and
+        # decision without following embedded paths. Re-run after binding.
+        mismatches: list[str] = []
+        _verify_workflow(report, {}, mismatches)
+        if mismatches:
+            raise ValueError("unverified acceptance decision")
+        checked: dict[Path, str] = {}
+
+        def contained(path: Path) -> bool:
+            return path.is_absolute() and ".." not in path.parts and any(
+                path.is_relative_to(root) for root in self.allowed_read_roots
+            )
+
+        def verify_file(binding: dict[str, Any]) -> Path:
+            path = Path(binding["path"])
+            if path not in checked:
+                # Reject out-of-workspace claims before probing a filesystem.
+                if not contained(path) or self.resolve_readable_file(path) != path:
+                    raise ValueError("unexpected evidence location")
+                checked[path] = sha256_file(path)
+            if checked[path] != binding["sha256"]:
+                raise ValueError("superseded source")
+            return path
+
+        source = verify_file(report["target_dxf"])
+        if source.suffix.lower() != ".dxf":
+            raise ValueError("unexpected source")
+        verified = {role: verify_file(item) for role, item in report["bound_artifacts"].items()}
+        if verified["target_dxf"] != source or verified["delivery_evidence"].parent != directory:
+            raise ValueError("unrelated delivery evidence")
+        for item in report["workflow"]["bindings"].values():
+            verify_file(item)
+        proof = read_object(verified["delivery_evidence"])
+        formal = report["checks_by_id"]["formal_dwg_pdf_delivery"]["evidence"]
+        if (proof.get("delivery_allowed") is not True or proof.get("artifact_role") != "formal_delivery"
+                or proof.get("origin") != report["workflow"]["origin"]
+                or not _same_json_evidence(proof, {k: v for k, v in formal.items() if k != "evidence_path"})):
+            raise ValueError("inconsistent delivery evidence")
+        files = {role: verify_file(item) for role, item in proof["bound_files"].items()}
+        if files["source_dxf"] != source or any(
+            files[role].parent != directory for role in ("delivered_dwg", "delivered_pdf")
+        ):
+            raise ValueError("unrelated product")
+        fresh = verify_delivery_evidence_freshness(
+            proof, expected_dxf_sha256=checked[source], allowed_roots=[directory, source.parent],
+            require_local_receipt=True,
+        )
+        if fresh.get("fresh") is not True or fresh.get("status") != "passed":
+            raise ValueError("unverified delivery")
+        # A previously absent companion may now conflict with the approved
+        # specification. Only discover siblings inside the current sandbox.
+        for candidate in spec_candidates(source):
+            if (not contained(candidate)
+                    or self._walk_and_check_under_roots(candidate, self.allowed_read_roots, candidate.name) is None):
+                raise ValueError("untrusted specification location")
+        _verify_workflow(report, verified, mismatches)
+        if mismatches:
+            raise ValueError("superseded workflow")
 
     def resolve_writable_workspace_file(self, supplied_path: str | Path) -> Path:
         """Validate a writable target file strictly inside ``self.workspace_root`` (non-read_only, no symlinks)."""

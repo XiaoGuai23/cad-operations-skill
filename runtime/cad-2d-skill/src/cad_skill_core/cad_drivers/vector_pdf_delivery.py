@@ -4255,6 +4255,96 @@ def _probe_readback_entity(doc: Any) -> dict[str, Any] | None:
     return None
 
 
+def _dimension_readback_error(source: Any, reopened: Any) -> str | None:
+    """Check every native dimension, including dimensions stored in blocks."""
+    from .libredwg import _compare_dimensions, _document_dimensions
+
+    try:
+        _compare_dimensions(_document_dimensions(source), _document_dimensions(reopened), rel_tol=0)
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def _retry_offline_delivery(
+    src: Path, src_sha: str, src_doc: Any, work: Path, out: Path, stem: str, *, tried_primary: bool,
+    convert: Any, check_gear_export: Any, attempts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Keep a retry private until its exact successful readback passes the delivery checks."""
+    from ..autocad.models import _reject_reparse_components
+    from ..dimension_labels import dimension_summary
+    from ..dxf_safety import readonly_dxf_parse_scope
+    from ..writer_copy import check_writer_fields
+    from ._libredwg_dimdec import evidence_digest, valid_saved_evidence
+    from .bylayer import ByLayerSelection
+    from .delivery_evidence import OFFLINE_ENGINE_DRIVERS, _verify_dwg_structural_integrity
+    from .native_ops import _publish_output_safe
+    from .roundtrip import verify_dxf_structural_equivalence
+
+    def checked_artifact(path: str, directory: Path, suffix: str, digest: str) -> Path:
+        candidate = Path(path)
+        _reject_reparse_components(candidate, "offline_result")
+        if candidate.parent != directory or candidate.suffix.lower() != suffix:
+            raise ValueError("备用转换文件不在独立验证目录")
+        _check_delivery_file(candidate, digest)
+        return candidate
+
+    retry = Path(tempfile.mkdtemp(prefix="fb-", dir=work))
+    candidates, readbacks = retry / "dwg", retry / "readback"
+    _check_delivery_file(src, src_sha)
+    with readonly_dxf_parse_scope():
+        result = convert(
+            src, candidates, output_stem=stem, work_dir=retry, libredwg_only=True,
+            _skip_primary_pair=tried_primary, _verified_readback_dir=readbacks,
+        )
+    attempts.extend(result.get("engine_attempts", []))
+    if result.get("status") != "succeeded":
+        return result
+    if (result.get("roundtrip_verified") is not True
+            or OFFLINE_ENGINE_DRIVERS[result["engine_id"]] != result["driver_id"]
+            or OFFLINE_ENGINE_DRIVERS[result["readback_engine_id"]] != result["readback_driver_id"]):
+        raise ValueError("备用转换未完成受支持的离线双向验证")
+
+    dwg_sha, rb_sha = result["_verified_dwg_sha256"], result["_verified_readback_sha256"]
+    dwg = checked_artifact(result["dwg_path"], candidates, ".dwg", dwg_sha)
+    rb = checked_artifact(result["_verified_readback_path"], readbacks, ".dxf", rb_sha)
+    _verify_dwg_structural_integrity(dwg)
+    readback_doc = _private_drawing(rb)
+    ByLayerSelection.from_drawing(src_doc).verify_readback(readback_doc)
+    check_writer_fields(rb)
+    check_gear_export(readback_doc)
+    dimensions = dimension_summary(readback_doc)
+    if dimensions != dimension_summary(src_doc):
+        raise ValueError("DWG 回读后原生标注类型、数量或读数方式发生变化")
+    error = _dimension_readback_error(src_doc, readback_doc)
+    if error:
+        raise ValueError(error)
+    with readonly_dxf_parse_scope():
+        report = verify_dxf_structural_equivalence(
+            src, rb, compare_edit_geometry=True, before_doc=src_doc, after_doc=readback_doc,
+        )
+    if report.status != "passed" or any(i.code == "DXF_AUDIT_ERRORS" for i in report.issues):
+        raise ValueError("DWG 回读未通过图纸结构和几何核验 " + ", ".join(i.code for i in report.issues[:6]))
+    proof = result.get("dimension_precision")
+    if proof is not None and (
+        result["readback_driver_id"] != "libredwg" or not valid_saved_evidence(
+            {"dwg_evidence": proof},
+            {"conversion_reused": False, "dimdec_evidence_sha256": evidence_digest(proof),
+             "readback_dwg_sha256": dwg_sha, "readback_dxf_sha256": rb_sha},
+            {"sha256": dwg_sha},
+        )
+    ):
+        raise ValueError("标注精度证据与备用转换文件不一致")
+    _check_delivery_file(src, src_sha)
+    _check_delivery_file(rb, rb_sha)
+    _check_delivery_file(dwg, dwg_sha)
+    published = _publish_output_safe(dwg, out / f"{stem}.dwg", expected_sha256=dwg_sha)
+    return {
+        **result, "dwg_path": str(published), "native_dimensions": dimensions,
+        "_preverified_rb_dxf": rb, "_preverified_rb_doc": readback_doc, "_preverified_eq_rep": report,
+    }
+
+
 def run_opensource_vector_delivery_verification(
     source_dxf: Path | str,
     output_dir: Path | str,
@@ -4353,7 +4443,7 @@ def _run_opensource_vector_delivery_verification_impl(
         if not can_deliver(gear_readback):
             raise ValueError("DWG 回读  " + gear_summary(gear_readback))
 
-    from .delivery_evidence import _delivery_json_path
+    from .delivery_evidence import _delivery_json_path, _seal_delivery_evidence
     from .native_ops import _checked_output_stem, _publish_output_safe
     from cad_skill_core.revision.common import atomic_write_text
     from cad_skill_core.autocad.models import _reject_reparse_components
@@ -4373,9 +4463,9 @@ def _run_opensource_vector_delivery_verification_impl(
         work_dir = Path(tempfile.mkdtemp(prefix="run-", dir=work_dir))
     layouts = _resolve_opensource_plot_layouts(src, plot_layouts, layout_name, doc=src_doc)
 
-    # 1. Keep both sides of the DWG round trip on the same open-source toolchain.
+    # 1. Use only offline engines for both sides of this round trip.
     dwg_status = probe_dwg_converter_status(libredwg_only=True)
-    dwg_attempted = bool(dwg_status.get("export_ready") and dwg_status.get("active_driver") == "libredwg")
+    dwg_attempted = bool(dwg_status.get("export_ready") and dwg_status.get("active_driver") in ("libredwg", "acadsharp"))
     delivered_dwg: Path | None = None
     rb_dxf: Path | None = None
     dwg_sha: str | None = None
@@ -4393,7 +4483,10 @@ def _run_opensource_vector_delivery_verification_impl(
     dwg_reopen_error: str | None = None
     dxf_eq_error: str | None = None
     editability_error: str | None = None
-    dwg_driver_id = "libredwg" if dwg_attempted else "vector-dxf-pdf"
+    dwg_driver_id = dwg_status["active_driver"] if dwg_attempted else "vector-dxf-pdf"
+    engines: dict[str, str] = {}
+    engine_attempts: list[dict[str, Any]] = []
+    fallback_used = False
 
     delivered_pdf = work_dir / f"{stem}.pdf"
     replot_pdf = work_dir / f"{stem}.replot.pdf"
@@ -4410,11 +4503,10 @@ def _run_opensource_vector_delivery_verification_impl(
     rb_doc: Any | None = None
     if dwg_attempted:
         from concurrent.futures import ThreadPoolExecutor
-        import subprocess
-        from ezdxf.math import Vec3
         from . import native_ops as _native_ops_mod
+        from .offline_engines import attempt
         from . import roundtrip as _rt_mod
-        from .libredwg import encode_dwg, nonplot_layers_for_writer, stage_dxf as _stage_dxf_for_libredwg
+        from .libredwg import encode_dwg, nonplot_layers_for_writer, read_dwg, stage_dxf as _stage_dxf_for_libredwg
         from ..writer_copy import check_writer_fields
         from ..dimension_labels import dimension_summary
         from .bylayer import ByLayerSelection
@@ -4801,7 +4893,8 @@ def _run_opensource_vector_delivery_verification_impl(
         dxf2dwg_exe = _native_ops_mod._find_libredwg_cli("dxf2dwg") if _is_default_dwg_conv else None
         dwg2dxf_exe = _native_ops_mod._find_libredwg_cli("dwg2dxf") if _is_default_dwg_conv else None
 
-        if _is_default_dwg_conv and dxf2dwg_exe is not None and dwg2dxf_exe is not None:
+        primary_available = (dwg_driver_id == "libredwg" and dxf2dwg_exe is not None and dwg2dxf_exe is not None)
+        if _is_default_dwg_conv and primary_available:
             bylayer = ByLayerSelection.from_drawing(src_doc)
             dwg_stage_root = work_dir / "dwg"
             reopen_dir = work_dir / "reopen"
@@ -4889,6 +4982,8 @@ def _run_opensource_vector_delivery_verification_impl(
                     raise ValueError("缓存 DWG 的原生标注与当前源图不一致")
                 check_gear_export(rb_doc)
                 _check_delivery_file(src, src_sha)
+                _check_delivery_file(Path(dxf2dwg_exe), rt_cache_key[2])
+                _check_delivery_file(Path(dwg2dxf_exe), rt_cache_key[4])
                 published_dwg = _native_ops_mod._publish_output_safe(
                     cand_dwg_p_hit, out_root / f"{stem}.dwg", expected_sha256=dwg_sha
                 )
@@ -4936,13 +5031,10 @@ def _run_opensource_vector_delivery_verification_impl(
                         bylayer.preserve_candidate(cand_dwg_p, dxf2dwg_exe)
                         hdr_ver = _native_ops_mod._validate_dwg_header(cand_dwg_p)
                         exported_sha = sha256_file(cand_dwg_p)
-                        subprocess.run(
-                            [str(dwg2dxf_exe), "-y", "-o", str(raw_rb_p), str(cand_dwg_p)],
-                            cwd=str(reopen_dir),
+                        read_dwg(
+                            dwg2dxf_exe, cand_dwg_p, raw_rb_p,
                             env=_native_ops_mod._minimal_cli_tool_env(reopen_dir, dwg2dxf_exe),
-                            capture_output=True,
                             timeout=120.0,
-                            check=True,
                         )
                         raw_sha = sha256_file(raw_rb_p)
                         decoded, dimdec = resolve_dimdec(
@@ -5025,32 +5117,7 @@ def _run_opensource_vector_delivery_verification_impl(
                     rb_dxf = worker_out["rb_dxf"]
                     rb_doc = worker_out["rb_doc"]
 
-                    def _doc_dims(d_obj: Any) -> dict[Any, Any]:
-                        out_d: dict[Any, Any] = {}
-                        for blk in d_obj.blocks:
-                            for dim in blk.query("DIMENSION"):
-                                val = dim.get_measurement()
-                                vals = tuple(val) if isinstance(val, Vec3) else (float(val),)
-                                out_d[dim.dxf.handle] = (dim.dimtype, dim.dxf.get("text", ""), vals)
-                        return out_d
-
-                    dim_err: str | None = None
-                    if has_any_dimension_ent:
-                        exp_dims = _doc_dims(src_doc)
-                        act_dims = _doc_dims(rb_doc)
-                        if act_dims.keys() != exp_dims.keys():
-                            dim_err = "DWG 回读后原生尺寸句柄集合发生变化"
-                        else:
-                            for h_d, (kd, td_s, vd) in exp_dims.items():
-                                nkd, ntd, nvd = act_dims[h_d]
-                                if (
-                                    kd != nkd
-                                    or td_s != ntd
-                                    or len(vd) != len(nvd)
-                                    or not all(abs(a - b) <= 1e-7 for a, b in zip(vd, nvd))
-                                ):
-                                    dim_err = f"DWG 回读尺寸 #{h_d} 的类型、标注或测量值发生变化（{vd} → {nvd}）"
-                                    break
+                    dim_err = _dimension_readback_error(src_doc, rb_doc) if has_any_dimension_ent else None
 
                     if dim_err is not None:
                         conv_dwg = {
@@ -5136,11 +5203,6 @@ def _run_opensource_vector_delivery_verification_impl(
                                 "_preverified_eq_rep": eq_rep,
                             }
         elif _is_default_dwg_conv:
-            # The pair disappeared after the probe. Keep the PDF, without trying
-            # a different writer or launching a CAD console to create a DWG.
-            dwg_attempted = False
-            editability_pending = True
-            dwg_driver_id = "vector-dxf-pdf"
             conv_dwg = {"status": "unavailable", "error_code": "not-installed"}
         else:
             with readonly_dxf_parse_scope():
@@ -5150,7 +5212,51 @@ def _run_opensource_vector_delivery_verification_impl(
                     )
                 )
 
+        if _is_default_dwg_conv:
+            if primary_available:
+                engine_attempts.append(attempt("libredwg", "cache" if conversion_reused else "delivery", conv_dwg))
+            if (conv_dwg.get("error_code") in ("conversion-failed", "verification-failed", "not-installed")
+                    and _native_ops_mod.has_offline_fallback()):
+                # No candidate from an unsuccessful attempt may become evidence for the next one.
+                first_error = conv_dwg.get("message_zh")
+                dwg_sha = rb_sha = rb_dxf = rb_doc = None
+                dimdec_evidence = verified_dimensions = gear_readback = None
+                edit_geometry_check = layer_state_check = None
+                conversion_reused = False
+                previous_attempts = len(engine_attempts)
+                try:
+                    conv_dwg = _retry_offline_delivery(
+                        src, src_sha, src_doc, work_dir, out_root, stem, tried_primary=primary_available,
+                        convert=convert_dxf_to_dwg_verified, check_gear_export=check_gear_export,
+                        attempts=engine_attempts,
+                    )
+                except (OSError, ValueError, TypeError, KeyError, RuntimeError, ezdxf.DXFError) as exc:
+                    conv_dwg = {"status": "failed", "error_code": "verification-failed", "message_zh": str(exc)}
+                    if len(engine_attempts) > previous_attempts:
+                        engine_attempts.append(attempt(engine_attempts[-1]["engine_id"], "delivery", conv_dwg))
+                if conv_dwg.get("status") == "succeeded":
+                    fallback_used = (conv_dwg["engine_id"] != "libredwg"
+                                     or conv_dwg["readback_engine_id"] != "libredwg")
+                    dwg_driver_id = conv_dwg["driver_id"]
+                    dwg_sha = conv_dwg["_verified_dwg_sha256"]
+                    rb_sha = conv_dwg["_verified_readback_sha256"]
+                    dimdec_evidence = conv_dwg.get("dimension_precision")
+                    verified_dimensions = conv_dwg["native_dimensions"]
+                elif first_error:
+                    conv_dwg["message_zh"] = f"{first_error} / 备用转换未通过 {conv_dwg.get('message_zh', '')}"
+            elif not primary_available:
+                # The primary disappeared between discovery and use. Without a trusted
+                # offline alternative, retain the PDF and require separate DWG review.
+                dwg_attempted = False
+                editability_pending = True
+                dwg_driver_id = "vector-dxf-pdf"
+
         if conv_dwg.get("status") == "succeeded":
+            engines = {
+                "engine_id": conv_dwg.get("engine_id", dwg_driver_id),
+                "readback_driver_id": conv_dwg.get("readback_driver_id", dwg_driver_id),
+                "readback_engine_id": conv_dwg.get("readback_engine_id", dwg_driver_id),
+            }
             delivered_dwg = Path(str(conv_dwg["dwg_path"])).resolve()
             dwg_sha = dwg_sha or sha256_file(delivered_dwg)
             if "_preverified_eq_rep" in conv_dwg:
@@ -5334,6 +5440,7 @@ def _run_opensource_vector_delivery_verification_impl(
     checks = {
         "dwg_reopen_audit": {
             "id": "dwg_reopen_audit",
+            **engines,
             "conversion_reused": conversion_reused,
             "readback_dwg_sha256": dwg_sha if delivered_dwg is not None and dwg_reopen_ok else None,
             "readback_dxf_sha256": rb_sha if rb_dxf is not None else None,
@@ -5342,11 +5449,11 @@ def _run_opensource_vector_delivery_verification_impl(
             **({"dimdec_evidence_sha256": evidence_digest(dimdec_evidence)} if dimdec_evidence else {}),
             "status": "passed" if dwg_reopen_ok else ("failed" if dwg_attempted else "pending_confirmation"),
             "summary": (
-                "LibreDWG reopened the DWG and the DXF audit passed"
+                f"{engines.get('readback_engine_id')} reopened the DWG and the DXF audit passed"
                 if dwg_reopen_ok
                 else (dwg_reopen_error or "DWG reopen audit failed")
                 if dwg_attempted
-                else "LibreDWG reader and writer required for DWG verification"
+                else "An offline reader and writer are required for DWG verification"
             ),
             "missing_evidence": [] if dwg_reopen_ok else ["dwg_reopen_audit"],
         },
@@ -5407,6 +5514,7 @@ def _run_opensource_vector_delivery_verification_impl(
         _check_delivery_file(rb_dxf, rb_sha)
     evidence = {
         "schema": DELIVERY_EVIDENCE_SCHEMA,
+        "delivery_allowed": False, "artifact_role": "verification_copy",
         "status": overall,
         "source_dxf_sha256": src_sha,
         **({"gear_contours": {"source": gear_source, "readback": gear_readback}}
@@ -5419,8 +5527,11 @@ def _run_opensource_vector_delivery_verification_impl(
         "driver": {
             "requested": "opensource",
             "driver_id": dwg_driver_id,
-            "product_name": "Open-Source LibreDWG + ReportLab CTB / Matplotlib Dual-Engine Vector Plotter",
-            "version": "1.1",
+            **engines,
+            "engine_attempts": engine_attempts,
+            "fallback_used": fallback_used,
+            "product_name": "Offline DWG + ReportLab CTB / Matplotlib Dual-Engine Vector Plotter",
+            "version": "1.2",
             "status": "ready" if delivered_dwg is not None else "pdf-only",
         },
         "plot_layouts": layouts,
@@ -5443,6 +5554,7 @@ def _run_opensource_vector_delivery_verification_impl(
         "checks": checks,
         "missing_evidence": missing,
     }
+    _seal_delivery_evidence(evidence)
     atomic_write_text(ev_path, json.dumps(evidence, ensure_ascii=False, indent=2))
     evidence["evidence_path"] = str(ev_path)
     return evidence

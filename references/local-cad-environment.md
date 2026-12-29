@@ -2,7 +2,7 @@
 
 ## 1. Zero-Config `DWG ↔ DXF` Converter Setup (Studio 1-Click or CLI)
 
-The normal drawing workflow runs without desktop CAD. Use LibreDWG for binary `.dwg` import and verified export (`AC1015` through `AC1032`). If a tool is unavailable, keep the DXF and report which DWG checks are pending.
+The Windows bundle includes pinned LibreDWG and ACadSharp tools. It tries a second LibreDWG command pair and then the independent ACadSharp engine on tool failures, timeouts and failed readback. Every export must pass its checks before use. See the [drawing workflow](drawing-workflow.md). Use the setup options below for separate Python installations that need LibreDWG. The normal workflow runs without desktop CAD. If conversion fails, keep the source DXF and report the outstanding DWG checks.
 
 1. **Inside Web Studio (`/studio`)** use the LibreDWG setup button if you want to install the tools. Studio starts without searching for desktop CAD. The driver diagnostics button triggers an explicit check.
 2. **Via CLI**:

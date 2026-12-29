@@ -28,9 +28,11 @@
         for (const [id, info] of Object.entries(drivers.drivers || {})) {
           badge(`${id.toUpperCase()}: ${statusZh[info.status] || info.status}`, info.status === "available", info.reason);
         }
-        const dwgLabel = converter.ready ? converter.active_driver
+        const engines = (converter.available_engines || []).map(dwgEngineName).filter(Boolean);
+        const ready = converter.ready ? "可读写"
           : converter.import_ready ? "仅可导入" : converter.export_ready ? "仅可导出" : "不可用";
-        badge(`DWG 转换器诊断：${dwgLabel}`, converter.ready, converter.hint_zh);
+        const names = engines.join("、") || dwgEngineName(converter.active_driver);
+        badge(`离线 DWG ${ready}${names ? " · " + names : ""}`, converter.ready, converter.hint_zh);
       } catch (err) {
         box.textContent = `驱动诊断失败，${err.message || err}`;
       } finally {
@@ -65,11 +67,11 @@
     function renderReviseSidebar() {
       const body = document.getElementById("sidebarBody");
       const activeName = revState.originalFilename || (revState.dxfPath ? revState.dxfPath.split(/[\\/]/).pop() : "");
-      const fmtTag = revState.sourceFormat === "dwg"
-        ? ` (DWG${revState.dwgVersion ? " " + esc(revState.dwgVersion) : ""} → DXF · ${esc(revState.conversionDriver || "auto")})`
-        : "";
+      const fmtTag = revState.sourceFormat !== "dwg" ? ""
+        : revState.conversionDriver === "dxf-passthrough" ? "（扩展名为 DWG 的 DXF）"
+        : `（${esc(revState.dwgVersion || "DWG")} → DXF · ${esc(revState.conversionSummary || "离线转换")}）`;
       const dwgStatusHtml = `<div id="revDwgStatusRow" style="margin-top:6px;">
-        <div>DWG 默认通过 LibreDWG 转换。转换器不可用时，请使用 DXF。</div>
+        <div>优先用 LibreDWG 离线转换。失败时自动尝试可用的备用程序或 ACadSharp。导出 DWG 必须通过回读校验。</div>
         <button type="button" class="secondary" data-action="install-dwg" style="width:100%;">
           ${pendingDwgUploadFile ? `下载并配置 LibreDWG，重试打开 ${esc(pendingDwgUploadFile.name)}` : "下载并配置 LibreDWG"}
         </button>
@@ -138,7 +140,7 @@
           <button type="button" class="secondary" data-action="rollback-checkpoint" style="flex:1;">⏪ 回滚最近快照</button>
         </div>
         <div class="row" style="gap:6px;margin-top:6px;">
-          <button type="button" class="secondary" data-action="export-dwg" style="flex:1;">⬇ 导出当前图纸为 .dwg</button>
+          <button type="button" class="secondary" data-action="export-dwg" style="flex:1;">⬇ 导出当前图纸为 .dwg 工作副本</button>
         </div>
       `;
       renderEntityList();
@@ -159,7 +161,7 @@
         return;
       }
       const baseStem = (active.originalFilename || (dxfPath ? dxfPath.split(/[\\/]/).pop() : "revised")).replace(/\.(dwg|dxf)$/i, "");
-      setAlert("正在通过 LibreDWG 导出 DWG…");
+      setAlert("正在离线导出 DWG 并回读核对…");
       const r = await fetch("/api/v1/tasks/export-dwg", {
         method: "POST",
         headers: authHeaders(),
@@ -173,9 +175,10 @@
       });
       const d = await r.json();
       if (!r.ok) {
-        setAlert(d.status === "dwg_converter_unavailable"
-          ? "LibreDWG 不可用，请下载 DXF，或在改图台手动配置 LibreDWG。"
-          : apiErrorText(d, r.status), "warn");
+        const message = d.status === "dwg_converter_unavailable"
+          ? "离线 DWG 转换器不可用，请下载 DXF 或重新运行整合包修复。"
+          : apiErrorText(d, r.status);
+        setAlert(message + dwgAttemptNote(d), "warn");
         return;
       }
       const dwgArt = (d.artifacts || [])[0];
@@ -191,7 +194,33 @@
       link.download = dwgArt.name;
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setAlert(`✅ 已导出并下载 ${dwgArt.name}（驱动：${d.conversion_driver || "auto"} · ${d.dwg_version || "DWG"}）`, "ok");
+      setAlert(`已导出并下载 ${dwgArt.name}（工作副本 · ${dwgConversionSummary(d)} · ${d.dwg_version || "DWG"}）。正式交付请运行交付级验收。`, "ok");
+    }
+
+    function dwgEngineName(id) {
+      switch (String(id || "").toLowerCase()) {
+        case "libredwg": return "LibreDWG";
+        case "libredwg-alt": return "LibreDWG 备用程序";
+        case "acadsharp": return "ACadSharp";
+        default: return "";
+      }
+    }
+
+    function dwgAttemptNote(result) {
+      const steps = Array.isArray(result.engine_attempts) ? result.engine_attempts : [];
+      const names = [...new Set(steps.map(step => dwgEngineName(step?.engine_id)).filter(Boolean))];
+      return names.length ? `（已尝试 ${names.join("、")}）` : "";
+    }
+
+    function dwgConversionSummary(result) {
+      if (result.conversion_driver === "dxf-passthrough") return "识别为 DXF，未执行 DWG 转换";
+      const writer = dwgEngineName(result.engine_id || result.conversion_driver) || "离线转换";
+      const reader = dwgEngineName(result.readback_engine_id || result.readback_driver_id);
+      const labels = [reader ? `${writer} 写出` : writer];
+      if (reader) labels.push(`${reader} 回读`);
+      if (result.fallback_used) labels.push("已自动切换");
+      if (result.roundtrip_verified) labels.push("回读校验通过");
+      return labels.join(" · ");
     }
 
     async function createStudioCheckpoint() {
@@ -950,7 +979,7 @@
       const isCurrentOpen = () => (typeof isStudioReqCurrent === "function" ? isStudioReqCurrent(reqChannel, reqToken) : true);
       if (!isCadFile && !is3DModelFile) clearBriefUploadStatus2D();
 
-      setAlert(lowerName.endsWith(".dwg") ? `正在通过 LibreDWG 将 ${file.name} 转为 DXF…` : `正在安全上传并解析 ${file.name}...`);
+      setAlert(lowerName.endsWith(".dwg") ? `正在离线读取 ${file.name} 并转换为 DXF…` : `正在安全上传并解析 ${file.name}...`);
       const upHeaders = { ...authHeaders(), "Content-Type": "application/octet-stream" };
       const r = await fetch(`/api/v1/uploads/raw?filename=${encodeURIComponent(file.name)}`, {
         method: "POST",
@@ -966,13 +995,14 @@
             if (activeTab !== "revise") switchTab("revise");
             else renderReviseSidebar();
           }
-          setAlert("LibreDWG 不可用，请上传 DXF，或在改图台手动配置 LibreDWG 后重试。", "warn");
+          setAlert("离线 DWG 转换器不可用，请上传 DXF 或重新运行整合包修复。" + dwgAttemptNote(d), "warn");
           return;
         }
         if (!isCadFile && !is3DModelFile) {
           renderBriefUploadFailure2D(file.name, "文件上传失败", apiErrorText(d, r.status));
         } else {
-          setAlert(apiErrorText(d, r.status), "error");
+          const attempts = d.status === "dwg_conversion_failed" ? dwgAttemptNote(d) : "";
+          setAlert(apiErrorText(d, r.status) + attempts, "error");
         }
         return;
       }
@@ -982,6 +1012,8 @@
         if (typeof resetRedlineCloseoutState2D === "function") resetRedlineCloseoutState2D();
         if (typeof dismissDryRunPreview2D === "function") dismissDryRunPreview2D(true);
         const srcFmt = d.source_format || (lowerName.endsWith(".dwg") ? "dwg" : "dxf");
+        const directDxf = d.conversion_driver === "dxf-passthrough";
+        const conversionSummary = srcFmt === "dwg" ? dwgConversionSummary(d) : "";
         revState = {
           dxfPath: d.uploaded_path,
           originalDwgPath: d.original_dwg_path || null,
@@ -989,6 +1021,7 @@
           sourceFormat: srcFmt,
           dwgVersion: d.dwg_version || null,
           conversionDriver: d.conversion_driver || null,
+          conversionSummary,
           taskId: null,
           sha256: d.inventory.sha256,
           units: d.inventory.units,
@@ -1038,10 +1071,10 @@
         }
         if (d.rubric_score) {
           const badges = document.getElementById("auditBadges");
-          const badgeLabel = srcFmt === "dwg"
-            ? `已加载本地 DWG (${d.dwg_version || "DWG"} → DXF · ${d.conversion_driver || "auto"}): ${file.name}`
-            : `已加载本地 DXF: ${file.name}`;
-          badges.innerHTML = `<span class="badge ok">${esc(badgeLabel)}</span>`;
+          const badgeLabel = srcFmt === "dwg" && !directDxf
+            ? `${file.name} · ${d.dwg_version || "DWG"} → DXF · ${conversionSummary}`
+            : `${file.name} · ${conversionSummary || "已加载本地 DXF"}`;
+          badges.innerHTML = `<span class="badge ok">${esc(badgeLabel)}</span><span class="badge warn">外部图纸 · 工作副本</span>`;
           appendRubricBadge(d.rubric_score, badges);
           if (d.unified_acceptance) {
             if (typeof bindAcceptanceToActive2D === "function") bindAcceptanceToActive2D(d.unified_acceptance);
@@ -1051,9 +1084,9 @@
         }
         if (showRevisionForm || activeTab === "revise") renderReviseSidebar();
         if (typeof syncActionFooterForMode2D === "function") syncActionFooterForMode2D();
-        const fmtUpper = srcFmt.toUpperCase();
-        const convNote = srcFmt === "dwg" ? `（已通过 ${d.conversion_driver || "auto"} 转换为 DXF，原图等价性待核验）` : "";
-        setAlert(`✅ 已加载 ${fmtUpper}${convNote}（共 ${revState.entities.length} 个可编辑图元），点击顶部徽章可查看 100 分制体检明细！`, "ok");
+        const origin = directDxf ? conversionSummary : srcFmt === "dwg"
+          ? `${conversionSummary} 转为 DXF，原图等价性待核验` : srcFmt.toUpperCase();
+        setAlert(`已加载 ${origin}。共 ${revState.entities.length} 个可编辑图元。`, "ok");
         return d.scene;
       } else if (is3DModelFile || d.is_3d_model) {
         if (curUploadMode === "step-tool") {

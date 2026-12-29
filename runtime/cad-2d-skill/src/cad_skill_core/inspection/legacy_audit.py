@@ -432,6 +432,34 @@ def _entity_box(
     return None
 
 
+_SPACING_SUM = re.compile(
+    r"([0-9]{1,9})\s*[×xX*]\s*([0-9]{1,12}(?:\.[0-9]{1,6})?)\s*=\s*([0-9]{1,18}(?:\.[0-9]{1,6})?)"
+)
+
+
+def _spacing_sum(text: str) -> tuple[str, bool] | None:
+    """A dimension such as 20×100=2000 claims the total and the pitch, not just the pitch."""
+    if "=" not in text:
+        return None
+    match = _SPACING_SUM.fullmatch(text.strip())
+    if match is None:
+        return None
+    from decimal import Decimal
+
+    count, pitch, total = match.groups()
+    valid = Decimal(total) > 0 and Decimal(count) * Decimal(pitch) == Decimal(total)
+    return total, valid
+
+
+def _literal_tolerance(text: str, allowed: float) -> float:
+    """Explicit numeric text cannot claim more precision than the stated value allows."""
+    equation = _spacing_sum(text)
+    value = equation[0] if equation else text.strip()
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+        return allowed
+    return min(allowed, 0.5 * 10.0 ** -len(value.partition(".")[2]))
+
+
 def _parse_displayed_nominal(
     raw_text: str,
     measured_value: float | None = None,
@@ -440,6 +468,9 @@ def _parse_displayed_nominal(
     cleaned = _MTEXT_CTRL_RE.sub("", raw_text or "").strip()
     if not cleaned or cleaned == "<>":
         return None, False
+    equation = _spacing_sum(cleaned)
+    if equation:
+        return float(equation[0]), False
     cleaned = (
         cleaned.replace("%%c", "⌀")
         .replace("%%C", "⌀")
@@ -1221,12 +1252,23 @@ def audit_legacy_dxf(
         if is_thread and 0.72 * disp_val <= true_val <= 1.05 * disp_val:
             continue
         allowed_diff = max(dim_abs_doc, abs(disp_val) * dim_rel_tol)
-        if abs(disp_val - true_val) > allowed_diff:
+        label = _MTEXT_CTRL_RE.sub("", raw_txt).strip()
+        equation = _spacing_sum(label)
+        # The legacy screen has its own documented tolerance for ordinary
+        # unscaled drawings. Scaled paper views must not amplify it. Formal
+        # acceptance checks the precision of every linear numeric override.
+        if (int(ent.dxf.get("dimtype", 0)) & 7) in (0, 1) and (
+            equation is not None or resolve_effective_dimlfac(doc, ent) != 1.0
+        ):
+            allowed_diff = _literal_tolerance(label, allowed_diff)
+        invalid_sum = equation is not None and not equation[1]
+        if invalid_sum or abs(disp_val - true_val) > allowed_diff:
             _emit(
                 "TAMPERED_DIMENSION_TEXT",
                 "error",
                 "tampering",
-                f"篡改尺寸告警：标注 #{ent.dxf.handle} 显示文字为「{raw_txt}」（标称 {disp_val:g}），但几何实测值为 {true_val:.3f}（偏差 {abs(disp_val - true_val):.3f}）",
+                (f"标注 #{ent.dxf.handle} 分段间距乘积与总长不一致「{raw_txt}」" if invalid_sum else
+                 f"篡改尺寸告警：标注 #{ent.dxf.handle} 显示文字为「{raw_txt}」（标称 {disp_val:g}），但几何实测值为 {true_val:.3f}（偏差 {abs(disp_val - true_val):.3f}）"),
                 (str(ent.dxf.handle),),
                 location_box=_entity_box(ent, pad=pad_doc * 1.3, bbox_cache=bbox_cache),
                 suggestion_zh="请核对是否人为手动改写了尺寸文字而未同步修改几何图形（假尺寸高危隐患）！",

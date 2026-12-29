@@ -1,6 +1,7 @@
 """Recover editable sheet geometry. All output is draft, in paper millimetres."""
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -92,7 +93,7 @@ class Sheet:
             self.space.add_open_spline([(x, y, 0) for x, y in segments[0]],
                                        dxfattribs=self.add(layer))
 
-    def image(self, image, transform):
+    def image(self, image, transform, *, clip=None, mask=None):
         from .scan_paths import trace
         self.warnings.add("Raster centerlines are approximate; check dimensions and intersections")
         self.pixels += image.width*image.height
@@ -104,7 +105,20 @@ class Sheet:
         gray.paste(im.convert("L"), mask=im.getchannel("A"))
         scale = transform @ matrix(1/im.width, 0, 0, 1/im.height)
         tolerance = np.linalg.norm(scale[:2, :2], axis=0).max()*1.45
-        for chain, simplified in trace(np.asarray(gray)):
+        visible = None
+        if clip is not None:
+            # Test pixel centres in paper coordinates. This also handles images
+            # rotated or mirrored relative to the clipped PDF viewport.
+            x = np.arange(im.width) + .5
+            y = np.arange(im.height)[:, None] + .5
+            visible = np.ones((im.height, im.width), dtype=bool)
+            for axis, (a, b, offset) in enumerate(scale[:2]):
+                position = a*x + b*y + offset
+                visible &= (position >= clip[axis]) & (position <= clip[axis+2])
+                del position
+        if mask is not None:
+            visible = mask(scale, im.size, visible)
+        for chain, simplified in trace(np.asarray(gray), visible):
             pts = [point(scale, x+.5, y+.5) for x, y in chain]
             fit = fit_arc(pts, tolerance) if len(pts) >= 14 else None
             if fit:
@@ -116,10 +130,20 @@ class Sheet:
 
 
 def reconstruct(source, number, destination):
+    from . import __version__
+    from .inspection.drawing_log import record_export
+    from .reference_review import TRACE_APPID
+
     source, destination = Path(source), Path(destination)
-    if number < 1 or source.stat().st_size > 128*1024**2:
+    if (type(number) is not int or number < 1 or not source.is_file()
+            or source.stat().st_size > 128*1024**2):
         raise ValueError("invalid page or oversized input")
-    data = source.read_bytes()
+    if destination.exists():
+        raise FileExistsError(destination)
+    with source.open("rb") as stream:
+        data = stream.read(128*1024**2 + 1)
+    if len(data) > 128*1024**2:
+        raise ValueError("oversized input")
     sheet = Sheet()
     if source.suffix.lower() == ".pdf":
         from .sheet_pdf import extract
@@ -129,19 +153,56 @@ def reconstruct(source, number, destination):
         raise ValueError("expected PDF or PPTX")
     extract(io.BytesIO(data), number, sheet)
     counts = dict(Counter(e.dxftype() for e in sheet.space))
-    report = dict(source=source.name, sha256=hashlib.sha256(data).hexdigest(),
+    digest = hashlib.sha256(data).hexdigest()
+    report = dict(schema="cad-reference-trace/v1", runtime=__version__,
+                  timestamp_utc=datetime.now(timezone.utc).isoformat(),
+                  operation="trace-reference", origin="reference_trace",
+                  artifact_role="draft", delivery_allowed=False, native_dimensions=0,
+                  source=source.name, sha256=digest,
                   page=number, units="paper mm", entities=counts,
+                  layers=dict(Counter(e.dxf.layer for e in sheet.space)),
                   status="needs_visual_review" if counts else "no_geometry",
                   warnings=sorted(sheet.warnings))
     destination.mkdir(parents=True, exist_ok=False)
     if counts:
         path = destination / "draft.dxf"
-        sheet.doc.saveas(path)
+        # Keep the role on the DXF itself so a detached or renamed trace
+        # cannot be treated as an independently verified drawing.
+        sheet.doc.appids.add(TRACE_APPID)
+        sheet.space[0].set_xdata(TRACE_APPID, [(1000, "draft/v1"), (1000, digest), (1071, number)])
+        with path.open("x", encoding="utf-8") as stream:
+            sheet.doc.write(stream)
         reopened = ezdxf.readfile(path)
-        if reopened.audit().has_errors or Counter(e.dxftype() for e in reopened.modelspace()) != counts:
+        if (reopened.audit().has_errors or not reopened.modelspace()[0].has_xdata(TRACE_APPID)
+                or Counter(e.dxftype() for e in reopened.modelspace()) != counts):
             raise ValueError("DXF round-trip failed")
-    (destination / "review.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        report["draft_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        record_export(path, operation="trace-reference", origin="reference_trace",
+                      artifact_role="draft", source_sha256=digest, page=number, entities=counts)
+    with (destination / "review.json").open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, ensure_ascii=False, indent=2)
     return report
+
+
+def trace_command(args):
+    try:
+        report = reconstruct(args.source, args.page, args.new_directory)
+    except Exception as error:
+        if isinstance(error, FileExistsError):
+            message = "输出目录已存在，请指定新目录。"
+        elif isinstance(error, OSError):
+            message = "无法读取源文件或写入新目录，请检查路径和权限。"
+        else:
+            message = "无法提取该页，请核对文件格式、页码、文件大小和加密状态。"
+        report = dict(operation="trace-reference", source=args.source.name, page=args.page,
+                      status="failed", delivery_allowed=False, error=type(error).__name__, message=message)
+    if getattr(args, "as_json", True):
+        print(json.dumps(report))
+    elif report["status"] == "needs_visual_review":
+        print(f"已生成纸面毫米草稿 {args.new_directory / 'draft.dxf'}，须核实比例、轮廓并重建原生尺寸。")
+    else:
+        print(report.get("message", "本页未提取到可编辑轮廓，请检查原件和 review.json。"))
+    return 0 if report["status"] == "needs_visual_review" else 2
 
 
 def main():
@@ -149,10 +210,7 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("page", type=int, help="1-based page or slide")
     parser.add_argument("new_directory", type=Path)
-    args = parser.parse_args()
-    report = reconstruct(args.source, args.page, args.new_directory)
-    print(json.dumps(report))
-    return 0 if report["entities"] else 2
+    return trace_command(parser.parse_args())
 
 
 if __name__ == "__main__":

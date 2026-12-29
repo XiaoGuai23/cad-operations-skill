@@ -21,10 +21,14 @@ def simplify(p, tolerance=1.2):
     return sorted(keep)
 
 
-def trace(gray):
+def trace(gray, visible=None):
     ink = gray < 155
-    if ink.mean() > .5:
+    if visible is not None and not visible.any():
+        return
+    if (ink if visible is None else ink[visible]).mean() > .5:
         ink = ~ink
+    if visible is not None:
+        ink &= visible
     mask = np.pad(ink.astype(np.uint8), 1)
     for _ in range(32):
         changed = False
@@ -63,5 +67,10 @@ def trace(gray):
                 if len(graph[nxt]) != 2 or nxt == start:
                     break
                 nxt = next(pt for pt in graph[nxt] if pt != prev)
-            if len(chain) >= 5:
+            # A few pixels between two nearby junctions can be a critical
+            # connector. Keep these while still filtering isolated specks and
+            # single edges inside residual blocks of solid ink.
+            bridge = (len(chain) >= 3 and len(graph[start]) >= 3 and
+                      len(graph[chain[-1]]) >= 3)
+            if len(chain) >= 5 or bridge:
                 yield chain, simplify(np.asarray(chain))

@@ -8,13 +8,11 @@ Evaluates both generated task DXFs and arbitrary user-uploaded DXF files across:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-import json
 from math import hypot, isclose, isfinite
 from pathlib import Path
 import re
 from typing import Any, Mapping
 
-import ezdxf
 from ezdxf import bbox
 
 from cad_skill_core.inspection.native_editability import inspect_native_editability
@@ -76,18 +74,45 @@ def score_dxf_drawing(
     custom_rubric: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
 ) -> RubricScoreReport:
     """Compute a deterministic 0-100 engineering quality score for a DXF file."""
+    return _score_dxf(dxf_path, audit_json_path=audit_json_path, custom_rubric=custom_rubric)
+
+
+def _score_dxf(
+    dxf_path: Path, *, draft_document=None, audit_json_path: Path | None = None,
+    custom_rubric: Mapping[str, Any] | list[Mapping[str, Any]] | None = None,
+) -> RubricScoreReport:
+    """Only an in-progress draft or lightweight review may reuse a parsed document.
+
+    The auditor can repair entities. Give it its own copy and leave both the
+    generation object and the shared read-only cache untouched. Formal scoring
+    always goes through score_dxf_drawing and reopens the saved file.
+    """
+    from copy import deepcopy
     path = Path(dxf_path)
-    doc = ezdxf.readfile(path)
+    from ..dxf_safety import read_dxf_private
+    from ..revision.common import sha256_file
+    from .workflow_records import read_object
+
+    path = path.expanduser().resolve(strict=True)
+    digest = sha256_file(path)
+    doc = read_dxf_private(path) if draft_document is None else deepcopy(draft_document)
     native_editability = inspect_native_editability(doc)
     msp = doc.modelspace()
     entities = list(msp)
 
     audit_data: dict[str, Any] | None = None
-    cand_audit = audit_json_path or (path.parent / "audit.json")
+    version = re.fullmatch(r"drawing(-v\d+)?\.dxf", path.name)
+    suffix = (version[1] or "") if version else ""
+    cand_audit = Path(audit_json_path) if audit_json_path else path.parent / f"audit{suffix}.json"
     if cand_audit.is_file():
         try:
-            audit_data = json.loads(cand_audit.read_text(encoding="utf-8"))
-        except Exception:
+            data = read_object(cand_audit.absolute())
+            if (any(a.get("sha256") == digest and Path(str(a.get("path", ""))).name == path.name
+                    for a in data.get("artifacts", []) if isinstance(a, dict))
+                    and isinstance(data.get("issues"), list)
+                    and all(isinstance(i,dict) for i in data["issues"])):
+                audit_data = data
+        except (OSError, ValueError, TypeError, RecursionError):
             audit_data = None
 
     recommendations: list[str] = []
@@ -197,7 +222,8 @@ def score_dxf_drawing(
     v_pass: list[str] = []
     v_ded: list[str] = []
 
-    ext = bbox.extents(entities)
+    # A suppressed label may have no text midpoint for ezdxf to decompose.
+    ext = bbox.extents(e for e in entities if e.dxftype() != "DIMENSION" or e.dxf.hasattr("text_midpoint"))
     span_x = float(ext.extmax.x - ext.extmin.x) if ext.has_data else 0.0
     span_y = float(ext.extmax.y - ext.extmin.y) if ext.has_data else 0.0
     if ext.has_data and isfinite(span_x) and isfinite(span_y) and span_x > 10.0 and span_y > 10.0:
@@ -218,7 +244,7 @@ def score_dxf_drawing(
             v_score -= loss
             v_ded.append(f"存在 {len(ortho_or_layout_errs)} 项视图投影或布局越界错误 (-{loss:g})")
     else:
-        v_pass.append("图面空间排布无越界异常")
+        recommendations.append("未找到与本图摘要相符的布局审计，需独立检查视图及图框。")
 
     dim_views = RubricDimensionScore(
         "layout_and_views",
@@ -262,7 +288,7 @@ def score_dxf_drawing(
             d_score -= loss
             d_ded.append(f"存在 {len(coll_errs)} 处标注或文字压线碰撞 (-{loss:g})")
     else:
-        d_pass.append("文字与尺寸分布可读")
+        recommendations.append("尺寸可读性须以当前图纸的碰撞复核结果为准。")
 
     dim_annots = RubricDimensionScore(
         "dimensions_and_annotations",
@@ -364,6 +390,14 @@ def score_dxf_drawing(
     if not native_editability["passed"]:
         final_score = min(final_score, 59.0)
         recommendations.append("原生图元验收失败：移除参考底图并重建可编辑几何。")
+    from .sheet_review import inspect_sheet
+    independent = inspect_sheet(doc, {}, formal=True, name=path.name, controlled=False)
+    defects = [one for one in independent["issues"] if one["severity"] == "error"]
+    if defects:
+        final_score = min(final_score, 59.0)
+        recommendations.extend(dict.fromkeys(i["message"] for i in defects))
+    if sha256_file(path) != digest:
+        raise ValueError("图纸在评分过程中已变化")
     grade, grade_zh = _grade_for_score(final_score)
     return RubricScoreReport(
         total_score=final_score,

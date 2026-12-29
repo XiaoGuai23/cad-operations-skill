@@ -288,11 +288,15 @@ def inspect_editability(doc, rules: EditabilityRules, *,
 
 
 def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
-                              dwg_entry: dict[str, Any] | None, *, libredwg_only: bool | None = None) -> dict[str, Any]:
+                              dwg_entry: dict[str, Any] | None, *, libredwg_only: bool | None = None,
+                              _required_reader: str | None = None,
+                              _native_driver: dict[str, Any] | None = None) -> dict[str, Any]:
     """An unbound check uses the file reader. Only explicit native acceptance can opt out."""
+    from cad_skill_core.cad_drivers.delivery_evidence import OFFLINE_ENGINE_DRIVERS
+
     evidence: dict[str, Any] = {"rules_sha256": binding["sha256"], "findings": [], "observations": {}}
-    if libredwg_only:
-        evidence["required_readback_driver"] = "libredwg"
+    if libredwg_only and _required_reader is None:
+        _required_reader = "libredwg"
     check = {
         "id": "project_editability", "title_zh": "项目 DWG 可编辑性规则",
         "category": "native_delivery", "required_for_tier": True, "applicable": True,
@@ -302,6 +306,14 @@ def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
     if dwg_entry is None:
         return check
     try:
+        if libredwg_only is False and _native_driver is None:
+            raise ValueError("Native readback requires a live, verified console selection")
+        if _required_reader is not None:
+            if (not libredwg_only or not isinstance(_required_reader, str)
+                    or _required_reader not in OFFLINE_ENGINE_DRIVERS):
+                raise ValueError("Invalid required DWG readback driver")
+            evidence["required_readback_driver"] = OFFLINE_ENGINE_DRIVERS[_required_reader]
+            evidence["required_readback_engine"] = _required_reader
         if not isinstance(dwg_entry, dict) or not dwg_entry.get("path") or not dwg_entry.get("sha256"):
             raise ValueError("delivered_dwg:invalid_binding")
         dwg = Path(dwg_entry["path"]).expanduser().resolve(strict=True)
@@ -320,8 +332,18 @@ def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
                 raise ValueError("delivered_dwg:sha256_changed")
             evidence["delivered_dwg_sha256"] = digest
             out_dir = stage / "readback"
-            options = {} if libredwg_only is None else {"libredwg_only": libredwg_only}
-            result = convert_dwg_to_dxf_verified(snapshot, out_dir, **options)
+            options: dict[str, Any] = {} if libredwg_only is None else {"libredwg_only": libredwg_only}
+            if _required_reader is not None:
+                options["_required_reader"] = _required_reader
+            if _native_driver is not None:
+                from cad_skill_core.cad_drivers.delivery_evidence import readback_via_selected_console
+
+                if libredwg_only is not False or _required_reader is not None:
+                    raise ValueError("Conflicting readback drivers")
+                evidence["native_console_driver"] = _native_driver.get("driver_id")
+                result = readback_via_selected_console(snapshot, out_dir, _native_driver)
+            else:
+                result = convert_dwg_to_dxf_verified(snapshot, out_dir, **options)
             if not isinstance(result, dict):
                 raise ValueError("Invalid DWG readback result")
             evidence["readback_driver"] = result.get("driver_id")
@@ -329,8 +351,11 @@ def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
                 evidence["error"] = result.get("message_zh") or result.get("error_code")
                 return check
             driver = result.get("driver_id")
-            if libredwg_only and result.get("status") == "succeeded" and driver != "libredwg":
-                raise ValueError("Unexpected DWG readback driver for a LibreDWG delivery")
+            engine = result.get("engine_id", driver)
+            evidence["readback_engine"] = engine
+            if (_required_reader is not None and result.get("status") == "succeeded"
+                    and (driver != evidence["required_readback_driver"] or engine != _required_reader)):
+                raise ValueError("Unexpected DWG readback driver or engine for this delivery")
             if (result.get("status") != "succeeded" or not isinstance(driver, str)
                     or driver.strip().lower() in {"", "dxf-passthrough"} or not result.get("dxf_path")):
                 raise ValueError(result.get("message_zh") or "DWG readback failed")
@@ -338,6 +363,11 @@ def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
             if readback.suffix.lower() != ".dxf" or not readback.is_relative_to(stage.resolve() / "readback"):
                 raise ValueError("DWG readback must be a DXF inside the isolated readback directory")
             evidence["readback_dxf_sha256"] = sha256_file(readback)
+            if _native_driver is not None and (
+                driver != evidence["native_console_driver"] or result.get("readback_dwg_sha256") != digest
+                or result.get("readback_dxf_sha256") != evidence["readback_dxf_sha256"]
+            ):
+                raise ValueError("Native readback binding changed")
             evidence["findings"] = inspect_editability(safe_readfile(readback), rules,
                                                         observations=evidence["observations"])
             if sha256_file(readback) != evidence["readback_dxf_sha256"]:

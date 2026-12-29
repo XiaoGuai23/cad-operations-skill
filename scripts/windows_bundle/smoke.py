@@ -11,7 +11,9 @@ from tempfile import TemporaryDirectory, gettempdir
 # These original builds implement --sandbox. Never execute an unrecognized
 # previous installer in an automated migration test.
 PREVIOUS={
+    "dad454e36ca7b63766ddbf04cd7c4bc7b6bc2ce93692c3278999e2d761b5abb7":"2.17.5",
     "1788a6459895374a5c131ec0c87dc94d8fb50a21085ac3b54fd2f02f13efac95":"2.17.4",
+    "f0942fb933c17cc237ac4b97ce52dff00500347b82c0b84a89d246754eae5f6a":"2.17.3",
     "15ea248a5a0920714762311bd1fd38d68353d4c9c20011660c85bf9152b97c45":"2.16.1",
     "3cc9dd26797e9f556d7d33b7bb4cff8f53346d49f899dcd3eeddb3a90b162381":"2.16.1 SW1",
     "5edb67871cba08da0c058c184b9dc4bb03c86e35c51688628ffc984576a77ec6":"2.17.0",
@@ -37,7 +39,9 @@ def check_manifest(root):
             continue
         doc=(root/name/"SKILL.md").read_text("utf-8-sig")
         require("name: "+name in doc and "图框" in doc and "cad-skill.exe" in doc
-                and doc.count("**Windows 整合包")==1 and doc.count("**本机出图偏好")<=1, name)
+                and doc.count("**Windows 整合包")==1 and doc.count("**本机出图偏好")<=1
+                and "--runtime-info" in doc and "$cadHome" in doc
+                and "--doctor" in doc and raw["bundle_id"] in doc, name)
         if name in {"cad-operations","cad-2d-geometry","cad-font-annotation"}:
             require("local-drawing.md" in doc and "cad-cn.exe" in doc,name)
     for rel,value in combined.items():
@@ -88,6 +92,28 @@ doc.saveas(sys.argv[2])
             "GEAR_RIM_CONTOUR_MISSING" in {e["code"] for e in blocked["gear_contours"]["issues"]},blocked)
     require((sha(good),sha(bad))==before,"Read-only checks changed the gear drawings")
 
+def check_trace_cli(run, app, home):
+    source = home / "样图 一.pdf"
+    folder = home / "转绘 草稿"
+    cad = app / "cad-skill.exe"
+    run(app / "python-cad.exe", "-c",
+        "import sys; from reportlab.pdfgen.canvas import Canvas; "
+        "c=Canvas(sys.argv[1]); c.rect(20,25,120,90); c.circle(80,65,30); c.save()", source)
+    report = json.loads(run(cad, "trace-reference", source, "1", folder, "--json"))
+    draft = folder / "draft.dxf"
+    require(report["status"] == "needs_visual_review" and report["delivery_allowed"] is False
+            and report["entities"] == {"CIRCLE": 1, "LINE": 4}
+            and report["sha256"] == sha(source) and report["draft_sha256"] == sha(draft)
+            and json.loads((folder / "review.json").read_bytes()) == report, "Trace evidence mismatch")
+    copy = home / "重命名.dxf"
+    copy.write_bytes(draft.read_bytes())
+    rejected = json.loads(run(cad, "acceptance", copy, "--tier", "delivery", "--no-native",
+                              "--allow-pending", "--json", expected=1))
+    require(not rejected["delivery_allowed"] and "REFERENCE_TRACE_DRAFT" in
+            {i["code"] for i in rejected["workflow"]["issues"]}, "Trace released as drawing")
+    print("PASS reference trace, page and DXF hashes, renamed draft blocked", flush=True)
+
+
 def check_installer(exe,home,previous=None):
     if previous is not None:
         label=PREVIOUS.get(sha(previous))
@@ -100,7 +126,7 @@ def check_installer(exe,home,previous=None):
     win=Path(os.environ["SystemRoot"])
     env={k:os.environ[k] for k in ("SystemDrive","SystemRoot","WINDIR","ComSpec","PROCESSOR_ARCHITECTURE",
          "PROCESSOR_IDENTIFIER","NUMBER_OF_PROCESSORS","OS","PATHEXT") if k in os.environ}
-    env.update(USERPROFILE=str(home),HOME=str(home),CODEX_HOME=str(home/".codex"),
+    env.update(USERPROFILE=str(home),HOME=str(home),CODEX_HOME=str(home/".codex"),CAD_SKILL_SANDBOX="1",
         HOMEDRIVE=home.drive,HOMEPATH=str(home)[len(home.drive):],
         TEMP=str(tmp),TMP=str(tmp),TMPDIR=str(tmp),LOCALAPPDATA=str(home/"LocalAppData"),
         APPDATA=str(home/"AppData"),PATH=os.pathsep.join([str(win/"System32"),str(win)]))
@@ -174,8 +200,45 @@ def check_installer(exe,home,previous=None):
     proof=json.loads(next(line[5:] for line in initial.splitlines() if line.startswith("TEST ")))
     require(proof["dwg"]=="AC1032" and proof["dimensions"]==1 and proof["bylayer"] and proof["layers"]==8,proof)
     require(proof["gear_sections"]==2,proof)
+    require(proof["verified_engines"]==["libredwg","acadsharp"] and proof["backup_programs"],proof)
     cad=app/"cad-skill.exe"
     info=json.loads(run(cad,"--bundle-info"))
+    doctor_report=json.loads(run(cad,"--doctor","--json"))
+    require(doctor_report==info and info["active"]==active and info["status"] in ("ok","review"),
+            "Read-only bundle reports disagree")
+    fields=("bundle_id","version","active","command","runtime","python","core","python_isolated")
+    expected_identity={key:info[key] for key in fields}
+    require(Path(expected_identity["command"])==cad and
+            Path(expected_identity["python"])==app/"v"/active/"py/python.exe" and
+            Path(expected_identity["core"])==app/"v"/active/"py/pkgs/cad_skill_core/__init__.py",
+            "Unexpected runtime command, interpreter or module location")
+    # Runtime-only selection must work with no usable host configuration.
+    original_codex=env["CODEX_HOME"]
+    env["CODEX_HOME"]="relative-unusable-codex-home"
+    try:
+        for args in (("--runtime-info",),("--runtime-info","--json")):
+            raw=run(cad,*args)
+            require(raw.isascii() and len(raw.splitlines())==1 and json.loads(raw)==expected_identity,
+                    "Private runtime diagnostic consulted a host or returned unrelated fields")
+    finally:
+        env["CODEX_HOME"]=original_codex
+    metadata=app/"v"/active/"py/pkgs"/("cad_operations_skill-"+version+".dist-info")/"METADATA"
+    if os.name=="nt" and not str(metadata).startswith("\\\\"):
+        metadata=Path("\\\\?\\"+str(metadata))
+    original_meta=metadata.read_bytes()
+    try:
+        metadata.write_bytes(b"Metadata-Version: 2.1\nName: cad-operations-skill\nVersion: 0.0.0\n")
+        error=json.loads(run(cad,"--runtime-info",expected=1))
+        require(error.get("status")=="error" and "runtime" not in error,"Stale runtime identity was accepted")
+    finally:
+        metadata.write_bytes(original_meta)
+    require(json.loads(run(cad,"--runtime-info"))==expected_identity,"Restored runtime identity mismatch")
+    require(all(r["manifest_matches"] and r["cad-delivery-copy"]=="absent" and len(r["skills"])==10
+                and set(r["skills"].values())=={"current"} for r in info["registration"].values()),
+            "Installed skill roots and private runtime disagree")
+    require(info["python_isolated"] and all(info["launcher_integrity"].values())
+            and info["conversion"]["available_engines"]==["libredwg","libredwg-alt","acadsharp"],
+            "Missing private engines or launcher isolation")
     require(info["version"]==version and info["bundle_id"]==f"CAD-Skill-{version}-Win64" and
             Path(info["runtime"])==app/"v"/active and not info["guide_differences"] and
             not info["native_desktop_checked"] and proof["bundle_id"]==info["bundle_id"],info)
@@ -195,6 +258,7 @@ def check_installer(exe,home,previous=None):
         require(f["sha256"]==sha(home/"SW 建模"/f["name"]),"Invalid SolidWorks project artifact")
     require(run(cad,"--version")=="cad-skill "+version,"CLI version mismatch")
     check_gear_cli(run,app,home)
+    check_trace_cli(run,app,home)
     tests = Path(__file__).resolve().parents[2] / "runtime/cad-2d-skill/tests"
     for filename in ("test_mechanical_trace.py", "test_reference_checklist.py"):
         run(app/"python-cad.exe", "-c",
