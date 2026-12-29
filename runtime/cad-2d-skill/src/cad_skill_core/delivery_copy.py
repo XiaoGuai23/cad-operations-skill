@@ -27,7 +27,7 @@ def _read_dwg(path: Path) -> dict:
     # DXF output cannot establish the original DWG's security and signature state.
     reader = native_ops._find_libredwg_cli("dwgread")
     if reader is None or reader.name.lower() != "dwgread.exe" or not verified_cli(reader):
-        raise ValueError("DWG 副本属性核验需要整合包内已校验的 dwgread.exe。普通格式转换仍可尝试备用引擎，属性核验请用整合包修复后重试。")
+        raise ValueError("DWG 副本属性核验需要 Windows 64 位整合包内已校验的 dwgread.exe。普通格式转换仍可尝试备用引擎，属性核验请用整合包修复后重试。")
     try:
         output = subprocess.run(
             [str(reader), "-O", "JSON", path.name], cwd=path.parent,
