@@ -38,6 +38,19 @@ def _module(name):
 
 
 class CompatibilityEntryTests(unittest.TestCase):
+    def test_version_bound_guides_from_the_published_2180_bundle_can_migrate(self):
+        # The archived workflow checks both version and bundle_id in PowerShell.
+        # Keeping that old guide can reject a working installation after upgrade.
+        published = {
+            "drawing-workflow.md": "5e6e56d361414865d972ba197005ebf296ae503f933317d6d923a7fcb6037e28",
+            "solidworks-mcp.md": "e5825cf68287ba0c2fbbe1faf4d6ad7ea44bac79d0209e8617f1c9e79f2676e6",
+            "unified-acceptance-and-delivery.md": "b794bbb59a6386851c9da444f8b4a9edfcba1d568bf1b2c6e5f2adb3a88afb80",
+        }
+        legacy = json.loads((BUNDLE / "legacy.json").read_bytes())
+        for name, digest in published.items():
+            with self.subTest(guide=name):
+                self.assertIn(digest, legacy.get("cad-operations/references/" + name, []))
+
     def test_unbound_python_stops_before_loading_an_external_package(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)

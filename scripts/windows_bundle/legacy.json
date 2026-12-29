@@ -133,7 +133,14 @@
   ],
   "cad-operations/references/solidworks-mcp.md": [
     "b67a29c7ce90d7dfa72f85cc387b1814ebd4d39cf53bf34adc2a7cf56d14c44b",
-    "3715c0789978a22333e7c64678f757397fbe6cdc80413470f7165f2284f0b3a2"
+    "3715c0789978a22333e7c64678f757397fbe6cdc80413470f7165f2284f0b3a2",
+    "e5825cf68287ba0c2fbbe1faf4d6ad7ea44bac79d0209e8617f1c9e79f2676e6"
+  ],
+  "cad-operations/references/drawing-workflow.md": [
+    "5e6e56d361414865d972ba197005ebf296ae503f933317d6d923a7fcb6037e28"
+  ],
+  "cad-operations/references/unified-acceptance-and-delivery.md": [
+    "b794bbb59a6386851c9da444f8b4a9edfcba1d568bf1b2c6e5f2adb3a88afb80"
   ],
   "cad-operations/references/local-cad-environment.md": [
     "7cd62fcc97c141d1a9a02d1611d14949ea545fb5d492408666a83fc65a41b7f5"
