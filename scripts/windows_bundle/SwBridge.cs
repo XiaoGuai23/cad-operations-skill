@@ -6,6 +6,8 @@ using System.Text;
 using System.Linq;
 using System.Globalization;
 using System.Collections.Generic;
+using System.Dynamic;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text.RegularExpressions;
@@ -164,6 +166,284 @@ namespace CadSkill.Native
         internal Parameter(string role,string key,double mm) { Role=role; Key=key; Millimeters=mm; }
     }
 
+    // Local patch: late-bound COM proxy.
+    // The C# DLR binder asks a raw SolidWorks __ComObject for ITypeInfo and fails with
+    // TYPE_E_ELEMENTNOTFOUND (0x8002802B) on every dynamic member access, although the
+    // type library lookup itself works. Reflection InvokeMember uses IDispatch
+    // GetIDsOfNames/Invoke directly and works for both methods and properties.
+    internal sealed class RefInt { internal int Value; internal RefInt(int value) { Value = value; } }
+    internal sealed class RefBool { internal bool Value; internal RefBool(bool value) { Value = value; } }
+    internal sealed class RefDouble { internal double Value; internal RefDouble(double value) { Value = value; } }
+    internal sealed class DispatchNull { }
+
+    [ComImport, Guid("00020400-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IDispatchNative {
+        [PreserveSig] int GetTypeInfoCount(out uint pctinfo);
+        [PreserveSig] int GetTypeInfo(uint iTInfo, uint lcid, out IntPtr ppTInfo);
+        [PreserveSig] int GetIDsOfNames(ref Guid riid, [MarshalAs(UnmanagedType.LPArray, ArraySubType=UnmanagedType.LPWStr)] string[] rgszNames, uint cNames, uint lcid, [Out, MarshalAs(UnmanagedType.LPArray)] int[] rgDispId);
+        [PreserveSig] int Invoke(int dispIdMember, ref Guid riid, uint lcid, ushort wFlags, IntPtr pDispParams, IntPtr pVarResult, IntPtr pExcepInfo, out uint puArgErr);
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeDispParams {
+        internal IntPtr rgvarg;
+        internal IntPtr rgdispidNamedArgs;
+        internal uint cArgs;
+        internal uint cNamedArgs;
+    }
+
+    internal sealed class ComProxy : DynamicObject {
+        internal readonly object Target;
+        internal ComProxy(object target) { Target = target; }
+
+        // Plain .NET stand-ins used by tests (and any non-COM object) go through normal reflection.
+        static object InvokeNet(object target, string name, object[] args) {
+            int n = args == null ? 0 : args.Length;
+            object[] plain = new object[n];
+            for (int i = 0; i < n; i++) {
+                object a = args[i];
+                if (a is RefInt) plain[i] = ((RefInt)a).Value;
+                else if (a is RefBool) plain[i] = ((RefBool)a).Value;
+                else if (a is RefDouble) plain[i] = ((RefDouble)a).Value;
+                else if (a is DispatchNull) plain[i] = null;
+                else plain[i] = Unwrap(a);
+            }
+            object result;
+            try {
+                result = target.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, target, plain);
+            } catch (TargetInvocationException e) {
+                if (e.InnerException != null) throw e.InnerException;
+                throw;
+            }
+            for (int i = 0; i < n; i++) {
+                object a = args[i];
+                if (a is RefInt) ((RefInt)a).Value = Convert.ToInt32(plain[i], CultureInfo.InvariantCulture);
+                else if (a is RefBool) ((RefBool)a).Value = Convert.ToBoolean(plain[i], CultureInfo.InvariantCulture);
+                else if (a is RefDouble) ((RefDouble)a).Value = Convert.ToDouble(plain[i], CultureInfo.InvariantCulture);
+            }
+            return Wrap(result);
+        }
+
+        // Local patch: invoke through IDispatch with explicit VARIANT types so [out]/[in,out]
+        // parameters (VT_PTR to VT_I4/VT_BOOL/VT_R8) and typed null dispatch arguments work.
+        internal static object InvokeTyped(object target, string name, params object[] args) {
+            object raw = Unwrap(target);
+            if (!Marshal.IsComObject(raw)) return InvokeNet(raw, name, args);
+            IDispatchNative disp = (IDispatchNative)raw;
+            Guid iid = Guid.Empty;
+            int[] ids = new int[1];
+            int hr = disp.GetIDsOfNames(ref iid, new string[] { name }, 1, 0, ids);
+            if (hr != 0) throw new COMException("IDispatch.GetIDsOfNames failed for " + name, hr);
+            int n = args == null ? 0 : args.Length;
+            IntPtr variantBlock = Marshal.AllocHGlobal(Math.Max(1, n) * 24);
+            byte[] zeros = new byte[Math.Max(1, n) * 24];
+            Marshal.Copy(zeros, 0, variantBlock, zeros.Length);
+            var cleanups = new List<Action>();
+            var outSlots = new List<KeyValuePair<object, IntPtr>>();
+            IntPtr resultPtr = Marshal.AllocHGlobal(24);
+            Marshal.Copy(new byte[24], 0, resultPtr, 24);
+            IntPtr excepPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(CT.EXCEPINFO)));
+            Marshal.StructureToPtr(new CT.EXCEPINFO(), excepPtr, false);
+            IntPtr paramsPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeDispParams)));
+            try {
+                // IDispatch DISPPARAMS arguments are in reverse order.
+                for (int i = 0; i < n; i++) {
+                    IntPtr p = IntPtr.Add(variantBlock, (n - 1 - i) * 24);
+                    object a = args[i];
+                    if (a == null) {
+                        Marshal.WriteInt16(p, 0, 0); // VT_EMPTY
+                    } else if (a is DispatchNull) {
+                        Marshal.WriteInt16(p, 0, 9); // VT_DISPATCH, null pointer
+                        Marshal.WriteIntPtr(p, 8, IntPtr.Zero);
+                    } else if (a is RefInt) {
+                        IntPtr mem = Marshal.AllocHGlobal(4); Marshal.WriteInt32(mem, ((RefInt)a).Value);
+                        cleanups.Add(() => { Marshal.FreeHGlobal(mem); });
+                        Marshal.WriteInt16(p, 0, (short)(0x4000 | 3)); // VT_BYREF|VT_I4
+                        Marshal.WriteIntPtr(p, 8, mem);
+                        outSlots.Add(new KeyValuePair<object, IntPtr>(a, mem));
+                    } else if (a is RefBool) {
+                        IntPtr mem = Marshal.AllocHGlobal(2); Marshal.WriteInt16(mem, (short)(((RefBool)a).Value ? -1 : 0));
+                        cleanups.Add(() => { Marshal.FreeHGlobal(mem); });
+                        Marshal.WriteInt16(p, 0, (short)(0x4000 | 11)); // VT_BYREF|VT_BOOL
+                        Marshal.WriteIntPtr(p, 8, mem);
+                        outSlots.Add(new KeyValuePair<object, IntPtr>(a, mem));
+                    } else if (a is RefDouble) {
+                        IntPtr mem = Marshal.AllocHGlobal(8); Marshal.WriteInt64(mem, BitConverter.DoubleToInt64Bits(((RefDouble)a).Value));
+                        cleanups.Add(() => { Marshal.FreeHGlobal(mem); });
+                        Marshal.WriteInt16(p, 0, (short)(0x4000 | 5)); // VT_BYREF|VT_R8
+                        Marshal.WriteIntPtr(p, 8, mem);
+                        outSlots.Add(new KeyValuePair<object, IntPtr>(a, mem));
+                    } else if (a is string) {
+                        IntPtr bstr = Marshal.StringToBSTR((string)a);
+                        cleanups.Add(() => { Marshal.FreeBSTR(bstr); });
+                        Marshal.WriteInt16(p, 0, 8); // VT_BSTR
+                        Marshal.WriteIntPtr(p, 8, bstr);
+                    } else if (a is bool) {
+                        Marshal.WriteInt16(p, 0, 11); // VT_BOOL
+                        Marshal.WriteInt16(p, 8, (short)((bool)a ? -1 : 0));
+                    } else if (a is int) {
+                        Marshal.WriteInt16(p, 0, 3); // VT_I4
+                        Marshal.WriteInt32(p, 8, (int)a);
+                    } else if (a is short) {
+                        Marshal.WriteInt16(p, 0, 2); // VT_I2
+                        Marshal.WriteInt16(p, 8, (short)a);
+                    } else if (a is double) {
+                        Marshal.WriteInt16(p, 0, 5); // VT_R8
+                        Marshal.WriteInt64(p, 8, BitConverter.DoubleToInt64Bits((double)a));
+                    } else if (Marshal.IsComObject(a)) {
+                        IntPtr pd = IntPtr.Zero;
+                        try { pd = Marshal.GetIDispatchForObject(a); } catch { }
+                        if (pd != IntPtr.Zero) {
+                            cleanups.Add(() => { Marshal.Release(pd); });
+                            Marshal.WriteInt16(p, 0, 9); // VT_DISPATCH
+                            Marshal.WriteIntPtr(p, 8, pd);
+                        } else {
+                            IntPtr pu = Marshal.GetIUnknownForObject(a);
+                            cleanups.Add(() => { Marshal.Release(pu); });
+                            Marshal.WriteInt16(p, 0, 13); // VT_UNKNOWN
+                            Marshal.WriteIntPtr(p, 8, pu);
+                        }
+                    } else {
+                        throw new InvalidOperationException("Unsupported IDispatch argument type: " + a.GetType().FullName);
+                    }
+                }
+                NativeDispParams dp = new NativeDispParams();
+                dp.rgvarg = variantBlock;
+                dp.cArgs = (uint)n;
+                Marshal.StructureToPtr(dp, paramsPtr, false);
+                Guid iid2 = Guid.Empty;
+                uint argErr;
+                hr = disp.Invoke(ids[0], ref iid2, 0, 1, paramsPtr, resultPtr, excepPtr, out argErr);
+                if (hr != 0) {
+                    string message = null;
+                    try {
+                        var ex = (CT.EXCEPINFO)Marshal.PtrToStructure(excepPtr, typeof(CT.EXCEPINFO));
+                        if (ex.bstrDescription != null) message = ex.bstrDescription;
+                    } catch { }
+                    throw new COMException(message ?? ("SOLIDWORKS IDispatch.Invoke failed: " + name), hr);
+                }
+                for (int k = 0; k < outSlots.Count; k++) {
+                    object slot = outSlots[k].Key; IntPtr mem = outSlots[k].Value;
+                    if (slot is RefInt) ((RefInt)slot).Value = Marshal.ReadInt32(mem);
+                    else if (slot is RefBool) ((RefBool)slot).Value = Marshal.ReadInt16(mem) != 0;
+                    else if (slot is RefDouble) ((RefDouble)slot).Value = BitConverter.Int64BitsToDouble(Marshal.ReadInt64(mem));
+                }
+                short vt = Marshal.ReadInt16(resultPtr, 0);
+                IntPtr val = Marshal.ReadIntPtr(resultPtr, 8);
+                if (vt == 0 || vt == 1) return null;
+                if (vt == 3) return Marshal.ReadInt32(resultPtr, 8);
+                if (vt == 2) return Marshal.ReadInt16(resultPtr, 8);
+                if (vt == 11) return Marshal.ReadInt16(resultPtr, 8) != 0;
+                if (vt == 5) return BitConverter.Int64BitsToDouble(Marshal.ReadInt64(resultPtr, 8));
+                if (vt == 8) { string s = Marshal.PtrToStringBSTR(val); Marshal.FreeBSTR(val); return s; }
+                if (vt == 9 || vt == 13) {
+                    if (val == IntPtr.Zero) return null;
+                    object o = Marshal.GetObjectForIUnknown(val);
+                    Marshal.Release(val);
+                    return Wrap(o);
+                }
+                throw new InvalidOperationException("Unsupported IDispatch result VARIANT type " + vt + " for " + name);
+            } finally {
+                foreach (var c in cleanups) { try { c(); } catch { } }
+                Marshal.FreeHGlobal(paramsPtr);
+                Marshal.FreeHGlobal(excepPtr);
+                Marshal.FreeHGlobal(resultPtr);
+                Marshal.FreeHGlobal(variantBlock);
+            }
+        }
+
+        static bool IsDispatchMissing(COMException e) {
+            uint hr = (uint)e.HResult;
+            return hr == 0x80020003u || hr == 0x80020006u || hr == 0x8002802Bu;
+        }
+        internal static object Wrap(object value) {
+            if (value == null) return null;
+            if (value is ComProxy) return value;
+            if (Marshal.IsComObject(value)) return new ComProxy(value);
+            Array arr = value as Array;
+            if (arr != null && arr.Rank == 1) {
+                Type et = arr.GetType().GetElementType();
+                if (!et.IsValueType && et != typeof(string) && et != typeof(decimal) && et != typeof(DateTime)) {
+                    object[] wrapped = new object[arr.Length];
+                    for (int i = 0; i < arr.Length; i++) wrapped[i] = Wrap(arr.GetValue(i));
+                    return wrapped;
+                }
+            }
+            return value;
+        }
+        internal static object Unwrap(object value) {
+            ComProxy p = value as ComProxy;
+            if (p != null) return p.Target;
+            object[] arr = value as object[];
+            if (arr != null) {
+                bool hasProxy = false;
+                for (int i = 0; i < arr.Length; i++) if (arr[i] is ComProxy) { hasProxy = true; break; }
+                if (hasProxy) {
+                    object[] unwrapped = new object[arr.Length];
+                    for (int i = 0; i < arr.Length; i++) unwrapped[i] = Unwrap(arr[i]);
+                    return unwrapped;
+                }
+            }
+            return value;
+        }
+        static object[] UnwrapArgs(object[] args) {
+            if (args == null) return null;
+            object[] result = new object[args.Length];
+            for (int i = 0; i < args.Length; i++) result[i] = Unwrap(args[i]);
+            return result;
+        }
+        static object InvokeOn(object target, string name, BindingFlags flags, object[] args) {
+            try {
+                return target.GetType().InvokeMember(name, flags, null, target, args);
+            } catch (TargetInvocationException e) {
+                if (e.InnerException != null) throw e.InnerException;
+                throw;
+            }
+        }
+        public override bool TryGetMember(GetMemberBinder binder, out object result) {
+            try {
+                result = Wrap(InvokeOn(Target, binder.Name, BindingFlags.GetProperty, null));
+                return true;
+            } catch (COMException e) {
+                if (!IsDispatchMissing(e)) throw;
+                result = Wrap(InvokeOn(Target, binder.Name, BindingFlags.InvokeMethod, new object[0]));
+                return true;
+            }
+        }
+        public override bool TrySetMember(SetMemberBinder binder, object value) {
+            InvokeOn(Target, binder.Name, BindingFlags.SetProperty, new object[] { Unwrap(value) });
+            return true;
+        }
+        public override bool TryInvokeMember(InvokeMemberBinder binder, object[] args, out object result) {
+            object[] callArgs = UnwrapArgs(args);
+            try {
+                object value = InvokeOn(Target, binder.Name, BindingFlags.InvokeMethod, callArgs);
+                if (callArgs != null && args != null) {
+                    for (int i = 0; i < args.Length; i++) args[i] = callArgs[i];
+                }
+                result = Wrap(value);
+                return true;
+            } catch (COMException e) {
+                if ((args == null || args.Length == 0) && IsDispatchMissing(e)) {
+                    result = Wrap(InvokeOn(Target, binder.Name, BindingFlags.GetProperty, null));
+                    return true;
+                }
+                throw;
+            }
+        }
+        public override bool TryGetIndex(GetIndexBinder binder, object[] indexes, out object result) {
+            result = Wrap(InvokeOn(Target, "Item", BindingFlags.GetProperty, UnwrapArgs(indexes)));
+            return true;
+        }
+        public override bool TrySetIndex(SetIndexBinder binder, object[] indexes, object value) {
+            object[] all = new object[indexes.Length + 1];
+            for (int i = 0; i < indexes.Length; i++) all[i] = Unwrap(indexes[i]);
+            all[indexes.Length] = Unwrap(value);
+            InvokeOn(Target, "Item", BindingFlags.SetProperty, all);
+            return true;
+        }
+        public override string ToString() { return Target.ToString(); }
+    }
+
     // Read the installed constants by name. A guessed ordinal must never toggle a different preference.
     internal static class SwConstants {
         [DllImport("oleaut32.dll", CharSet=CharSet.Unicode, PreserveSig=false)]
@@ -273,6 +553,7 @@ namespace CadSkill.Native
             return Objects(data).Select(v=>Convert.ToDouble(v, CultureInfo.InvariantCulture)).ToArray();
         }
         static bool Same(object a,object b) {
+            a=ComProxy.Unwrap(a); b=ComProxy.Unwrap(b);
             if (a==null || b==null) return false;
             if (Object.ReferenceEquals(a,b)) return true;
             if (!Marshal.IsComObject(a) || !Marshal.IsComObject(b)) return false;
@@ -339,7 +620,9 @@ namespace CadSkill.Native
         static void FeatureHealth(dynamic f,Report r) {
             Plan.Require(!(bool)f.IsSuppressed(),"原生特征被压缩："+(string)f.Name);
             bool warning=false;
-            int code=(int)f.GetErrorCode2(out warning);
+            RefBool warningRef=new RefBool(false);
+            int code=(int)ComProxy.InvokeTyped((object)f,"GetErrorCode2",warningRef);
+            warning=warningRef.Value;
             if(code!=0) {
                 string message=(string)f.Name+" 的 SOLIDWORKS 特征状态码为 "+code+"。";
                 if(warning) r.Warn(message); else throw new BridgeError(message);
@@ -364,7 +647,10 @@ namespace CadSkill.Native
             doc.ClearSelection2(true);
             dynamic face=s.Parent==null ? null : SupportFace(Solid(),s.Z);
             s.UsedOffset=s.Parent!=null && face==null;
-            if(face!=null) Plan.Require((bool)face.Select4(false,null),"无法选择承载顶面。");
+            if(face!=null) {
+                object selData=MakeSelectData();
+                Plan.Require((bool)face.Select4(false,selData),"无法选择承载顶面。");
+            }
             else Plan.Require((bool)((dynamic)front).Select2(false,0),"无法选择初始 XY 基准面。");
             doc.SketchManager.InsertSketch(true);
             dynamic sk=doc.SketchManager.ActiveSketch;
@@ -373,8 +659,16 @@ namespace CadSkill.Native
             s.Reversed=s.Boss ? !xy.Positive : (s.Through ? xy.Positive : !xy.Positive);
             return xy;
         }
-        static void Select(object item,bool append) {
-            Plan.Require(item!=null && (bool)((dynamic)item).Select4(append,null),"未能选取草图实体。");
+        object MakeSelectData() {
+            // SolidWorks Select4 rejects a null SelectData through IDispatch; the offline test
+            // stand-ins are plain .NET classes without SelectionManager and accept null.
+            object raw=ComProxy.Unwrap((object)doc);
+            if(!Marshal.IsComObject(raw)) return null;
+            return (object)doc.SelectionManager.CreateSelectData();
+        }
+        void Select(object item,bool append) {
+            object selData=MakeSelectData();
+            Plan.Require(item!=null && (bool)((dynamic)item).Select4(append,selData),"未能选取草图实体。");
         }
         void Relation(string type,params object[] selection) {
             Guard();
@@ -449,9 +743,15 @@ namespace CadSkill.Native
             return Convert.ToDouble(raw,CultureInfo.InvariantCulture)*1000;
         }
         static bool Near(double a,double b) { return Math.Abs(a-b)<=Math.Max(1e-5,Math.Abs(b)*1e-8); }
+        static bool BoolValue(object value) {
+            if(value is bool) return (bool)value;
+            if(value is int) return (int)value!=0;
+            if(value is short) return (short)value!=0;
+            return Convert.ToBoolean(value,CultureInfo.InvariantCulture);
+        }
         static void CheckDimension(dynamic target, double mm, string label) {
             Plan.Require(target!=null && Near(Mm((object)target),mm),"尺寸回读不符："+label);
-            Plan.Require(!(bool)target.ReadOnly && (int)target.DrivenState==2,"尺寸不是可改的驱动尺寸："+label);
+            Plan.Require(!BoolValue((object)target.ReadOnly) && (int)target.DrivenState==2,"尺寸不是可改的驱动尺寸："+label);
         }
         void WithSilentDimensions(Action create) {
             Guard();
@@ -555,7 +855,9 @@ namespace CadSkill.Native
                     doc.ClearSelection2(true);
                     for(int i=0;i<req.Entities.Length;i++) Select(req.Entities[i],i!=0);
                     int error=-1;
-                    dynamic display=doc.Extension.AddSpecificDimension(req.X,req.Y,0.0,req.Kind,out error);
+                    RefInt addDimError=new RefInt(-1);
+                    dynamic display=ComProxy.InvokeTyped((object)doc.Extension,"AddSpecificDimension",req.X,req.Y,0.0,req.Kind,addDimError);
+                    error=addDimError.Value;
                     Plan.Require(display!=null && error==0,"添加 "+s.Name+" 的草图尺寸失败："+req.Role+"，错误码 "+error+"。");
                     dynamic d=display.GetDimension2(0);
                     CheckDimension((object)d,req.Value,s.Name+" / "+req.Role);
@@ -760,17 +1062,34 @@ namespace CadSkill.Native
             var b=new double[6];
             for(int n=0;n<6;n++) {
                 double sign=n<3?-1:1, x=0,y=0,z=0;
-                bool ok=(bool)body.GetExtremePoint(n%3==0?sign:0.0,n%3==1?sign:0.0,n%3==2?sign:0.0,out x,out y,out z);
+                RefDouble rx=new RefDouble(0),ry=new RefDouble(0),rz=new RefDouble(0);
+                bool ok=(bool)ComProxy.InvokeTyped((object)body,"GetExtremePoint",n%3==0?sign:0.0,n%3==1?sign:0.0,n%3==2?sign:0.0,rx,ry,rz);
+                x=rx.Value; y=ry.Value; z=rz.Value;
                 Plan.Require(ok,"无法确定原生实体的几何极点。");
                 b[n]=(n%3==0?x:n%3==1?y:z)*1000;
             }
             return b;
         }
         static void PartFile(string file) {
-            byte[] signature={0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1};
+            byte[] signature={0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1}; // legacy OLE2, pre-2015
+            byte[] marker={0x14,0x00,0x06,0x00,0x08,0x00}; // modern SOLIDWORKS block container, 2015+
             Plan.Require(File.Exists(file) && (File.GetAttributes(file)&FileAttributes.ReparsePoint)==0,"未生成本地零件文件。");
             using(var stream=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
-                Plan.Require(stream.Length>=512 && signature.All(b=>stream.ReadByte()==b),"零件文件不完整，或不是原生复合文档。");
+                Plan.Require(stream.Length>=512,"零件文件不完整，或不是原生SOLIDWORKS文档。");
+                byte[] head=new byte[64];
+                int read=0; while(read<head.Length) { int n=stream.Read(head,read,head.Length-read); if(n<=0) break; read+=n; }
+                bool legacy=read>=8 && signature.All(b=>true) && Enumerable.Range(0,8).All(i=>head[i]==signature[i]);
+                bool modern=read>=8 && head[4]==0 && head[5]==0 && head[6]==0 && head[7]==4;
+                if(modern) {
+                    bool found=false;
+                    for(int i=0;i+marker.Length<=read;i++) {
+                        bool same=true;
+                        for(int j=0;j<marker.Length;j++) if(head[i+j]!=marker[j]) { same=false; break; }
+                        if(same) { found=true; break; }
+                    }
+                    modern=found;
+                }
+                Plan.Require(legacy||modern,"零件文件不完整，或不是原生SOLIDWORKS文档。");
             }
         }
         static string Fingerprint(string file) {
@@ -818,8 +1137,11 @@ namespace CadSkill.Native
             Plan.Require(!File.Exists(path) && !Directory.Exists(path),"暂存目录已有同名零件。");
             int error=0,warning=0;
             bool ok;
-            if(modern) ok=(bool)doc.Extension.SaveAs3(path,0,1,null,null,out error,out warning);
-            else ok=(bool)doc.Extension.SaveAs(path,0,1,null,out error,out warning);
+            RefInt saveError=new RefInt(0),saveWarning=new RefInt(0);
+            DispatchNull noData=new DispatchNull();
+            if(modern) ok=(bool)ComProxy.InvokeTyped((object)doc.Extension,"SaveAs3",path,0,1,noData,noData,saveError,saveWarning);
+            else ok=(bool)ComProxy.InvokeTyped((object)doc.Extension,"SaveAs",path,0,1,noData,saveError,saveWarning);
+            error=saveError.Value; warning=saveWarning.Value;
             report.Data["save_errors"]=error; report.Data["save_warnings"]=warning;
             if(warning!=0) report.Warn("保存时 SOLIDWORKS 返回警告位掩码 "+warning+"。");
             Plan.Require(ok && error==0,"零件保存失败，SOLIDWORKS 错误位掩码 "+error+"。");
@@ -861,15 +1183,18 @@ namespace CadSkill.Native
             CheckNotOpen(path);
             int error=0,warning=0;
             currentPath=path;
-            doc=app.OpenDoc6(path,1,1,"",out error,out warning);
+            RefInt openError=new RefInt(0),openWarning=new RefInt(0);
+            doc=ComProxy.InvokeTyped((object)app,"OpenDoc6",path,1,1,"",openError,openWarning);
+            error=openError.Value; warning=openWarning.Value;
             report.Data["open_errors"]=error; report.Data["open_warnings"]=warning;
             if(warning!=0) report.Warn("重开时 SOLIDWORKS 返回警告位掩码 "+warning+"。");
             Plan.Require(doc!=null && error==0 && EqualPath((string)doc.GetPathName(),path),
                 "无法重开本次保存的零件，SOLIDWORKS 错误位掩码 "+error+"。");
             Plan.Require(!originals.Any(o=>Same(o,(object)doc)),"重开时解析到已有文档，操作终止。");
             if(!Same((object)doc,(object)app.ActiveDoc)) {
-                int activateError=0;
-                object actual=app.ActivateDoc3(Path.GetFileName(path),false,1,out activateError);
+                RefInt activateRef=new RefInt(0);
+                object actual=ComProxy.InvokeTyped((object)app,"ActivateDoc3",Path.GetFileName(path),false,1,activateRef);
+                int activateError=activateRef.Value;
                 Plan.Require(Same(actual,(object)doc) && activateError==0,"无法激活新零件。");
             }
             Guard();
@@ -1065,7 +1390,7 @@ namespace CadSkill.Native
             try {
                 object application=Marshal.GetActiveObject("SldWorks.Application");
                 if(application==null) throw new BridgeError("没有可连接的 SOLIDWORKS 经典桌面会话。","unavailable");
-                return application;
+                return ComProxy.Wrap(application);
             } catch(COMException e) {
                 throw new BridgeError("未连接到正在运行的 SOLIDWORKS 经典桌面版。请先打开软件并确认双方以同一用户和权限运行。COM 0x"+
                     e.ErrorCode.ToString("X8",CultureInfo.InvariantCulture)+"。","unavailable");

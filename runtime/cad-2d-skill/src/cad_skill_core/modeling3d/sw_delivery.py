@@ -109,8 +109,13 @@ def _verified(details: dict, plan: Path, target: Path) -> bool:
     if details.get("sha256") != _digest(target):
         return False
     with target.open("rb") as stream:
-        if stream.read(8) != bytes.fromhex("d0cf11e0a1b11ae1"):
-            return False
+        head = stream.read(64)
+    # Legacy parts are OLE2 compound files; SOLIDWORKS 2015+ writes its own block
+    # container: file_id, version 00 00 00 04 at bytes 4..7, then block marker 14 00 06 00 08 00.
+    legacy_header = head[:8] == bytes.fromhex("d0cf11e0a1b11ae1")
+    modern_header = head[4:8] == b"\x00\x00\x00\x04" and b"\x14\x00\x06\x00\x08\x00" in head
+    if not (legacy_header or modern_header):
+        return False
     design = json.loads(plan.read_text("utf-8"))
     steps = design["features"]
     circles = sum(len(f["centers"]) for f in design["features"] if f["profile"] == "circle")
