@@ -1,6 +1,6 @@
-# CAD Skill 2.17.6 · Windows x64 一键整合包
+# CAD Skill 2.18.0 · Windows x64 一键整合包
 
-在 Windows 10 或 11 x64 上使用 `CAD-Skill-2.17.6-Win64.exe`。电脑需有 .NET Framework 4.8。整合包自带私有 Python、十个技能、DXF/DWG 转换工具、PDF 处理、CAD Studio 和 SOLIDWORKS 工作树。安装可离线完成，无需另装 Python、.NET SDK 或桌面 CAD。
+在 Windows 10 或 11 x64 上使用 `CAD-Skill-2.18.0-Win64.exe`。电脑需有 .NET Framework 4.8。整合包自带私有 Python、十个技能、DXF/DWG 转换工具、PDF 处理、CAD Studio 和 SOLIDWORKS 工作树。安装可离线完成，无需另装 Python、.NET SDK 或桌面 CAD。
 
 ## 安装或更新
 
@@ -13,7 +13,7 @@
 修复模式在 CODEX_HOME 生效的 AGENTS.override.md 或 AGENTS.md 中更新带标记的 CAD 优先调用说明。保留标记外内容，不改模型、权限和项目配置。损坏的标记或不支持的编码会停止更新。重启 Codex 并新建会话后生效。该指引不能覆盖项目或用户的明确要求。备份在安装目录的 history 下，可用对应 restore.cmd 撤销。
 
 ```powershell
-Get-FileHash -LiteralPath '.\CAD-Skill-2.17.6-Win64.exe' -Algorithm SHA256
+Get-FileHash -LiteralPath '.\CAD-Skill-2.18.0-Win64.exe' -Algorithm SHA256
 ```
 
 **安装器未签名。** Windows 可能显示未知发布者。SHA-256 可以确认文件是否与发布记录一致，无法证明发布者身份。来源不明确或摘要不符时停止运行。保留系统安全防护。安装器不替换 AutoCAD 文件，不更改桌面 CAD 的签名或授权，也不更改 `.dwg`、`.py` 文件关联。商业软件、授权和项目所需字体由用户提供。
@@ -47,7 +47,7 @@ if ([string]$cadHome -notmatch '^[A-Za-z]:[\\/]') { throw '需要使用已核准
 
 `--runtime-info` 只读所选整合包，不检查用户技能注册、MCP 客户端配置、快捷方式、外部 PATH 或桌面 CAD。它用包内 Python 核对实际加载的运行代码、版本记录及三个命令启动器。成功时退出码为 0，并输出一行 JSON。加 `--json` 结果相同。
 
-核对 `version` 为 `2.17.6`、`bundle_id` 为 `CAD-Skill-2.17.6-Win64`、`command` 为所选根目录下的 `cad-skill.exe`。`runtime` 应指向同一目录下的 `v\<active>`，`python` 和 `core` 分别指向其中的 `py\python.exe` 和 `py\pkgs\cad_skill_core\__init__.py`，并且 `python_isolated` 为 `true`。非零退出、无法解析 JSON 或路径不符时停止。保留报告，核对当前版本，不自动切到默认目录、旧版、PATH 或其他项目环境。
+核对 `version` 为 `2.18.0`、`bundle_id` 为 `CAD-Skill-2.18.0-Win64`、`command` 为所选根目录下的 `cad-skill.exe`。`runtime` 应指向同一目录下的 `v\<active>`，`python` 和 `core` 分别指向其中的 `py\python.exe` 和 `py\pkgs\cad_skill_core\__init__.py`，并且 `python_isolated` 为 `true`。非零退出、无法解析 JSON 或路径不符时停止。保留报告，核对当前版本，不自动切到默认目录、旧版、PATH 或其他项目环境。
 
 ### 核对用户注册、绑定和转换能力
 
@@ -61,7 +61,7 @@ if ([string]$cadHome -notmatch '^[A-Za-z]:[\\/]') { throw '需要使用已核准
 
 | 报告字段 | 如何判断 |
 | --- | --- |
-| `bundle_id`、`active`、`runtime`、`python` | `bundle_id` 应为 `CAD-Skill-2.17.6-Win64`。运行目录末级对应 `active`，解释器位于该目录的 `py` 下。 |
+| `bundle_id`、`active`、`runtime`、`python` | `bundle_id` 应为 `CAD-Skill-2.18.0-Win64`。运行目录末级对应 `active`，解释器位于该目录的 `py` 下。 |
 | `python_isolated`、`launcher_integrity` | 前者应为 `true`，后者列出的六个入口均应为 `true`。 |
 | `skill_roots`、`registration`、`guide_differences` | 核对实际技能目录及清单。差异项的 `file` 是本机文件，`reference` 是随包参考文件。另有独立 `cad-delivery-copy` 指引时，核对它是否仍会选择旧版便携目录。 |
 | `bindings`、`path_resolution` | 查看快捷方式和客户端状态，以及外部 PATH 的静态命中结果。检查会跳过部分位置，不能判断 PowerShell 函数和别名。 |
@@ -132,14 +132,14 @@ python -I -B -X utf8 scripts/windows_bundle/build.py
 python -I -B -X utf8 scripts/windows_bundle/build.py --offline
 ```
 
-`--cache` 和 `--out` 可指定缓存与输出目录。`--work` 需使用无旧 `payload` 的工作目录。`--stage-only` 仅准备文件，需同时提供 `--work`，不会生成发布用 EXE。默认成品是 `dist\CAD-Skill-2.17.6-Win64.exe`。
+`--cache` 和 `--out` 可指定缓存与输出目录。`--work` 需使用无旧 `payload` 的工作目录。`--stage-only` 仅准备文件，需同时提供 `--work`，不会生成发布用 EXE。默认成品是 `dist\CAD-Skill-2.18.0-Win64.exe`。
 
 `dependencies.lock.json` 锁定 Python 依赖，`build_converter.py` 从固定源码构建 ACadSharp 3.8.67，并记录兼容性改动和组件摘要。许可资料位于版本目录下的 `licenses`。技能由 `sync_agent_skills.py` 平铺生成，`overlay` 仅提供兼容入口。不要把个人配置、图纸或定制文件摘要写入公开素材和 `legacy.json`。
 
 完整构建会检查语法、运行安装模块单测与工作树桥接模拟测试，再用 `smoke.py` 在独立临时目录执行新装、DWG 回读、齿轮漏线、工作树、再次安装及回退检查。测试还会让 `CODEX_HOME` 暂时无效，确认 `--runtime-info` 仍能返回所选目录，并验证它会拒绝错误的包版本记录。通过后才复制到成品目录。以下命令可分别复测，双引擎故障和旧版升级验收需另行运行。
 
 ```powershell
-$exe = '.\dist\CAD-Skill-2.17.6-Win64.exe'
+$exe = '.\dist\CAD-Skill-2.18.0-Win64.exe'
 python -I -B -X utf8 -m unittest discover -s scripts/windows_bundle/tests -p 'test_*.py'
 python -I -B -X utf8 scripts/windows_bundle/smoke.py $exe
 python -I -B -X utf8 scripts/windows_bundle/tests/verify_engines.py $exe
@@ -160,7 +160,7 @@ python -I -B -X utf8 scripts/windows_bundle/tests/verify_workflow.py $exe --sha2
 另准备经过核验的 2.17.5 原始安装包。在 `$old` 中填入实际位置。
 
 ```powershell
-$exe = '.\dist\CAD-Skill-2.17.6-Win64.exe'
+$exe = '.\dist\CAD-Skill-2.18.0-Win64.exe'
 $old = '.\dist\CAD-Skill-2.17.5-Win64.exe'
 python -I -B -X utf8 scripts/windows_bundle/tests/verify_bindings.py $exe $old
 python -I -B -X utf8 scripts/windows_bundle/smoke.py $exe --previous $old
@@ -169,3 +169,17 @@ python -I -B -X utf8 scripts/windows_bundle/smoke.py $exe --previous $old
 `verify_bindings.py` 检查外部 Python 和 PATH 冲突、用户级 MCP 与快捷方式、重复安装、旧运行目录损坏拦截及还原。`smoke.py` 可重复添加 `--previous`，支持脚本中已登记摘要的 2.17.5、2.17.4、2.17.3、2.17.2、2.17.1、2.17.0 和 2.16.1 普通版、SW1。测试不安装到实际用户目录，也不调用桌面 CAD。
 
 构建脚本打印整包 SHA-256，不签名或发布。分发前复核文件清单、依赖和许可。若另行签名，应重新计算最终 EXE 的 SHA-256，并在发布页提供对应摘要。
+
+## Studio AI
+
+在本机打开 CAD Studio，导入 DXF 或 DWG，进入模型空间后点选或框选 1 至 64 个图元。选择左侧「AI 改图」，填入具体要求，例如「把选中的孔从直径 12 改为 16，孔心保持不变」。图纸单位、目标和数值需自行核对。
+
+- **Codex · MCP**　将窗口显示的本机地址作为 Streamable HTTP MCP 服务连接到客户端，路径为 `/api/studio/ai/mcp`。在 Studio 创建任务，把任务指令复制给 Codex。服务只提供 `cad_studio_get_task` 和 `cad_studio_submit_plan`，凭任务编号读写方案。没有访问文件或直接落图的工具。任务保存于当前服务内存中，15 分钟后失效，重启后需重新连接当前地址。已有的通用 `/mcp` 服务仍可独立使用。
+- **独立模型 · API**　选择接口协议，核对基础地址和模型 ID，然后按需填写模型密钥。支持 OpenAI Chat Completions、Responses、Anthropic Messages、Gemini generateContent 和 Ollama chat 的非流式 JSON 文本回复。第三方网关需兼容所选协议。允许公网 HTTPS 和本机回环地址，默认不跟随重定向。密钥只用于本次请求。顶部访问密钥只用于 Studio 本身。
+- **手动交换**　不支持上述协议的模型，可复制提示词，再粘贴模型生成的 JSON 方案。不要求模型直接访问电脑。
+
+点击发送后，指定模型会收到指令、选中图元编号及可用单位。文件路径、图纸内容和基线摘要不会自动发送。指令内请勿填写密钥或涉密图纸信息。外部服务可能计费。工作台只在本机允许改图时启用 AI 接口。
+
+仅支持改孔径、改长度、平移、修改普通文字、倒角和圆角。模型每次最多提议 16 步。核对操作清单和红绿预演，点击确认才会生成新副本。选区或源文件变化要重新预演。原有交付要求继续生效。复杂代理对象、未开放接口的服务及无法返回规定格式的模型无法保证兼容。
+
+**English**  Select geometry, open AI revision and use the current local MCP endpoint with Codex, provide a compatible API endpoint and model ID, or paste a JSON plan. Only the instruction, selected handles and available units go to the model. Verify the destination and costs first. Check the visual preview before confirming a new copy.

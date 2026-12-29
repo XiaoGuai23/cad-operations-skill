@@ -639,6 +639,8 @@
       }
       if (typeof cmdPaletteOpen2D !== "undefined" && cmdPaletteOpen2D) return;
       if (e.key === "Enter" && typeof activeDryRunPreview2D !== "undefined" && activeDryRunPreview2D && !isTextEntryTarget2D(e.target)) {
+        // An AI preview needs an explicit activation of its confirmation button.
+        if (activeDryRunPreview2D.snapshot?.aiReview) return;
         e.preventDefault();
         if (!e.repeat) confirmDryRunPreview2D();
         return;

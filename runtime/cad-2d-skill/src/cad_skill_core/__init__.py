@@ -1,5 +1,5 @@
 """Shared core for the CAD Operations multi-discipline runtime."""
 
-__version__ = "2.17.6"
+__version__ = "2.18.0"
 
 __all__ = ["__version__"]

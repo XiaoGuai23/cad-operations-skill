@@ -1299,7 +1299,8 @@ _SHOWCASE_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="code-head">
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button class="btn sm active" id="tabBtnOne" onclick="switchInstallTab('oneline', this)" data-zh="⚡ 一行安装 Skill / uvx" data-en="⚡ One-Line Install / uvx">⚡ 一行安装 Skill / uvx</button>
-            <button class="btn sm" id="tabBtnWeb" onclick="switchInstallTab('web', this)" data-zh="🛠️ 启动本地 Studio (macOS/Linux/Win)" data-en="🛠️ Launch Studio (macOS/Linux/Win)">🛠️ 启动本地 Studio (macOS/Linux/Win)</button>
+            <a class="btn primary sm studio-link" id="quickOpenStudio" href="/studio?zone=all&amp;tab=mech2d" data-zh="🛠️ 打开 CAD Studio" data-en="🛠️ Open CAD Studio">🛠️ 打开 CAD Studio</a>
+            <button class="btn sm" id="tabBtnWeb" onclick="switchInstallTab('web', this)" data-zh="查看启动命令" data-en="Show launch commands">查看启动命令</button>
             <button class="btn sm" id="tabBtnCli" onclick="switchInstallTab('cli', this)" data-zh="🧪 复现公开示例" data-en="🧪 Reproduce Examples">🧪 复现公开示例</button>
             <button class="btn sm" id="tabBtnMcp" onclick="switchInstallTab('mcp', this)" data-zh="🔌 配置 MCP 智能体" data-en="🔌 Configure MCP">🔌 配置 MCP 智能体</button>
           </div>
@@ -1353,6 +1354,10 @@ uvx --from git+https://github.com/XiaoGuai23/cad-operations-skill cad-skill mcp-
     if (!ON_LOCAL_SERVER) {
       document.querySelectorAll("a.studio-link").forEach(a => {
         a.href = `${GH_REPO_BASE}#launch-local-studio`;
+        a.dataset.zh = a.id === "quickOpenStudio" || a.id === "btnTopStudio"
+          ? "📖 查看 CAD Studio 启动说明" : a.dataset.zh.replace(/\s*→$/, "") + " · 启动说明";
+        a.dataset.en = a.id === "quickOpenStudio" || a.id === "btnTopStudio"
+          ? "📖 CAD Studio launch guide" : a.dataset.en.replace(/\s*→$/, "") + " · Launch guide";
       });
       if (ON_GITHUB_PAGES) {
         document.querySelectorAll("a.doc-link").forEach(a => {

@@ -115,6 +115,7 @@
         <div class="entity-list" id="revEntityList"></div>
 
         <div class="sec-title">第 3 步：零代码局部修改操作</div>
+        <button type="button" id="aiRevisionEntry" class="secondary" aria-haspopup="dialog">AI 改图 · 使用选中图元规划修改</button>
         <div class="field full">
           <label>改图动作</label>
           <select id="revOpKind" data-change="render-rev-op-params">
@@ -143,6 +144,8 @@
           <button type="button" class="secondary" data-action="export-dwg" style="flex:1;">⬇ 导出当前图纸为 .dwg 工作副本</button>
         </div>
       `;
+      const aiEntry = document.getElementById("aiRevisionEntry");
+      if (aiEntry) aiEntry.onclick = () => document.getElementById("studioAiOpen").click();
       renderEntityList();
       renderRevOpParams();
       if (typeof renderRedlineCloseoutCardsStudio === "function" && typeof redlineCloseoutItems2D !== "undefined" && Array.isArray(redlineCloseoutItems2D) && redlineCloseoutItems2D.length) {
@@ -524,6 +527,10 @@
 
     async function executeRevision(dryRun, frozenSnapshot = null) {
       if (executeRevision._inFlight) return;
+      if (typeof activeDryRunPreview2D !== "undefined" && activeDryRunPreview2D?.snapshot?.aiReview) {
+        setAlert("请先使用画布上的「确认应用 AI 方案」或「取消预演」。", "warn");
+        return;
+      }
       if (!revState.sha256) { setAlert("请先上传或导入一份 DXF 图纸", "error"); return; }
       if (typeof isPaperSpaceLayoutActive2D === "function" && isPaperSpaceLayoutActive2D()) {
         const ok = await switchLayout2D("Model");

@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory, gettempdir
 # These original builds implement --sandbox. Never execute an unrecognized
 # previous installer in an automated migration test.
 PREVIOUS={
+    "574c2730f47bc811d51284adda8e83e21aa0fba7352f3b83f4f2657d3d9e30ac":"2.17.6",
     "dad454e36ca7b63766ddbf04cd7c4bc7b6bc2ce93692c3278999e2d761b5abb7":"2.17.5",
     "1788a6459895374a5c131ec0c87dc94d8fb50a21085ac3b54fd2f02f13efac95":"2.17.4",
     "f0942fb933c17cc237ac4b97ce52dff00500347b82c0b84a89d246754eae5f6a":"2.17.3",
@@ -145,6 +146,9 @@ def check_installer(exe,home,previous=None):
     roots=[home/host/"skills" for host in (".codex",".agents")]
     def install():
         run(exe,"--sandbox",home)
+        guide = (app/"使用说明.txt").read_text("utf-8-sig")
+        require(guide == Path(__file__).with_name("Welcome.txt").read_text("utf-8-sig"),
+                "Installed guide differs from the bundled instructions and author details")
         return [check_manifest(r) for r in roots]
     def history():
         return set((app/"history").glob("*/restore.cmd"))

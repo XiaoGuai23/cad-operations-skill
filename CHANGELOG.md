@@ -1,5 +1,13 @@
 # CAD Operations Skill 更新记录
 
+## v2.18.0 · Studio AI 改图与启动修复
+
+[一键下载 Windows x64 整合包](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.18.0/CAD-Skill-2.18.0-Win64.exe) · [SHA256SUMS.txt](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.18.0/SHA256SUMS.txt)
+
+- 在本机 Studio 选择图元，通过 Codex 的 MCP 连接或自选兼容接口生成改图方案，也可以粘贴模型返回的 JSON。预演后手动确认，写入独立副本。六种操作的范围和限制见[接入说明](scripts/windows_bundle/README.md)。
+- 修复本地导览页启动按钮只切换命令的问题。安装完成页可以重新打开已经启动的工作台，浏览器启动失败时显示访问地址。新增作者抖音号及复制入口。
+- 细化参数面板、任务状态和复制反馈。尊重减少动态效果设置，保持图纸画布和打印样式不变。
+
 ## v2.17.6 · 安装入口、绘图验收和 DWG 容错
 
 [一键下载 Windows x64 整合包](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.6/CAD-Skill-2.17.6-Win64.exe) · [SHA256SUMS.txt](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.17.6/SHA256SUMS.txt) · [安装与诊断](scripts/windows_bundle/README.md)

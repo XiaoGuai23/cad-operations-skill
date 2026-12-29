@@ -1,6 +1,6 @@
 # 绘图、复核和正式交付
 
-本流程适用于 2.17.6 的二维出图和文件验收。机械任务可从 DrawingSpec 开始。电气、建筑、暖通、道路桥梁和给排水沿用各自的绘制入口与专业规则，再对要交付的文件运行统一验收。机械零件的壁厚和三视图要求有适用范围。
+本流程适用于 2.18.0 的二维出图和文件验收。机械任务可从 DrawingSpec 开始。电气、建筑、暖通、道路桥梁和给排水沿用各自的绘制入口与专业规则，再对要交付的文件运行统一验收。机械零件的壁厚和三视图要求有适用范围。
 
 ## 选定本次安装
 
@@ -15,7 +15,7 @@ if ([string]$cadHome -notmatch '^[A-Za-z]:[\\/]') { throw '需要使用已核准
 $cad = Join-Path $cadHome 'cad-skill.exe'
 $cadInfo = & $cad --runtime-info | ConvertFrom-Json -ErrorAction Stop
 if ($LASTEXITCODE -ne 0 -or $cadInfo.command -ne $cad -or
-    $cadInfo.bundle_id -ne 'CAD-Skill-2.17.6-Win64' -or $cadInfo.version -ne '2.17.6' -or
+    $cadInfo.bundle_id -ne 'CAD-Skill-2.18.0-Win64' -or $cadInfo.version -ne '2.18.0' -or
     $cadInfo.active -notmatch '^r[0-9a-f]{12}$' -or
     $cadInfo.runtime -ne (Join-Path $cadHome "v\$($cadInfo.active)") -or
     $cadInfo.python_isolated -ne $true -or

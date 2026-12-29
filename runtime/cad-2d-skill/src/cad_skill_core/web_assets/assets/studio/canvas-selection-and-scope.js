@@ -549,6 +549,11 @@
       if (typeof dryRunOverlay2D !== "undefined") dryRunOverlay2D = activeDryRunPreview2D;
       const bar = document.getElementById("dryRunPreviewBar2D");
       const sumEl = document.getElementById("dryRunSummary2D");
+      const confirmBtn = document.getElementById("btnDryRunConfirm2D");
+      if (confirmBtn) {
+        confirmBtn.textContent = frozenSnap?.aiReview ? "确认应用 AI 方案" : "✅ 确认应用 (Enter)";
+        confirmBtn.title = frozenSnap?.aiReview ? "核对预演，点击确认生成新版本" : "确认应用预演变更 (Enter)";
+      }
       const sm = safeDiff.summary || {};
       const afterCnt = (safeDiff.preview_after_primitives || []).length || ((sm.added || 0) + (sm.modified || 0));
       const beforeCnt = (safeDiff.ghost_before_primitives || []).length || ((sm.deleted || 0) + (sm.modified || 0));

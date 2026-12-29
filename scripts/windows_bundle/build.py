@@ -340,6 +340,14 @@ def runtime_identity(payload, destination):
         "    internal static readonly string[] Files = new string[] {\n"
         "        "+",\n        ".join(rows)+"\n    };\n}\n")
 
+def author_douyin(payload):
+    # Keep the completion screen and the installed 使用说明.txt in sync.
+    guide = (payload / "Welcome.txt").read_text("utf-8-sig")
+    rows = [line.split() for line in guide.splitlines() if line.strip().startswith("作者抖音号")]
+    if len(rows) != 1 or len(rows[0]) != 2 or not re.fullmatch(r"[0-9]{1,15}", rows[0][1]):
+        raise ValueError("Expected a single numeric 作者抖音号 in Welcome.txt")
+    return rows[0][1]
+
 def finish(payload,work,version,out,validate=False):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("The Windows package requires a numeric release version")
@@ -365,7 +373,7 @@ def finish(payload,work,version,out,validate=False):
     info=work/"BuildInfo.cs"
     put(info,'internal static class BuildInfo { public const string Version="'+version+'";'+
         'public const string Payload="'+digest(path)+'"; public const string Index="'+digest(catalog)+'";'+
-        'public const long Bytes='+str(size)+'L; }')
+        'public const long Bytes='+str(size)+'L; public const string Douyin="'+author_douyin(payload)+'"; }')
     out.mkdir(exist_ok=True,parents=True)
     name="CAD-Skill-"+version+"-Win64.exe"
     dest=out/name

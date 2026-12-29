@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -18,7 +19,11 @@ internal sealed class InstallerWindow : Form
     private readonly string appRoot, version;
     private readonly ActionButton primary, secondary;
     private readonly TextBox details;
+    private readonly LinkLabel douyin;
     private readonly System.Windows.Forms.Timer tick;
+    private Process studioProcess;
+    private MemoryMappedFile readySignal;
+    private string studioUrl;
     private readonly Icon windowIcon;
     private readonly Font buttonFont, detailFont;
     private readonly object gate = new object();
@@ -87,6 +92,7 @@ internal sealed class InstallerWindow : Form
         details.ForeColor = Ink;
         details.ShortcutsEnabled = true;
         Controls.AddRange(new Control[] { primary, secondary, details });
+        douyin = Contact("作者抖音号", BuildInfo.Douyin);
 
         tick = new System.Windows.Forms.Timer();
         tick.Interval = 70;
@@ -102,6 +108,37 @@ internal sealed class InstallerWindow : Form
 
     private string Verb { get { return upgrade ? "更新" : "安装"; } }
 
+    private LinkLabel Contact(string label, string value)
+    {
+        string text = label + "  " + value;
+        var link = new LinkLabel {
+            Bounds = Box(18, 356, PanelWidth - 36, 44), TabIndex = 3,
+            Visible = false, Font = detailFont, BackColor = Color.White,
+            ForeColor = Ink, LinkColor = Blue, TextAlign = ContentAlignment.MiddleCenter,
+            Text = text + "   复制", AccessibleName = "复制" + label + " " + value
+        };
+        link.LinkArea = new LinkArea(text.Length + 3, 2);
+        link.LinkClicked += delegate {
+            try
+            {
+                Clipboard.SetText(value);
+                link.Text = text + "   已复制";
+                link.LinkArea = new LinkArea(text.Length + 3, 3);
+            }
+            catch (System.Runtime.InteropServices.ExternalException)
+            {
+                MessageBox.Show(this, "剪贴板正忙，请稍后重试。也可从安装目录的使用说明.txt 复制号码。",
+                    "复制失败", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        };
+        link.Leave += delegate {
+            link.Text = text + "   复制";
+            link.LinkArea = new LinkArea(text.Length + 3, 2);
+        };
+        Controls.Add(link);
+        return link;
+    }
+
     private void ShowPage(Stage page, string message)
     {
         stage = page;
@@ -110,6 +147,12 @@ internal sealed class InstallerWindow : Form
         bool more = complete || error;
         bool hasNote = more && note.Length > 0;
         SuspendLayout();
+        douyin.Visible = complete;
+        if (complete && illustration != null)
+        {
+            illustration.Dispose();
+            illustration = null;
+        }
         primary.Visible = stage != Stage.Busy;
         primary.Enabled = stage != Stage.Busy;
         primary.Text = complete ? "打开 CAD Studio" : error ? "重试" : "一键" + Verb;
@@ -155,18 +198,73 @@ internal sealed class InstallerWindow : Form
     {
         try
         {
+            if (studio && studioProcess != null)
+            {
+                if (!studioProcess.HasExited)
+                {
+                    if (studioUrl != null)
+                        using (Process browser = Process.Start(new ProcessStartInfo(studioUrl) { UseShellExecute = true })) { }
+                    return;
+                }
+                ForgetStudio();
+            }
             string target = studio ? Path.Combine(appRoot, "CAD Studio.exe") : appRoot;
             if (studio ? !File.Exists(target) : !Directory.Exists(target))
                 throw new FileNotFoundException("未找到" + (studio ? " CAD Studio。" : "安装目录。"));
             ProcessStartInfo psi = new ProcessStartInfo(target);
             psi.UseShellExecute = !studio;
             psi.WorkingDirectory = appRoot;
-            using (Process p = Process.Start(psi)) { }
+            if (!studio)
+            {
+                using (Process p = Process.Start(psi)) { }
+                return;
+            }
+            string token = Guid.NewGuid().ToString("N");
+            readySignal = MemoryMappedFile.CreateNew(@"Local\CADStudio-" + token, 4);
+            psi.EnvironmentVariables["CAD_STUDIO_READY_ID"] = token;
+            studioProcess = Process.Start(psi);
+            primary.Enabled = false;
+            primary.Text = "正在启动工作台，请保留服务窗口";
+            tick.Interval = 400;
+            tick.Start();
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, ex.Message, "无法打开", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            if (studio && studioProcess == null) ForgetStudio();
+            string hint = studio && studioUrl != null ? "\n请将以下地址复制到浏览器\n" + studioUrl : "";
+            MessageBox.Show(this, ex.Message + hint, "无法打开", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
+    }
+
+    // Disposing a process handle never stops the user's workbench.
+    private void ForgetStudio()
+    {
+        tick.Stop();
+        if (studioProcess != null) studioProcess.Dispose();
+        if (readySignal != null) readySignal.Dispose();
+        studioProcess = null;
+        readySignal = null;
+        studioUrl = null;
+    }
+
+    private void CheckStudio()
+    {
+        if (studioProcess.HasExited)
+        {
+            ForgetStudio();
+            primary.Text = "工作台已退出，点击重新启动";
+            primary.Enabled = true;
+            return;
+        }
+        if (readySignal == null) return;
+        int port;
+        using (var view = readySignal.CreateViewAccessor()) port = view.ReadInt32(0);
+        if (port < 1 || port > 65535) return;
+        readySignal.Dispose();
+        readySignal = null;
+        studioUrl = "http://127.0.0.1:" + port + "/studio";
+        primary.Text = "重新打开工作台  ·  127.0.0.1:" + port;
+        primary.Enabled = true;
     }
 
     private void BeginInstall()
@@ -226,6 +324,11 @@ internal sealed class InstallerWindow : Form
     // Only the UI timer touches controls. Bursty progress updates share one slot.
     private void OnTick(object sender, EventArgs args)
     {
+        if (stage == Stage.Complete && studioProcess != null)
+        {
+            CheckStudio();
+            return;
+        }
         bool done, error;
         lock (gate)
         {
@@ -268,7 +371,11 @@ internal sealed class InstallerWindow : Form
     {
         if (disposing)
         {
-            if (tick != null) tick.Dispose();
+            if (tick != null)
+            {
+                ForgetStudio();
+                tick.Dispose();
+            }
             if (illustration != null) illustration.Dispose();
             if (windowIcon != null) windowIcon.Dispose();
             if (buttonFont != null) buttonFont.Dispose();
@@ -463,7 +570,14 @@ internal sealed class InstallerWindow : Form
         }
         Brand.Symbol(g, new RectangleF(25, 31, 40, 40), false);
         Type(g, "CAD Skill", Latin, 24, true, Color.White, new RectangleF(74, 29, 202, 42), StringAlignment.Near);
+        GraphicsState part = g.Save();
+        if (stage == Stage.Complete)
+        {
+            g.TranslateTransform(PanelWidth * .06f, 0);
+            g.ScaleTransform(.88f, .88f);
+        }
         DrawPart(g);
+        g.Restore(part);
         Color pale = Color.FromArgb(213, 232, 255);
         using (var sep = new Pen(Color.FromArgb(74, 207, 228, 255)))
             g.DrawLine(sep, 31, 429, PanelWidth-31, 429);

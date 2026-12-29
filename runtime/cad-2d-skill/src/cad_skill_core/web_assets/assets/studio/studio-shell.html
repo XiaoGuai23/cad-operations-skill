@@ -29,7 +29,7 @@
       <button class="ghost" type="button" id="btnJobsDrawer" aria-pressed="false" title="查看、恢复或取消后台异步任务队列">⏳ 任务队列</button>
       <button class="ghost" type="button" id="btnCommandPalette" aria-pressed="false" title="打开全局命令面板 (Ctrl+K / ⌘K)">⌘K 命令面板</button>
       <button class="ghost" type="button" id="btnShortcutsHelp" aria-pressed="false" title="键盘快捷键速查 (?)">⌨ 快捷键</button>
-      <input id="apiKeyInput" class="api-key" type="password" name="cad-api-key" autocomplete="off" aria-label="API Key（可选）" placeholder="可选 API Key" />
+      <input id="apiKeyInput" class="api-key" type="password" name="cad-api-key" autocomplete="off" aria-label="Studio 访问密钥（可选）" placeholder="Studio 访问密钥" title="工作台访问密钥（可选）。模型密钥请在 AI 改图中填写。" />
     </div>
   </header>
 
@@ -39,6 +39,9 @@
       <button class="studio-rail-button" id="studioDrawerToggle" type="button" aria-controls="studioParameterDrawer" aria-expanded="false">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16M8 3v6m8 0v6m-5 0v6"/></svg>
         <span>参数</span>
+      </button>
+      <button class="studio-rail-button" id="studioAiOpen" type="button" aria-haspopup="dialog" title="使用 Codex 或独立模型规划局部改图">
+        <strong>AI</strong><span>改图</span>
       </button>
     </nav>
     <aside class="sidebar studio-parameter-drawer" id="studioParameterDrawer" aria-labelledby="studioDrawerTitle" hidden>
@@ -258,6 +261,54 @@
     </section>
   </main>
 
+  <dialog id="studioAi" aria-labelledby="aiHeading">
+    <div class="ai-head">
+      <h2 id="aiHeading">AI 局部改图</h2>
+      <button type="button" id="aiClose" aria-label="关闭 AI 改图">关闭</button>
+    </div>
+    <p id="aiScope"></p>
+    <button type="button" id="aiSelect">选择图元</button>
+    <div id="aiModes" class="ai-pair">
+      <button type="button" id="aiCodex" aria-pressed="true">Codex · MCP</button>
+      <button type="button" id="aiIndependent" aria-pressed="false">独立模型 · API</button>
+    </div>
+    <div id="aiProviderFields" hidden>
+      <div class="ai-pair">
+        <label>接口协议<select id="aiProvider">
+          <option value="openai">OpenAI 兼容 · Chat</option>
+          <option value="responses">OpenAI Responses</option>
+          <option value="anthropic">Anthropic Messages</option>
+          <option value="gemini">Google Gemini</option>
+          <option value="ollama">Ollama 本机模型</option>
+        </select></label>
+        <label>模型 ID<input id="aiModel" autocomplete="off" spellcheck="false" placeholder="服务商提供的模型名称" /></label>
+      </div>
+      <label>服务地址 · Base URL<input id="aiUrl" type="url" autocomplete="off" spellcheck="false" /></label>
+      <label>模型密钥 · API Key<input id="aiSecret" type="password" autocomplete="off" placeholder="仅本次使用，本机免密服务可留空" /></label>
+      <p>请核对服务地址。提交后由本机转发指令、所选图元编号和模型参数，密钥仅用于本次调用。请勿在指令中填写敏感信息。</p>
+    </div>
+    <p id="aiMcpNotice">在 Codex 中连接本次 Studio 的 MCP 地址，创建任务后复制指令交给 Codex。也可手动复制提示词并粘贴方案。<code id="aiMcpUrl"></code></p>
+    <label>改图要求<textarea rows="3" id="aiInstruction" maxlength="4000" placeholder="例如，将选中的孔直径改为 16，保持孔心不变。"></textarea></label>
+    <p>支持孔径、长度、平移、文字、倒角和圆角。仅处理选中范围，不上传整张图。先预演，确认后再生成新版本。</p>
+    <button type="button" id="aiGenerate">创建 Codex 任务</button>
+    <div id="aiHandoff" hidden>
+      <label>发给 Codex<textarea readonly id="aiTaskText" rows="3"></textarea></label>
+      <button type="button" id="aiCopyTask">复制任务指令</button>
+    </div>
+    <details id="aiManual">
+      <summary>手动接入其他模型</summary>
+      <button id="aiCopy" type="button">复制提示词与选中范围</button>
+      <label>粘贴模型返回的 JSON<textarea id="aiPaste" rows="3" spellcheck="false" maxlength="65536"></textarea></label>
+      <button id="aiImport" type="button">校验方案</button>
+    </details>
+    <p id="aiStatus" role="status" aria-live="polite"></p>
+    <div id="aiResult" hidden>
+      <h3>待核对的修改</h3>
+      <ol id="aiOperations"></ol>
+      <button type="button" id="aiPreview">在画布上预演</button>
+    </div>
+  </dialog>
+
   <div class="cmd-palette-backdrop" id="cmdPaletteBackdrop2D" style="display:none;" role="dialog" aria-modal="true" aria-label="Studio 全局命令面板">
     <div class="cmd-palette-dialog studio-glass" id="cmdPaletteDialog2D">
       <div class="cmd-palette-search">
@@ -282,6 +333,7 @@
 /* FORMS_AND_COMPILE_JS *//* CANVAS_RENDERER_JS */    /* SCENE_INDEX_JS */
 /* CANVAS_SELECTION_AND_SCOPE_JS */    /* DIMENSION_DRAG_JS */
 /* CANVAS_EVENTS_JS *//* ACCEPTANCE_3D_PROCESS_JS *//* REVISE_AND_UPLOAD_JS */
+    /* AI_REVISION_JS */
     /* WORKBENCH_LAYOUT_JS */
   </script>
 </body>

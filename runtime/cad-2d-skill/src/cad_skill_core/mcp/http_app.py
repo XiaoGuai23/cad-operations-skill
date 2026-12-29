@@ -1686,6 +1686,8 @@ def create_mcp_http_app(
         return HTMLResponse(content=html, headers=_HTML_SECURITY_HEADERS)
 
     from .sw_studio import register_solidworks
+    from .studio_bridge import register_ai
+    register_ai(app, sandbox)
     register_solidworks(app, sandbox, _HTML_SECURITY_HEADERS)
 
     @app.get("/studio", response_class=HTMLResponse)

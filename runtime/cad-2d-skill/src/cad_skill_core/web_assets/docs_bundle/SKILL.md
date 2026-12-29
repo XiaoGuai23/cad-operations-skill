@@ -21,7 +21,7 @@ description: Draft, revise and verify CAD drawings across disciplines. 用于 SO
 
 **齿轮零件与总装。** 新绘、转绘、改图及导出前，默认按[齿轮剖视与漏线检查](references/gear-sections.md)逐轮核对。零件保留轮缘凹部和孔口的可见投影，总装按轴身及邻件遮挡裁剪。使用共用剖视生成器，有轴向剖视时对最终 DXF 与 DWG 分别执行 `check-gears`，根据剖切方案自动带上 `--expect-sections` 和正整数。单独的端视或外观不传 0。发现漏线在工作副本上按源图补齐并重验。未能辨认的剖视列为待复核。
 
-**Windows 整合包。** 已明确核准本次安装根目录时，使用其绝对路径 `$cadHome`。仅未指定时在 PowerShell 设 `$cadHome = Join-Path $env:LOCALAPPDATA 'CAD-Skill'`。先运行 `& (Join-Path $cadHome 'cad-skill.exe') --runtime-info`，核对发行版本、活动目录和私有 Python。当前指引适用 2.17.6。校验失败或版本不一致时停止，不能回退到旧包、PATH 或其他项目环境。下文 `cad-skill`、`cad-cn` 和 Python 分别使用该目录的 `cad-skill.exe`、`cad-cn.exe` 和 `python-cad.exe`。需要检查注册和客户端绑定时用 `--doctor --json`。单独安装 Python 包时使用该包所在的环境。普通优化用 `doctor --skip-native`，仅在用户要求排查桌面程序或原生验收时进行相应的身份检查。不要替换 CAD 文件或改动授权。
+**Windows 整合包。** 已明确核准本次安装根目录时，使用其绝对路径 `$cadHome`。仅未指定时在 PowerShell 设 `$cadHome = Join-Path $env:LOCALAPPDATA 'CAD-Skill'`。先运行 `& (Join-Path $cadHome 'cad-skill.exe') --runtime-info`，核对发行版本、活动目录和私有 Python。当前指引适用 2.18.0。校验失败或版本不一致时停止，不能回退到旧包、PATH 或其他项目环境。下文 `cad-skill`、`cad-cn` 和 Python 分别使用该目录的 `cad-skill.exe`、`cad-cn.exe` 和 `python-cad.exe`。需要检查注册和客户端绑定时用 `--doctor --json`。单独安装 Python 包时使用该包所在的环境。普通优化用 `doctor --skip-native`，仅在用户要求排查桌面程序或原生验收时进行相应的身份检查。不要替换 CAD 文件或改动授权。
 
 **正式交付。** 遵守[绘图与交付流程](references/drawing-workflow.md)。新绘机械图先核验原始 DrawingSpec，执行 `run` 并保留调用审计。外部脚本、独立导出和脱离原任务的图纸标记为外部来源，按同一标准复核。禁止通过删减尺寸、孔、视图或放宽规则换取通过。仅以本次 `acceptance --tier delivery` 报告顶层的 `status=passed`、`delivery_allowed=true` 和文件校验均通过为交付依据。待确认、未完成、失败或阻断的成果只能作为诊断或工作副本。
 

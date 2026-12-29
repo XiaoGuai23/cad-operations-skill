@@ -1,4 +1,8 @@
-CAD Skill  ·  Windows x64 离线整合包  ·  2.17.6
+CAD Skill  ·  Windows x64 离线整合包  ·  2.18.0
+
+交流与反馈
+  作者抖音号  70404225892
+  在抖音中搜索上面的抖音号。分享图纸或日志前，请先隐去个人和项目信息。
 
 开始使用
   重新打开 Codex 并新建会话。例如可以说
@@ -13,12 +17,19 @@ CAD Skill  ·  Windows x64 离线整合包  ·  2.17.6
   可直接打开 CAD Studio.exe、CAD SolidWorks.exe 或 CAD Shell.exe。
   若使用独立副本，请始终打开已核对版本的同一个安装目录。
 
+Studio AI 改图
+  打开 CAD Studio，先导入 DXF 或 DWG，再选择图元，点击左侧「AI 改图」。
+  可选 Codex 联动、独立模型接口或粘贴方案。模型密钥请填在独立模型窗口。
+  独立模式会把指令、图元编号和可用的单位发给指定服务，请先核对地址。
+  核对方案与红绿预演后手动确认，生成独立副本。
+  若未自动跳转，请使用启动窗口显示的本机地址，保持窗口开启。
+
 检查当前版本
   在本次选定的安装目录打开 PowerShell，先只核对整合包。
   .\cad-skill.exe --runtime-info
 
   此命令不读取用户技能注册、客户端配置、快捷方式或外部 PATH 诊断数据。
-  退出码应为 0，JSON 中 version 应为 2.17.6，command 应指向本目录。
+  退出码应为 0，JSON 中 version 应为 2.18.0，command 应指向本目录。
   runtime 应为本目录下的 v\<active>，python 和 core 都应位于该运行目录。
   python_isolated 应为 true。核验失败时停止，不自动改用旧版或其他 Python。
 
@@ -32,7 +43,7 @@ CAD Skill  ·  Windows x64 离线整合包  ·  2.17.6
   .\cad-skill.exe --bundle-info
 
   两条命令返回相同的整合包报告，不启动桌面 CAD。
-  bundle_id 应为 CAD-Skill-2.17.6-Win64。active 对应 runtime 末级目录。
+  bundle_id 应为 CAD-Skill-2.18.0-Win64。active 对应 runtime 末级目录。
   python 应位于当前运行目录的 py 下，python_isolated 和 launcher_integrity
   中的各项应为 true。status 为 review 或 degraded 时查看 issues。
   path_resolution 显示外部 PATH 的静态查找结果，不判断 PowerShell 别名。
