@@ -1,6 +1,6 @@
-"""Exercise the trusted local 2.18.0 installer and its offline CLI in one disposable Windows profile.
+"""Exercise the trusted local 2.18.1 installer and its offline CLI in one disposable Windows profile.
 
-Run python -I -B -X utf8 verify_engines.py <local-2.18.0-installer.exe>.
+Run python -I -B -X utf8 verify_engines.py <local-2.18.1-installer.exe>.
 No desktop CAD, network, default profile or system Python is used for the drawing.
 """
 from __future__ import annotations
@@ -21,7 +21,41 @@ from tempfile import TemporaryDirectory, gettempdir
 ENGINES = ("libredwg", "libredwg-alt", "acadsharp")
 TOOLS = ("dwg/dxf2dwg.exe", "dwg/dwg2dxf.exe", "dwg/dwgwrite.exe", "dwg/dwgread.exe",
          "acadsharp/cad-convert.exe")
-MARKER = b"Disposable offline conversion acceptance 2.18.0\n"
+MARKER = b"Disposable offline conversion acceptance 2.18.1\n"
+
+# Run the standalone code under the disposable interpreter. Its module path is
+# deliberately outside py/pkgs, with an intact second toolset earlier on PATH.
+STANDALONE = r"""
+import sys
+from pathlib import Path
+package, runtime, src, out, writer, reader = sys.argv[1:]
+sys.path.insert(0, package)
+def local_only(event, args):
+    if event in {"socket.connect", "urllib.Request"}:
+        raise AssertionError("Unexpected network operation")
+sys.addaudithook(local_only)
+import cad_skill_core
+from cad_skill_core.cad_drivers import native_ops, offline_engines
+assert Path(cad_skill_core.__file__).resolve().is_relative_to(Path(package))
+assert offline_engines._BUNDLE_ROOT is None and offline_engines.bundle_root() == Path(runtime)
+def forbidden(*a, **kw):
+    raise AssertionError("Unexpected desktop CAD operation")
+native_ops.execute_native_cad_job = native_ops.select_preferred_installation = forbidden
+status = native_ops.setup_libredwg_converter(force=True)
+assert status["bundled"] and not status["can_auto_install"]
+assert status["ready"] == bool(writer)
+assert "cad_skill_core.cad_drivers._sharp_bundle" not in sys.modules
+result = native_ops.convert_dxf_to_dwg_verified(Path(src), Path(out))
+if writer:
+    assert result["status"] == "succeeded" and result["roundtrip_verified"], result
+    assert (result["engine_id"],result["readback_engine_id"]) == (writer,reader), result
+    back = native_ops.convert_dwg_to_dxf_verified(Path(result["dwg_path"]), Path(out)/"back")
+    assert back["status"] == "succeeded" and back["engine_id"] == reader, back
+    print(back["dxf_path"])
+else:
+    assert result["status"] == "unavailable" and not list(Path(out).rglob("*.dwg")), result
+    print("blocked")
+"""
 
 
 def require(value, reason):
@@ -145,7 +179,7 @@ def exercise(installer, home):
     run(installer, "--sandbox", home)
     active = (app/"active.txt").read_text("ascii").strip()
     runtime = app/"v"/active
-    require(re.fullmatch(r"r[0-9a-f]{12}", active) and run(cad,"--version") == "cad-skill 2.18.0",
+    require(re.fullmatch(r"r[0-9a-f]{12}", active) and run(cad,"--version") == "cad-skill 2.18.1",
             "Unexpected installation")
     targets = [runtime/name for name in TOOLS]
     for path in targets:
@@ -160,6 +194,17 @@ def exercise(installer, home):
     source = home/"轴套 尺寸图.dxf"
     require(run(py, "-c", DRAWING, "make", source)=="verified", "Input fixture did not round-trip")
     source_fingerprint = fingerprint(source)
+
+    def standalone(label, writer="", reader=""):
+        package = Path(__file__).resolve().parents[3]/"runtime/cad-2d-skill/src"
+        result = run(runtime/"py/python.exe", "-I", "-B", "-X", "utf8", "-c", STANDALONE,
+                     package, runtime, source, home/("standalone-"+label), writer, reader)
+        if writer:
+            require(run(py, "-c", DRAWING, "check", result) == "verified", "Standalone drawing drift")
+        else:
+            require(result == "blocked", "Standalone client used external tools")
+        require(fingerprint(source) == source_fingerprint, "Standalone client changed the source")
+        print("PASS standalone",label,"uses verified bundle only, no download even with force",flush=True)
 
     def health(available, *, missing_primary_reader=False):
         report = json.loads(run(cad, "--doctor"))
@@ -256,29 +301,35 @@ def exercise(installer, home):
     try:
         info = json.loads(run(cad, "--bundle-info"))
         require(Path(info["command"]) == cad and Path(info["runtime"]) == runtime and
-                info == json.loads(run(cad, "--doctor")) and run(cad,"--version") == "cad-skill 2.18.0"
+                info == json.loads(run(cad, "--doctor")) and run(cad,"--version") == "cad-skill 2.18.1"
                 and not (home/"empty-default/CAD-Skill").exists(), "Portable entry drifted")
     finally:
         env["LOCALAPPDATA"] = default
     print("PASS explicit portable launcher without a default installation",flush=True)
     dwg = roundtrip("primary", primary, primary)
+    standalone("primary", primary, primary)
     remove(1)
     health(ENGINES, missing_primary_reader=True)
     roundtrip("missing-primary-reader", primary, alternate)
+    standalone("mixed", primary, alternate)
     remove(0)
     health((alternate, sharp))
     roundtrip("alternate", alternate, alternate)
+    standalone("alternate", alternate, alternate)
     remove(2)
     remove(3)
     health((sharp,))
     roundtrip("sharp", sharp, sharp)
+    standalone("sharp", sharp, sharp)
     remove(4)
     unavailable("missing", dwg)
+    standalone("missing")
     for path in targets:
         guard(home, runtime, path, missing=True)
         with path.open("xb") as stream:
             stream.write(b"Unusable disposable test fixture")
     unavailable("corrupt", dwg)
+    standalone("corrupt")
     require(fingerprint(source) == source_fingerprint and all(fingerprint(p)==stamp for p,stamp in shadow.items()),
             "Modified source or outer tools")
     print("PASS no desktop discovery, external PATH or user-tool fallback", flush=True)
@@ -293,8 +344,8 @@ def main():
     require(re.fullmatch(r"[A-Za-z]:", installer.drive), "Use a trusted local build")
     with installer.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
         require(data[:2] == b"MZ" and all(data.find(token.encode("utf-16-le")) >= 0 for token in
-                ("CAD Skill Windows 离线整合包","2.18.0","--sandbox",".cad-test")),
-                "Expected a trusted local 2.18.0 sandbox installer")
+                ("CAD Skill Windows 离线整合包","2.18.1","--sandbox",".cad-test")),
+                "Expected a trusted local 2.18.1 sandbox installer")
     parent = Path(gettempdir()).resolve()
     require(re.fullmatch(r"[A-Za-z]:", parent.drive), "Local temporary folder required")
     with TemporaryDirectory(dir="\\\\?\\" + str(parent), prefix="cad-eng-") as temp:

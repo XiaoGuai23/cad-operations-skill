@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory, gettempdir
 # These original builds implement --sandbox. Never execute an unrecognized
 # previous installer in an automated migration test.
 PREVIOUS={
+    "d2fb8e7b98e3dd7f9a43d1dca0e7554b0fd5fe52b044973a6ae7e26ed429d955":"2.18.0",
     "574c2730f47bc811d51284adda8e83e21aa0fba7352f3b83f4f2657d3d9e30ac":"2.17.6",
     "dad454e36ca7b63766ddbf04cd7c4bc7b6bc2ce93692c3278999e2d761b5abb7":"2.17.5",
     "1788a6459895374a5c131ec0c87dc94d8fb50a21085ac3b54fd2f02f13efac95":"2.17.4",

@@ -125,7 +125,7 @@ python -m cad_skill_core revise BASELINE.dxf PLAN.json --out NEW_OUTPUT --json
 
 ## 支持边界与验收
 
-- `inventory` / `revise` 底层算子面向 DXF 模型空间做确定性读写（直接向 `revise` 子命令传 `.dwg` 需先转成 `.dxf` 工作副本）；但上层工作流完整支持 `.dwg ↔ .dxf`（`AC1015`–`AC1032`）双向转换闭环：Web Studio（`/studio`）、`/api/v1/uploads` 及 `convert_dwg_to_dxf` / `convert_dxf_to_dwg_verified` 可调用本机受信任 AutoCAD/中望/浩辰、ODA File Converter 或 `cad-skill setup-dwg` 免安装配置的开源 LibreDWG 自动完成导入转换与重导出后的结构回读核验（见 [本机 CAD 与 DWG 转换环境](local-cad-environment.md)）。确需原生动态块关联或正式签章级 DWG/PDF 交付时，配合 `cad-skill acceptance --tier delivery` 执行四项交付证据核验。
+- `inventory` 和 `revise` 编辑 DXF 工作副本。二进制 DWG（`AC1015`–`AC1032`）先在 Studio 或 `/api/v1/uploads` 中导入。使用 `convert_dwg_to_dxf_verified` 和 `convert_dxf_to_dwg_verified` 时，整合包优先选择 LibreDWG，再按需尝试备用命令与 ACadSharp，并在导出后回读核对。详见[本机 CAD 与 DWG 转换环境](local-cad-environment.md)。正式交付仍需 `cad-skill acceptance --tier delivery`。涉及动态块关联、签章或原生交互时另行核验。
 - 对齐支持平面 LINE、零宽且无弧段 LWPOLYLINE、ARC、CIRCLE；接触和固定边延伸要求
   真实直线边界；恢复长度只支持 LINE。非平面、非标准挤出、厚度或不支持的宽度／弧段拒绝。
 - 分段支持可表达的平面直线、圆弧、圆和零宽多段线（含弧段），处理交叉、T 接点、相切和

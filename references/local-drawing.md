@@ -2,7 +2,7 @@
 
 齿轮零件和总装另按[剖视投影与漏线检查](gear-sections.md)逐轮核对。预先清点应出现的剖视，在当次图框和最终文件上复验。
 
-使用 Windows 2.18.0 整合包时，按[选定本次安装](drawing-workflow.md#选定本次安装)核验一次。沿用本次已核准的绝对目录 `$cadHome`，在该目录打开 PowerShell 用 `.\cad-skill.exe --runtime-info` 核对 `bundle_id`、`command`、`active`、`runtime`、`python`、`core` 和 `python_isolated`。若路径或版本不符，先修复所选入口，不自动改用其他安装。
+使用 Windows 2.18.1 整合包时，按[选定本次安装](drawing-workflow.md#选定本次安装)核验一次。沿用本次已核准的绝对目录 `$cadHome`，在该目录打开 PowerShell 用 `.\cad-skill.exe --runtime-info` 核对 `bundle_id`、`command`、`active`、`runtime`、`python`、`core` 和 `python_isolated`。若路径或版本不符，先修复所选入口，不自动改用其他安装。
 
 需要核对用户注册或绑定时，再运行同目录的 `.\cad-skill.exe --doctor --json` 或 `.\cad-skill.exe --bundle-info`。检查 `launcher_integrity`、`registration`、`guide_differences` 和 `bindings`。若有独立的 `cad-delivery-copy`，请对照实际选定目录核实。该指引中含便携路径时也会收到复核提示。`path_resolution` 只反映静态 PATH，不能判断 PowerShell 的别名和函数。
 
@@ -14,7 +14,7 @@
 
 ## 默认交付检查
 
-每次新绘、转绘、套图框、局部修改或导出 DXF / DWG 时，自动处理可选的写入字段，无需额外提示或确认。使用 2.18.0 或更高版本。本次报告已核对实际交付文件的校验值、`writer_fields_remaining` 为空列表且有 `native_dimensions` 时可直接使用该结果。外部工具生成的成图、旧版报告或其他没有核对结果的文件，交付前自动执行第一行。仅在查到待处理字段时执行第二行，把副本作为交付候选再复核。多张图逐张处理，已通过的文件不再多转一次。
+每次新绘、转绘、套图框、局部修改或导出 DXF / DWG 时，自动处理可选的写入字段，无需额外提示或确认。使用 2.18.1 或更高版本。本次报告已核对实际交付文件的校验值、`writer_fields_remaining` 为空列表且有 `native_dimensions` 时可直接使用该结果。外部工具生成的成图、旧版报告或其他没有核对结果的文件，交付前自动执行第一行。仅在查到待处理字段时执行第二行，把副本作为交付候选再复核。多张图逐张处理，已通过的文件不再多转一次。
 
 只读检查、上传、图框、尺寸基准、回滚文件和中间过程记录保留原状。用户只问图纸情况时只执行第一行。仅检查或制作副本时不询问出图时间，不连接商业 CAD。Windows 整合包使用安装目录下的 `cad-skill.exe`。
 
@@ -73,7 +73,7 @@ cad-cn 现有图.dwg --minimum 3
 
 ### 命令行安装
 
-单独安装 Python 包时，在该项目的环境中运行 `cad-cn 现有图.dwg --minimum 3`，或用 `python -m cad_skill_core.cad_cn` 加相同参数。自行安装的环境要另行核对 LibreDWG 读写能力。只做 DXF 检查可省略 `--dwg`。
+单独安装 Python 包时，在该项目的环境中运行 `cad-cn 现有图.dwg --minimum 3`，或用 `python -m cad_skill_core.cad_cn` 加相同参数。Windows 独立环境可识别默认安装的兼容整合包。用 `cad-skill setup-dwg --check-only --json` 检查实际转换能力。只做 DXF 检查可省略 `--dwg`。
 
 `--generated` 只适用于本次可统一样式的新绘机械图。禁止用于原图、已套模板的图或局改。它按八个角色整理图层、线型、对象色、默认色和标注样式。对线性、对齐、直径和半径标注，核对定义点、比例、显示精度和可见值后再恢复测量占位符。自动读数的原生距离缓存按图形单位写入并回读，显示比例只应用一次。缺字回退后复核文本宽度、标注和边界。仅审核时不改文件。输出目录须不存在。退出码 0 表示本次检查通过，2 表示有待复核项，1 表示阻断。先查报告，禁止把暂存文件当合格成品。
 

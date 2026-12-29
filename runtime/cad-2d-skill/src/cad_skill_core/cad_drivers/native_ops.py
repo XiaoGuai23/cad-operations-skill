@@ -1032,8 +1032,8 @@ _LIBREDWG_WIN64_SHA256 = "d1470a554df855d6adc6423e6e6dc564ff1ac64506d552c34816ce
 def probe_dwg_converter_status(
     *, prefer_libredwg: bool = False, libredwg_only: bool = False,
 ) -> dict[str, object]:
-    """Use libredwg_only for file jobs. A preference still allows multi-driver diagnostics."""
-    if libredwg_only:
+    """A selected bundle owns file conversion. Desktop diagnostics are separate."""
+    if libredwg_only or offline.bundle_selected():
         return _libredwg_converter_status()
     libre = _libredwg_converter_status() if prefer_libredwg else None
     if libre and libre["ready"]:
@@ -1077,17 +1077,21 @@ def probe_dwg_converter_status(
 
 def _libredwg_converter_status() -> dict[str, object]:
     private_clis = None
-    if offline.bundle_root() is not None:
+    root = offline.bundle_root()
+    needs_repair = root is None and offline.bundle_needs_repair()
+    if root is not None or needs_repair:
         from ._libredwg_plot import probe_private_clis
 
-        private_clis = probe_private_clis()
+        private_clis = {} if needs_repair else probe_private_clis()
         dwg2dxf_exe = private_clis.get("dwg2dxf.exe")
         dxf2dwg_exe = private_clis.get("dxf2dwg.exe")
     else:
         dwg2dxf_exe = _find_libredwg_cli("dwg2dxf")
         dxf2dwg_exe = _find_libredwg_cli("dxf2dwg")
-    if os.name == "nt":
-        install_hint = "点击「一键免安装配置 DWG 转换器」或运行 `cad-skill setup-dwg` 自动部署官方 LibreDWG。"
+    if private_clis is not None:
+        install_hint = ""
+    elif os.name == "nt":
+        install_hint = "可使用 Windows 离线整合包，或按需运行 `cad-skill setup-dwg` 配置独立 LibreDWG。"
     elif shutil.which("brew"):
         install_hint = "运行 `cad-skill setup-dwg`（或 `brew install libredwg`）一键安装 DWG 转换器。"
     elif os.uname().sysname.lower() == "darwin":
@@ -1113,7 +1117,7 @@ def _libredwg_converter_status() -> dict[str, object]:
     if private_clis is not None:
         secondary_read = "dwgread.exe" in private_clis
         secondary_write = "dwgwrite.exe" in private_clis
-        sharp = offline.sharp_worker() is not None
+        sharp = not needs_repair and offline.sharp_worker() is not None
         if secondary_read or secondary_write:
             available.append(offline.ALTERNATE)
         if sharp:
@@ -1127,8 +1131,10 @@ def _libredwg_converter_status() -> dict[str, object]:
             ("备用读取器 dwgread", secondary_read), ("备用写入器 dwgwrite", secondary_write),
             ("独立引擎 ACadSharp", sharp),
         ) if not present]
-        if not missing:
-            hint = "本机离线双引擎可用，优先 LibreDWG，异常时切换备用程序或 ACadSharp 并重新校验。"
+        if needs_repair:
+            hint = "整合包的版本或启动入口不一致，请运行整合包修复后重启当前程序。"
+        elif not missing:
+            hint = "整合包已就绪。优先使用内置 LibreDWG，失败自动切换备用程序或 ACadSharp，导出后回读校验。"
         else:
             if libre_pair:
                 capability = "仍可通过 LibreDWG 读写并回读验证。"
@@ -1140,8 +1146,10 @@ def _libredwg_converter_status() -> dict[str, object]:
                 capability = "缺少读取器，无法导入或回读验证导出的 DWG。"
             else:
                 capability = "目前无法导入或导出 DWG。"
-            hint = "离线转换已降级，" + "、".join(missing) + " 不可用。" + capability + "建议重跑整合包修复。"
+            action = "已自动选用可用组件，可稍后修复整合包。" if import_ready and export_ready else "请运行整合包修复。"
+            hint = "离线转换已降级，" + "、".join(missing) + " 不可用。" + capability + action
     return {
+        "bundled": private_clis is not None,
         "ready": import_ready and export_ready,
         "available_engines": available,
         "offline_engines": {"libredwg": {"read": bool(dwg2dxf_exe), "write": bool(dxf2dwg_exe)},
@@ -1172,7 +1180,7 @@ def setup_libredwg_converter(
     import urllib.request
     import zipfile
 
-    if offline.bundle_root() is not None:
+    if offline.bundle_selected():
         current = _libredwg_converter_status()
         # The embedded runtime must never silently install a second, unbound
         # converter into the user's Python or home directory.
@@ -1298,6 +1306,8 @@ def _windows_cli_candidates(tool_name: str, entries: tuple[str, ...]) -> tuple[s
 def _find_libredwg_cli(tool_name: str) -> Path | None:
     if offline.bundle_root() is not None:
         return offline.packaged_tool(tool_name)
+    if offline.bundle_needs_repair():
+        return None
     env_dir = os.environ.get("LIBREDWG_BIN_DIR", "").strip()
     if env_dir:
         base = Path(env_dir).expanduser()
@@ -1332,13 +1342,16 @@ def _find_libredwg_cli(tool_name: str) -> Path | None:
 
 def _normalize_or_validate_converted_dxf(cand_dxf: Path) -> Path:
     """Validate `cand_dxf` directly, or normalize via `ezdxf.recover` when wild DWG dictionaries emit fixable quirks."""
+    offline.check_dxf_boundary(cand_dxf)
     try:
         _validate_dxf_file(cand_dxf)
         return cand_dxf
     except Exception:
         from ezdxf import recover
 
-        doc, _aud = recover.readfile(cand_dxf)
+        doc, audit = recover.readfile(cand_dxf)
+        if audit.has_errors:
+            raise ValueError("转换器的 DXF 输出存在未修复的错误")
         repaired = cand_dxf.with_name(f"{cand_dxf.stem}.repaired.dxf")
         save_dxf(doc, repaired)
         _validate_dxf_file(repaired)
@@ -1388,6 +1401,8 @@ def convert_dwg_to_dxf_verified(
                         src, folder, output_stem="r", work_dir=folder, timeout_seconds=timeout_seconds,
                         libredwg_only=libredwg_only or _required_reader is not None or engine != offline.PRIMARY,
                         _alternate=engine == offline.ALTERNATE)
+                if result.get("status") == "succeeded":
+                    converted, checksum = offline.checked_candidate(result, folder, "dxf")
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 result = offline.error_result(exc, "读取 DWG ")
             if sha256_file(src) != original:
@@ -1397,8 +1412,6 @@ def convert_dwg_to_dxf_verified(
             if result.get("status") != "succeeded":
                 failures.append((selected,result))
                 continue
-            converted = Path(str(result["dxf_path"]))
-            checksum = sha256_file(converted)
             published = _publish_output_safe(converted, out/(output_stem+".dxf"), expected_sha256=checksum)
             return offline.identified({**result, "dxf_path":str(published)}, selected, attempts)
     return offline.failure(attempts, failures)
@@ -1451,7 +1464,7 @@ def _read_dwg_candidate(
 
     native_res = None
     failure = None
-    if not libredwg_only:
+    if not libredwg_only and not offline.bundle_selected():
         # 1. Native CAD (AutoCAD / ZWCAD / GstarCAD) or verified ODA File Converter
         native_res = execute_native_cad_job(
             NativeJobRequest(
@@ -1583,6 +1596,7 @@ def _write_dwg_candidate(
 
     native_res = None
     failure = None
+    libredwg_only = libredwg_only or offline.bundle_selected()
     if not libredwg_only:
         native_res = execute_native_cad_job(
             NativeJobRequest(
@@ -1702,6 +1716,7 @@ def convert_dxf_to_dwg_verified(
     expected_gear_sections: int | None = None,
     _verified_readback_dir: Path | None = None,
     _skip_primary_pair: bool = False,
+    _skip_primary_writer: bool = False,
 ) -> dict[str, object]:
     """Validate the source once. Publish only a candidate that passes the entire readback."""
     from ..dxf_safety import read_dxf_private
@@ -1737,6 +1752,8 @@ def convert_dxf_to_dwg_verified(
                 "engine_attempts": attempts, "fallback_used": offline.used_fallback(attempts)}
 
     for engine in offline.views():
+        if private and _skip_primary_writer and engine == offline.PRIMARY:
+            continue
         with tempfile.TemporaryDirectory(prefix="w", dir=work) as temporary:
             stage = Path(temporary)
             if sha256_file(src) != source_sha:
@@ -1749,6 +1766,8 @@ def convert_dxf_to_dwg_verified(
                         src, stage, output_stem="w", work_dir=stage, timeout_seconds=timeout_seconds,
                         libredwg_only=libredwg_only or engine != offline.PRIMARY, bylayer=bylayer,
                         _alternate=engine == offline.ALTERNATE, _defer_readback=private)
+                if candidate.get("status") == "succeeded":
+                    dwg, dwg_sha = offline.checked_candidate(candidate, stage, "dwg")
             except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 candidate = offline.error_result(exc, "写入 DWG ")
             writer = engine if candidate.get("driver_id") in {None,"libredwg","acadsharp"} else candidate["driver_id"]
@@ -1758,8 +1777,6 @@ def convert_dxf_to_dwg_verified(
             if candidate["status"] != "succeeded":
                 failures.append((writer,candidate))
                 continue
-            dwg = Path(str(candidate["dwg_path"]))
-            dwg_sha = sha256_file(dwg)
             for index, reader in enumerate(offline.views(prefer=engine)):
                 if private and _skip_primary_pair and reader == engine == offline.PRIMARY:
                     continue

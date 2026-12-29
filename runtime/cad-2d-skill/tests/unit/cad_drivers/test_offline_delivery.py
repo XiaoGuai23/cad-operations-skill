@@ -4,6 +4,7 @@ from functools import wraps
 import json
 from pathlib import Path
 import shutil
+import subprocess
 
 import ezdxf
 import pytest
@@ -18,6 +19,15 @@ from cad_skill_core.web_assets import resolve_public_doc_or_example_file
 from cad_skill_core.writer_copy import clean_dxf_bytes
 
 
+def _simulated_dwg():
+    # Simulate an R2018 section header for isolated converter tests only.
+    sample = bytearray(512)
+    sample[:6] = b"AC1032"
+    sample[13:17] = (128).to_bytes(4, "little")
+    sample[19:21] = (30).to_bytes(2, "little")
+    return bytes(sample)
+
+
 @pytest.fixture
 def offline_sheet(tmp_path, monkeypatch):
     pytest.importorskip("matplotlib")
@@ -30,11 +40,7 @@ def offline_sheet(tmp_path, monkeypatch):
     }), encoding="utf-8")
     root = tmp_path / "bundle"
     calls = []
-    # Simulate an R2018 section header for the isolated converter test only.
-    sample = bytearray(512)
-    sample[:6] = b"AC1032"
-    sample[13:17] = (128).to_bytes(4, "little")
-    sample[19:21] = (30).to_bytes(2, "little")
+    sample = _simulated_dwg()
 
     def forbidden(*args, **kwargs):
         pytest.fail("Offline acceptance must never execute or discover desktop CAD")
@@ -57,6 +63,72 @@ def offline_sheet(tmp_path, monkeypatch):
     monkeypatch.setattr(offline_engines, "sharp_worker", lambda: root / "converter")
     monkeypatch.setattr(offline_engines, "sharp_convert", simulate_converter)
     return source, rules, calls
+
+
+@pytest.fixture
+def with_primary(offline_sheet, monkeypatch):
+    source, _, calls = offline_sheet
+    primary = {tool: source.parent / (tool + ".exe") for tool in ("dwg2dxf", "dxf2dwg")}
+    for path in primary.values():
+        path.write_bytes(b"simulated")
+    monkeypatch.setattr(native_ops, "_find_libredwg_cli", primary.get)
+    monkeypatch.setattr(native_ops, "probe_dwg_converter_status",
+                        lambda **kw: {"active_driver": "libredwg", "export_ready": True})
+    return source, calls
+
+
+@pytest.mark.parametrize(("error", "error_code"), [
+    (subprocess.TimeoutExpired("private-filename", 120), "timeout"),
+    (subprocess.CalledProcessError(0xC0000005, ["private-filename"]), "engine-crashed"),
+])
+def test_delivery_writer_failure_advances_without_relaunching_the_failed_writer(
+    with_primary, monkeypatch, error, error_code,
+):
+    from cad_skill_core.cad_drivers import libredwg
+
+    source, calls = with_primary
+
+    def fail_once(*args, **kwargs):
+        calls.append("failed-writer")
+        raise error
+
+    monkeypatch.setattr(libredwg, "encode_dwg", fail_once)
+    report = vector_pdf_delivery.run_opensource_vector_delivery_verification(source, source.parent / "results")
+    assert report["status"] == "passed", report["checks"]
+    assert calls == ["failed-writer", "write", "read"]
+    driver = report["driver"]
+    assert driver["fallback_used"] and driver["engine_id"] == driver["readback_engine_id"] == "acadsharp"
+    first = driver["engine_attempts"][0]
+    assert first["operation"] == "write" and first["status"] == "failed" and first["error_code"] == error_code
+    if error_code == "engine-crashed":
+        assert first["exit_code"] == 0xC0000005
+    assert "private-filename" not in str(report)
+
+
+def test_delivery_timeout_in_reader_keeps_the_good_writer_and_tries_an_independent_reader(with_primary, monkeypatch):
+    from cad_skill_core.cad_drivers import libredwg
+
+    source, calls = with_primary
+
+    def write(exe, src, dst, **kwargs):
+        calls.append("primary-write")
+        dst.write_bytes(_simulated_dwg())
+
+    def fail(*args, **kwargs):
+        calls.append("primary-read")
+        raise subprocess.TimeoutExpired("private-filename", 120)
+
+    monkeypatch.setattr(libredwg, "encode_dwg", write)
+    monkeypatch.setattr(libredwg, "read_dwg", fail)
+    report = vector_pdf_delivery.run_opensource_vector_delivery_verification(source, source.parent / "results")
+    assert report["status"] == "passed", report["checks"]
+    assert calls.count("primary-read") == 1 and calls[-1] == "read"
+    driver = report["driver"]
+    assert driver["fallback_used"] and driver["engine_id"] == "libredwg"
+    assert driver["readback_engine_id"] == "acadsharp"
+    first = driver["engine_attempts"][0]
+    assert first["operation"] == "readback" and first["error_code"] == "timeout"
+    assert "private-filename" not in str(report)
 
 
 def test_cli_pending_diagnostic_is_private_to_checks_and_does_not_block_a_retry(offline_sheet, monkeypatch):

@@ -303,8 +303,8 @@ def _parser() -> argparse.ArgumentParser:
     drivers_cmd.add_argument('--oda-path', type=Path, default=None)
     drivers_cmd.add_argument('--json', action='store_true', dest='as_json')
 
-    setup_dwg_cmd = commands.add_parser('setup-dwg', help='download and configure standalone LibreDWG (dwg2dxf/dxf2dwg) into ~/.cad-operations/tools for zero-config DWG support')
-    setup_dwg_cmd.add_argument('--force', action='store_true', help='Re-download and re-extract even if a DWG converter is already ready.')
+    setup_dwg_cmd = commands.add_parser('setup-dwg', help='check bundled offline DWG engines or configure LibreDWG for a standalone installation')
+    setup_dwg_cmd.add_argument('--force', action='store_true', help='Reinstall standalone LibreDWG. Bundled tools are only checked, never downloaded.')
     setup_dwg_cmd.add_argument('--check-only', action='store_true', dest='check_only', help='Probe local DWG converter readiness without downloading or installing.')
     setup_dwg_cmd.add_argument('--json', action='store_true', dest='as_json')
 

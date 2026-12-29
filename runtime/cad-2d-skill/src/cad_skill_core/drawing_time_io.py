@@ -120,7 +120,7 @@ def _read_dwg(path: Path) -> DrawingTime:
 
     reader = _find_libredwg_cli("dwgread")
     if reader is None or reader.name.lower() != "dwgread.exe" or not verified_cli(reader):
-        raise ValueError("核验 DWG 时间需要已验证的 LibreDWG 0.15 Win64 工具包。仍可核验 ASCII DXF。")
+        raise ValueError("核验 DWG 时间需要已验证的 LibreDWG 0.15 Win64 工具 dwgread.exe。请用整合包修复后重试。仍可核验 ASCII DXF。")
     with tempfile.TemporaryDirectory(prefix="cad-time-") as folder:
         tmp = Path(folder)
         # Isolate the tool and avoid passing a user-controlled command option.

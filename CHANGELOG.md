@@ -1,5 +1,14 @@
 # CAD Operations Skill 更新记录
 
+## v2.18.1 · 优先离线转换与 Studio 状态提示
+
+[一键下载 Windows x64 整合包](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.18.1/CAD-Skill-2.18.1-Win64.exe) · [SHA256SUMS.txt](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.18.1/SHA256SUMS.txt)
+
+- 整合包优先使用随包校验的 LibreDWG，遇到转换器缺失、异常退出、超时或回读失败时尝试备用程序和 ACadSharp。未通过校验的 DWG 不会覆盖原有文件。
+- Windows 上的独立 Python 版可识别默认安装目录中的兼容整合包，按本版本的校验清单复用转换工具。不会导入另一套 Python 或更改系统 PATH。
+- Studio 分别显示导入、导出与回读能力。整合包内不再提示另行下载 LibreDWG。缺件时显示备用状态或修复建议，保留原图和失败记录。
+- 保留新图检查与历史证据复核的区别。复核交付记录时仍使用原记录指定的读取器。
+
 ## v2.18.0 · Studio AI 改图与启动修复
 
 [一键下载 Windows x64 整合包](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.18.0/CAD-Skill-2.18.0-Win64.exe) · [SHA256SUMS.txt](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.18.0/SHA256SUMS.txt)

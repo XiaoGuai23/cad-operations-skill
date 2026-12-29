@@ -1179,6 +1179,8 @@
       z-index: 60;
       inset: calc(100% + 5px) 0 auto auto;
       width: min(330px, calc(100vw - 16px));
+      max-height: min(60vh, 380px);
+      overflow: auto;
       padding: 10px;
       border: 1px solid var(--studio-stroke);
       border-radius: 10px;
@@ -1187,6 +1189,37 @@
     }
     .studio-driver-status:not([open]) > #driverBadges { display: none; }
     .studio-driver-status summary:focus-visible { outline: 2px solid #138b7d; outline-offset: 2px; }
+    #driverResults { min-width: 0; flex-wrap: wrap; }
+    #driverResults .badge {
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      border-radius: 7px;
+      line-height: 1.5;
+    }
+    #driverDwgBadge { padding: 6px 8px; }
+    .studio-dwg-panel {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: start;
+      gap: 6px 8px;
+      margin-top: 6px;
+      padding: 8px 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      font-size: 12px;
+      line-height: 1.55;
+      overflow-wrap: anywhere;
+    }
+    .studio-dwg-summary { display: contents; }
+    .studio-dwg-summary strong { align-self: center; }
+    .studio-dwg-summary.ok strong { color: var(--studio-teal); }
+    .studio-dwg-summary.warn strong { color: #805015; }
+    .studio-dwg-summary span, .studio-dwg-panel button.secondary { grid-column: 1 / -1; }
+    .studio-dwg-summary span { color: var(--muted); }
+    .studio-dwg-panel button.ghost { grid-area: 1 / 2; }
+    .studio-dwg-panel button.secondary { white-space: normal; overflow-wrap: anywhere; }
     .floating-layers {
       --text: var(--studio-ink);
       --muted: #435f74;

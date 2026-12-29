@@ -11,7 +11,7 @@ cad-skill setup-dwg --check-only --json
 
 日常优化时，CLI、Python 和 MCP 的默认自检均不探测桌面 CAD，也不使用历史原生失败缓存。单独使用 `--refresh` 不会开启原生检查。原生诊断指定 `--native` 或 `--autocad-path`，Python 和 MCP 显式传 `skip_native=False`。普通检查不运行 `drivers`、`live-session` 和 `native_regression`。旧报告仅反映历史检查结果。
 
-分别报告 DXF 编辑、局部检查与渲染、DWG/PDF 文件核验及原生夹点实测。跳过探测时记录“未探测”，不能据此推断已安装或缺失。DWG 默认用 LibreDWG 读写。缺少工具时，输入端请提供 DXF，输出端保留可用 DXF 并注明 DWG 未生成或未验证。不要为完成格式转换接管活动会话。
+分别报告 DXF 编辑、局部检查与渲染、DWG/PDF 文件核验及原生夹点实测。未探测桌面程序时记录“未探测”。Windows 整合包用安装目录内的 `cad-skill.exe`，按 LibreDWG、同系列备用程序、ACadSharp 的顺序自动尝试，并回读验证。一个程序缺失不代表转换失败。全部可用路径都失败后，保留已有文件，报告 `engine_attempts` 和未验证项。普通转换不接管桌面 CAD。
 
 ### 用户要求桌面 CAD 验收时
 

@@ -96,3 +96,47 @@ def test_bundle_location_stays_bound_to_the_loaded_module(tmp_path, monkeypatch)
     location = tmp_path / ("src" if root else "py/pkgs") / "cad_skill_core/cad_drivers/offline_engines.py"
     monkeypatch.setattr(offline_engines, "__file__", str(location))
     assert offline_engines.bundle_root() == root
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_bundle_is_the_default_even_for_legacy_probe_or_force_setup(private_tools, monkeypatch, damaged):
+    def forbidden(*args, **kwargs):
+        pytest.fail("A bundled installation must not use PATH, download tools or probe a desktop CAD")
+
+    import urllib.request
+
+    monkeypatch.setattr(native_ops, "select_preferred_installation", forbidden)
+    monkeypatch.setattr(native_ops.shutil, "which", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    if damaged:
+        (private_tools / "libredwg-0.dll").write_bytes(b"damaged")
+        monkeypatch.setattr(offline_engines, "sharp_worker", lambda: None)
+    for status in (
+        native_ops.probe_dwg_converter_status(),
+        native_ops.probe_dwg_converter_status(prefer_libredwg=True),
+        _probe(),
+        native_ops.setup_libredwg_converter(force=True),
+    ):
+        assert status["bundled"] and not status["can_auto_install"]
+        assert status["ready"] is not damaged
+        assert "下载" not in status["hint_zh"]
+        assert ("修复" if damaged else "自动") in status["hint_zh"]
+
+
+def test_broken_install_marker_blocks_path_and_network_even_without_a_valid_root(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Broken package must not be replaced by a different executable")
+
+    import urllib.request
+
+    monkeypatch.setattr(offline_engines, "bundle_root", lambda: None)
+    monkeypatch.setattr(offline_engines, "bundle_needs_repair", lambda: True)
+    monkeypatch.setattr(native_ops, "select_preferred_installation", forbidden)
+    monkeypatch.setattr(native_ops.shutil, "which", forbidden)
+    monkeypatch.setattr(native_ops.os, "get_exec_path", forbidden)
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    assert native_ops._find_libredwg_cli("dwg2dxf") is None
+    for status in (native_ops.probe_dwg_converter_status(), native_ops.setup_libredwg_converter(force=True)):
+        assert status["bundled"] and not status["can_auto_install"]
+        assert not status["ready"] and not status["import_ready"] and not status["export_ready"]
+        assert status["available_engines"] == [] and "修复" in status["hint_zh"]

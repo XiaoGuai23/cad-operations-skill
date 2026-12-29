@@ -3,7 +3,7 @@ name: cad-2d-geometry
 description: Use when generating new 2D mechanical CAD drawings from scratch or verifying 2D mechanical geometry—parametric parts (flanges, shafts, gears, bearing caps, brackets), composable non-standard FeatureGraphSpec plates/cutouts, orthographic 3-views (front/top/left), full/half sectional views with HATCH, native tolerance dimensions, Ra/GD&T symbols, and BOM tables (机械二维从零制图：标准件与非标特征组合三视图、全剖/半剖视图、尺寸公差标注、粗糙度形位公差、装配明细表与确定性 DXF 出图). Do not use for spec preflight/missing-dimension gating (use cad-2d-planner), existing-drawing surgical edits (use cad-revision-and-acceptance), or 3D/civil/HVAC/electrical/WWTP suites.
 ---
 
-# CAD 2D Geometry (`v2.18.0`)
+# CAD 2D Geometry (`v2.18.1`)
 
 **齿轮零件与总装。** 新绘、转绘、改图及导出前，默认按[齿轮剖视与漏线检查](../../references/gear-sections.md)逐轮核对。零件保留轮缘凹部和孔口的可见投影，总装按轴身及邻件遮挡裁剪。使用共用剖视生成器，有轴向剖视时对最终 DXF 与 DWG 分别执行 `check-gears`，根据剖切方案自动带上 `--expect-sections` 和正整数。单独的端视或外观不传 0。发现漏线在工作副本上按源图补齐并重验。未能辨认的剖视列为待复核。
 

@@ -946,9 +946,15 @@ def _dwg_job_artifact(result: dict[str, Any], expected: Path) -> bool:
         return False
 
 
-def _dwg_public_status(result: dict[str, Any]) -> dict[str, Any]:
+def _dwg_public_status(result: dict[str, Any], *, allow_setup: bool = False) -> dict[str, Any]:
     """Retain the diagnostics contract, but keep executable and install paths local to the CLI."""
-    state: dict[str, Any] = {key: result.get(key) is True for key in ("ready", "import_ready", "export_ready", "can_auto_install")}
+    state: dict[str, Any] = {key: result.get(key) is True for key in ("ready", "import_ready", "export_ready", "bundled")}
+    # The POST endpoint also enforces policy. The UI must not offer a download
+    # for a bundle, an unknown provider or a read-only server.
+    state["can_auto_install"] = (
+        allow_setup and not state["ready"] and result.get("bundled") is False
+        and result.get("can_auto_install") is True
+    )
     driver = result.get("active_driver")
     driver = driver if driver in _DWG_ENGINES else None
     version = result.get("driver_version")
@@ -962,16 +968,27 @@ def _dwg_public_status(result: dict[str, Any]) -> dict[str, Any]:
     }
     if state["ready"]:
         hint = "离线 DWG 导入、写出与回读校验可用。"
-        if "acadsharp" in engines and "libredwg" in engines:
-            hint += "转换失败时会尝试其他可用引擎并重新校验。"
-        elif driver == "acadsharp":
+        if state["bundled"]:
+            hint += "使用整合包内置程序，无需下载。"
+        if len(engines) > 1:
+            hint += "转换失败时会尝试其他可用程序并重新校验。"
+        if driver == "acadsharp":
             hint += "当前使用 ACadSharp，LibreDWG 读写组件不完整。"
+        elif state["bundled"] and not all(abilities.get("libredwg", {}).get(k) for k in ("read", "write")):
+            hint += "主程序不完整，已启用可用的备用程序。"
     elif state["import_ready"]:
         hint = "当前仅可导入 DWG，缺少可用的写入程序。"
     elif any(info["write"] for info in abilities.values()):
         hint = "缺少 DWG 读取程序，无法导入，也无法校验写出的 DWG。"
     else:
-        hint = "未找到通过检查的离线 DWG 转换器，请使用 DXF 或修复整合包。"
+        hint = "未找到通过检查的离线 DWG 转换器。"
+    if not state["ready"]:
+        if state["bundled"]:
+            hint += "请保留原图，重启后仍不可用时用一键整合包修复。"
+        elif state["can_auto_install"]:
+            hint += "若已安装整合包，请从对应目录启动 CAD Studio。独立环境可手动配置。"
+        else:
+            hint += "请核对启动目录和转换器状态，保留原图。"
     state.update({
         "active_driver": driver,
         "driver_version": version if isinstance(version, str) and re.fullmatch(r"v?[0-9.]{1,32}", version) else None,
@@ -1779,7 +1796,12 @@ def create_mcp_http_app(
     def get_dwg_converter_status() -> dict[str, Any]:
         from cad_skill_core.cad_drivers.native_ops import probe_dwg_converter_status
 
-        return _dwg_public_status(probe_dwg_converter_status(libredwg_only=True))
+        status = probe_dwg_converter_status(libredwg_only=True)
+        try:
+            _enforce_direct_route_policy(sandbox, _SETUP_DWG_TOOLS, "/api/v1/drivers/setup-dwg", mutating=True)
+        except MCPSandboxError:
+            return _dwg_public_status(status)
+        return _dwg_public_status(status, allow_setup=True)
 
     @app.post("/api/v1/drivers/setup-dwg")
     def setup_dwg_converter_endpoint(request: Request) -> JSONResponse:
@@ -1810,8 +1832,8 @@ def create_mcp_http_app(
             res = setup_libredwg_converter()
         except Exception as exc:
             return JSONResponse(status_code=502, content={"status": "error", "detail": _dwg_setup_error(exc)})
-        code = 200 if res.get("ready") else 422
-        return JSONResponse(status_code=code, content=_dwg_public_status(res))
+        code = 200 if res.get("ready") is True else 422
+        return JSONResponse(status_code=code, content=_dwg_public_status(res, allow_setup=True))
 
     @app.get("/api/v1/standards")
     def get_standards() -> dict[str, Any]:

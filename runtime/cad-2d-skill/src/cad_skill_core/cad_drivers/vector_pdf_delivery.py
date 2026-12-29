@@ -21,6 +21,7 @@ import json
 from math import isfinite
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import threading
 import time
@@ -4268,7 +4269,7 @@ def _dimension_readback_error(source: Any, reopened: Any) -> str | None:
 
 def _retry_offline_delivery(
     src: Path, src_sha: str, src_doc: Any, work: Path, out: Path, stem: str, *, tried_primary: bool,
-    convert: Any, check_gear_export: Any, attempts: list[dict[str, Any]],
+    failed_writer: bool, convert: Any, check_gear_export: Any, attempts: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Keep a retry private until its exact successful readback passes the delivery checks."""
     from ..autocad.models import _reject_reparse_components
@@ -4295,7 +4296,7 @@ def _retry_offline_delivery(
     with readonly_dxf_parse_scope():
         result = convert(
             src, candidates, output_stem=stem, work_dir=retry, libredwg_only=True,
-            _skip_primary_pair=tried_primary, _verified_readback_dir=readbacks,
+            _skip_primary_pair=tried_primary, _skip_primary_writer=failed_writer, _verified_readback_dir=readbacks,
         )
     attempts.extend(result.get("engine_attempts", []))
     if result.get("status") != "succeeded":
@@ -4504,7 +4505,7 @@ def _run_opensource_vector_delivery_verification_impl(
     if dwg_attempted:
         from concurrent.futures import ThreadPoolExecutor
         from . import native_ops as _native_ops_mod
-        from .offline_engines import attempt
+        from .offline_engines import attempt, check_dxf_boundary, error_result
         from . import roundtrip as _rt_mod
         from .libredwg import encode_dwg, nonplot_layers_for_writer, read_dwg, stage_dxf as _stage_dxf_for_libredwg
         from ..writer_copy import check_writer_fields
@@ -4894,6 +4895,7 @@ def _run_opensource_vector_delivery_verification_impl(
         dwg2dxf_exe = _native_ops_mod._find_libredwg_cli("dwg2dxf") if _is_default_dwg_conv else None
 
         primary_available = (dwg_driver_id == "libredwg" and dxf2dwg_exe is not None and dwg2dxf_exe is not None)
+        primary_operation = "delivery"
         if _is_default_dwg_conv and primary_available:
             bylayer = ByLayerSelection.from_drawing(src_doc)
             dwg_stage_root = work_dir / "dwg"
@@ -5003,6 +5005,7 @@ def _run_opensource_vector_delivery_verification_impl(
                     staged_in = dwg_stage_root / "input.dxf"
                     cand_dwg_p = dwg_stage_root / "exported.dwg"
                     raw_rb_p = reopen_dir / "readback.dxf"
+                    operation = "write"
                     try:
                         stage_src_dxf = src
                         if missing_undeclared_layers or needs_main_view or src_doc.dxfversion == ezdxf.DXF12:
@@ -5031,11 +5034,13 @@ def _run_opensource_vector_delivery_verification_impl(
                         bylayer.preserve_candidate(cand_dwg_p, dxf2dwg_exe)
                         hdr_ver = _native_ops_mod._validate_dwg_header(cand_dwg_p)
                         exported_sha = sha256_file(cand_dwg_p)
+                        operation = "readback"
                         read_dwg(
                             dwg2dxf_exe, cand_dwg_p, raw_rb_p,
                             env=_native_ops_mod._minimal_cli_tool_env(reopen_dir, dwg2dxf_exe),
                             timeout=120.0,
                         )
+                        check_dxf_boundary(raw_rb_p)
                         raw_sha = sha256_file(raw_rb_p)
                         decoded, dimdec = resolve_dimdec(
                             cand_dwg_p, raw_rb_p, dwg2dxf_exe, dwg_sha256=exported_sha,
@@ -5051,8 +5056,11 @@ def _run_opensource_vector_delivery_verification_impl(
                             "dimdec": dimdec,
                             "dwg_version": hdr_ver,
                         }
+                    except (subprocess.SubprocessError, TimeoutError) as exc_w:
+                        failure = error_result(exc_w, "写入 DWG " if operation == "write" else "回读 DWG ")
+                        return {**failure, "operation": operation}
                     except Exception as exc_w:
-                        return {"status": "failed", "error": str(exc_w)}
+                        return {"status": "failed", "operation": operation, "error": str(exc_w)}
 
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     fut_dwg = pool.submit(_libredwg_roundtrip_worker)
@@ -5107,10 +5115,12 @@ def _run_opensource_vector_delivery_verification_impl(
                         "message_zh": f"源 DXF 校验失败：{src_audit_issues[0].message}",
                     }
                 elif worker_out.get("status") != "succeeded":
+                    primary_operation = worker_out.get("operation", "readback")
                     conv_dwg = {
                         "status": "failed",
-                        "error_code": "conversion-failed",
-                        "message_zh": f"DWG 转换或回读失败：{worker_out.get('error')}",
+                        "error_code": worker_out.get("error_code", "conversion-failed"),
+                        "message_zh": worker_out.get("message_zh") or f"DWG 转换或回读失败：{worker_out.get('error')}",
+                        **({"exit_code": worker_out["exit_code"]} if "exit_code" in worker_out else {}),
                     }
                 else:
                     cand_dwg_path = worker_out["cand_dwg"]
@@ -5214,11 +5224,12 @@ def _run_opensource_vector_delivery_verification_impl(
 
         if _is_default_dwg_conv:
             if primary_available:
-                engine_attempts.append(attempt("libredwg", "cache" if conversion_reused else "delivery", conv_dwg))
-            if (conv_dwg.get("error_code") in ("conversion-failed", "verification-failed", "not-installed")
+                engine_attempts.append(attempt("libredwg", "cache" if conversion_reused else primary_operation, conv_dwg))
+            if (conv_dwg.get("error_code") in ("conversion-failed", "verification-failed", "not-installed",
+                                               "timeout", "engine-crashed")
                     and _native_ops_mod.has_offline_fallback()):
                 # No candidate from an unsuccessful attempt may become evidence for the next one.
-                first_error = conv_dwg.get("message_zh")
+                primary_result = conv_dwg
                 dwg_sha = rb_sha = rb_dxf = rb_doc = None
                 dimdec_evidence = verified_dimensions = gear_readback = None
                 edit_geometry_check = layer_state_check = None
@@ -5227,6 +5238,7 @@ def _run_opensource_vector_delivery_verification_impl(
                 try:
                     conv_dwg = _retry_offline_delivery(
                         src, src_sha, src_doc, work_dir, out_root, stem, tried_primary=primary_available,
+                        failed_writer=primary_operation == "write",
                         convert=convert_dxf_to_dwg_verified, check_gear_export=check_gear_export,
                         attempts=engine_attempts,
                     )
@@ -5242,8 +5254,11 @@ def _run_opensource_vector_delivery_verification_impl(
                     rb_sha = conv_dwg["_verified_readback_sha256"]
                     dimdec_evidence = conv_dwg.get("dimension_precision")
                     verified_dimensions = conv_dwg["native_dimensions"]
-                elif first_error:
-                    conv_dwg["message_zh"] = f"{first_error} / 备用转换未通过 {conv_dwg.get('message_zh', '')}"
+                elif primary_result.get("message_zh"):
+                    detail = conv_dwg.get("message_zh", "")
+                    if conv_dwg.get("status") == "unavailable":
+                        conv_dwg = dict(primary_result)
+                    conv_dwg["message_zh"] = f"{primary_result['message_zh']} / 备用转换未通过 {detail}"
             elif not primary_available:
                 # The primary disappeared between discovery and use. Without a trusted
                 # offline alternative, retain the PDF and require separate DWG review.

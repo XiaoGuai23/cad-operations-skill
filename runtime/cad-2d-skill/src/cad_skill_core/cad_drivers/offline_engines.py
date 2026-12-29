@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -27,13 +28,28 @@ def _module_bundle_root() -> Path | None:
     return None
 
 
-# Pin the location of this loaded module only. Tools and dependencies must
-# still be rediscovered and checked on disk for each probe and each use.
+# The runtime containing the loaded module always wins, including a portable
+# copy. Standalone clients may use the installed binaries, never its Python.
 _BUNDLE_ROOT = _module_bundle_root()
 
 
 def bundle_root() -> Path | None:
-    return _BUNDLE_ROOT
+    if _BUNDLE_ROOT is not None:
+        return _BUNDLE_ROOT
+    from ._installed_bundle import installed_runtime
+    return installed_runtime()
+
+
+def bundle_needs_repair() -> bool:
+    if _BUNDLE_ROOT is not None:
+        return False
+    from ._installed_bundle import installation_needs_repair
+    return installation_needs_repair()
+
+
+def bundle_selected() -> bool:
+    """A damaged installation must not silently unlock PATH or a network install."""
+    return bundle_root() is not None or bundle_needs_repair()
 
 
 def packaged_tool(name: str) -> Path | None:
@@ -50,7 +66,10 @@ def sharp_worker() -> Path | None:
     if root is None or os.name != "nt":
         return None
     try:
-        from ._sharp_bundle import FILES
+        if _BUNDLE_ROOT is None:
+            from ._installed_bundle import SHARP_FILES as FILES
+        else:
+            from ._sharp_bundle import FILES
         directory = root/"acadsharp"
         if set(FILES) != _SHARP_FILES or {f.name for f in directory.iterdir()} != _SHARP_FILES:
             return None
@@ -98,6 +117,48 @@ def timeout_value(value):
     return value
 
 
+def check_dxf_boundary(path: Path) -> None:
+    """Reject incomplete converter output before a tolerant DXF recovery can hide lost entities."""
+    from ezdxf.lldxf.validator import is_dxf_file
+    from .libredwg import _BINARY_DXF_SENTINEL
+
+    with path.open("rb") as source:
+        header = source.read(512)
+        size = source.seek(0, os.SEEK_END)
+        source.seek(max(0, size - 512))
+        tail = source.read()
+    if header.startswith(_BINARY_DXF_SENTINEL):
+        # The EOF group code is one zero byte in R12 and two in R13+.
+        complete = b"\0SECTION\0" in header and tail.endswith(b"\0EOF\0")
+    else:
+        lines = tail.rstrip(b" \t\r\n\x1a").splitlines()
+        complete = [line.strip() for line in lines[-2:]] == [b"0", b"EOF"] and is_dxf_file(str(path))
+    if not complete:
+        raise ValueError("转换器输出的 DXF 缺少完整的 SECTION 或 EOF 记录")
+
+
+def checked_candidate(result: dict, folder: Path, extension: str) -> tuple[Path, str]:
+    """Bind success to a real, complete output of this exact attempt before leaving its scope."""
+    from .native_ops import _validate_dwg_header
+    from ..revision.common import sha256_file
+
+    name = result.get(extension + "_path")
+    if not isinstance(name, (Path, str)):
+        raise ValueError("转换器未返回输出文件")
+    path = Path(name)
+    if path.parent != folder or path.suffix.casefold() != "." + extension:
+        raise ValueError("转换结果不在当前独立工作目录")
+    meta = path.lstat()
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or path.resolve(strict=True) != path
+            or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise ValueError("转换器未生成独立文件")
+    if extension == "dwg":
+        _validate_dwg_header(path)
+    else:
+        check_dxf_boundary(path)
+    return path, sha256_file(path)
+
+
 def error_result(exc, message):
     timeout = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
     if isinstance(exc, subprocess.CalledProcessError):
@@ -115,7 +176,9 @@ def error_result(exc, message):
 def failure(attempts, failures):
     # Report a concrete conversion error ahead of later "not installed" entries.
     engine, result = next(((k,v) for k,v in reversed(failures) if v["status"] == "failed"), failures[-1])
-    if len(attempts) > 1:
+    if bundle_needs_repair():
+        result = {**result, "message_zh": "整合包的版本或启动入口不一致，请运行整合包修复后重启当前程序。"}
+    elif len(attempts) > 1:
         result = dict(result)
         summary = "、".join(dict.fromkeys(a["engine_id"] for a in attempts))
         detail = ("所有包内转换路径均不可用，请重新运行整合包进行修复。" if result["status"] == "unavailable"

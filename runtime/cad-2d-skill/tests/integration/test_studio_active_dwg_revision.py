@@ -53,7 +53,7 @@ async function fetch(url, opts={}) {
   if (url.endsWith("/export-dwg")) {
     assert.equal(body.expected_sha256, revState.sha256);
     exported.push(body.dxf_path);
-    return response({artifacts:[{name:"rev.dwg",download_url:"/download"}]});
+    return response({status:"exported",roundtrip_verified:true,artifacts:[{name:"rev.dwg",download_url:"/download"}]});
   }
   if (url.endsWith("/revise")) return response({
     task_id:"v1", artifacts:[{name:"drawing.dxf",path:"v1.dxf",sha256:"rev"}],

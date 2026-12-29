@@ -144,3 +144,99 @@ def test_timeout_rejected_before_engine_discovery(bundle, timeout):
         with pytest.raises(ValueError):
             convert(path, out, timeout_seconds=timeout)
     assert not out.exists()
+
+
+def test_legacy_file_job_stays_offline_without_primary_tools(bundle, monkeypatch):
+    dxf, dwg, out = bundle
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("The conversion helper must not launch desktop CAD or look up PATH tools in a bundle")
+
+    def sharp(src, folder, stem, *, reading, timeout):
+        ext = "dxf" if reading else "dwg"
+        result = folder / (stem + "." + ext)
+        shutil.copyfile(dxf if reading else dwg, result)
+        return {"status": "succeeded", ext + "_path": str(result), "driver_id": route.SHARP}
+
+    monkeypatch.setattr(ops, "execute_native_cad_job", forbidden)
+    monkeypatch.setattr(ops.shutil, "which", forbidden)
+    monkeypatch.setattr(route, "sharp_convert", sharp)
+    imported = ops.convert_dwg_to_dxf_verified(dwg, out, libredwg_only=False)
+    assert imported["engine_id"] == route.SHARP
+    exported = ops.convert_dxf_to_dwg_verified(dxf, out, libredwg_only=False)
+    assert exported["engine_id"] == exported["readback_engine_id"] == route.SHARP
+    assert exported["roundtrip_verified"] and exported["fallback_used"]
+
+
+@pytest.mark.parametrize("defect", ["truncated", "missing", "outside", "invalid"])
+def test_unusable_output_advances_to_next_isolated_attempt(bundle, monkeypatch, defect):
+    dxf, dwg, out = bundle
+    originals = dxf.read_bytes(), dwg.read_bytes()
+    out.mkdir()
+    previous = out / "exported.dwg"
+    previous.write_bytes(b"previous result")
+
+    def candidate(source, folder, *, _alternate, **kwargs):
+        reading = source.suffix == ".dwg"
+        ext = "dxf" if reading else "dwg"
+        original = dxf if reading else dwg
+        result = folder / ("r.dxf" if reading else "w.dwg")
+        if _alternate:
+            shutil.copyfile(original, result)
+        elif defect == "truncated":
+            result.write_bytes(original.read_bytes()[:20])
+        elif defect == "outside":
+            result = original
+        elif defect == "invalid":
+            result.write_bytes(b"not a drawing" * 10)
+        return {"status": "succeeded", ext + "_path": str(result), "driver_id": route.PRIMARY}
+
+    monkeypatch.setattr(ops, "_read_dwg_candidate", candidate)
+    monkeypatch.setattr(ops, "_write_dwg_candidate", candidate)
+    monkeypatch.setattr(route, "sharp_convert", _unavailable)
+    for convert, src in ((ops.convert_dwg_to_dxf_verified, dwg), (ops.convert_dxf_to_dwg_verified, dxf)):
+        result = convert(src, out)
+        assert result["status"] == "succeeded" and result["engine_id"] == route.ALTERNATE, result
+        assert result["engine_attempts"][0]["status"] == "failed"
+        assert result["fallback_used"]
+    assert previous.read_bytes() == b"previous result"
+    assert (dxf.read_bytes(), dwg.read_bytes()) == originals
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_a_partial_read_must_not_be_recovered_as_a_valid_empty_drawing(bundle, monkeypatch, empty):
+    from cad_skill_core.cad_drivers import libredwg
+
+    dxf, dwg, out = bundle
+    data = dxf.read_bytes()
+    partial = b"0\nEOF\n" if empty else data[:data.index(b"ENTITIES") + 8]
+
+    def output(reader, src, dst, **kwargs):
+        dst.write_bytes(partial if reader.stem == "dwg2dxf" else data)
+
+    monkeypatch.setattr(libredwg, "read_dwg", output)
+    monkeypatch.setattr(route, "packaged_tool", lambda tool: dwg.parent / (tool + ".exe"))
+    monkeypatch.setattr(route, "sharp_convert", _unavailable)
+    imported = ops.convert_dwg_to_dxf_verified(dwg, out)
+    assert imported["engine_id"] == route.ALTERNATE
+    assert imported["engine_attempts"][0]["status"] == "failed"
+    assert Path(imported["dxf_path"]).read_bytes() == data
+    pinned = ops.convert_dwg_to_dxf_verified(dwg, out, _required_reader=route.PRIMARY)
+    assert pinned["status"] == "failed" and len(pinned["engine_attempts"]) == 1
+
+
+@pytest.mark.parametrize("version", ["R12", "R2018"])
+def test_complete_binary_dxf_is_not_mistaken_for_truncated_text(bundle, monkeypatch, version):
+    _, dwg, out = bundle
+    drawing = ezdxf.new(version)
+    drawing.modelspace().add_line((0, 0), (1, 2))
+
+    def binary(src, folder, **kwargs):
+        path = folder / "r.dxf"
+        drawing.saveas(path, fmt="bin")
+        return {"status": "succeeded", "dxf_path": str(path), "driver_id": route.PRIMARY}
+
+    monkeypatch.setattr(ops, "_read_dwg_candidate", binary)
+    imported = ops.convert_dwg_to_dxf_verified(dwg, out)
+    assert imported["status"] == "succeeded" and imported["engine_id"] == route.PRIMARY
+    assert len(ezdxf.readfile(imported["dxf_path"]).modelspace()) == 1

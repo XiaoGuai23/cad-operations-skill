@@ -4,7 +4,7 @@
 
 The Windows bundle includes pinned LibreDWG and ACadSharp tools. It tries a second LibreDWG command pair and then the independent ACadSharp engine on tool failures, timeouts and failed readback. Every export must pass its checks before use. See the [drawing workflow](drawing-workflow.md). Use the setup options below for separate Python installations that need LibreDWG. The normal workflow runs without desktop CAD. If conversion fails, keep the source DXF and report the outstanding DWG checks.
 
-1. **Inside Web Studio (`/studio`)** use the LibreDWG setup button if you want to install the tools. Studio starts without searching for desktop CAD. The driver diagnostics button triggers an explicit check.
+1. **Inside Web Studio (`/studio`)** the revision panel probes offline capabilities without starting desktop CAD. It shows the available readers and writers. A bundle offers a recheck or repair guidance. An optional download is available only to standalone installations that lack tools and have permission to install them. Desktop diagnostics remain an explicit action.
 2. **Via CLI**:
    ```bash
    # Check the file converters without installing anything.
@@ -16,7 +16,9 @@ The Windows bundle includes pinned LibreDWG and ACadSharp tools. It tries a seco
    - **macOS / Linux**: Uses `brew install libredwg` on macOS or `sudo apt-get install -y libredwg-tools` on Ubuntu/Debian.
 3. **Keep conversion separate from desktop acceptance.** The normal importer, exporter and open-source delivery checks do not switch to ODA File Converter or a desktop CAD console.
 
-Studio reports import and verified export readiness separately. Editing requires a full DWG-to-DXF conversion that passes the DXF audit. Export uses the selected revision, reopens the generated DWG and compares its drawing structure, units and common editable geometry with that revision before providing the download. With LibreDWG, verified export requires both `dxf2dwg` and `dwg2dxf`.
+Studio reports import and verified export readiness separately. Editing requires a full DWG-to-DXF conversion that passes the DXF audit. Export reopens the new DWG and compares its drawing structure, units and common editable geometry with the source. Verification may use a different reader. A saved acceptance receipt still pins its recorded reader.
+
+On Windows x64, the selected portable or installed runtime takes precedence. A standalone 2.18.1 client can reuse the verified tools of a compatible bundle in `%LOCALAPPDATA%\CAD-Skill`. It checks the committed installation records and validates binary hashes from the client itself. It never imports Python files from the detected installation. Set `CAD_DISABLE_USER_TOOLS=1` to disable user-level discovery in standalone clients. Only standalone environments without a selected bundle can install separate tools. A damaged bundle requires repair, even with `setup-dwg --force`.
 
 ## 2. Configure local native CAD paths (Optional)
 

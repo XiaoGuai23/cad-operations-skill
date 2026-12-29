@@ -41,7 +41,7 @@ def exercise(setup, home):
     require((home / ".cad-test").is_file(), "Missing sandbox marker")
     invoke(setup, "--sandbox", home)
     identity = cli("--runtime-info")
-    require(identity["version"] == "2.18.0" and identity["python_isolated"] and
+    require(identity["version"] == "2.18.1" and identity["python_isolated"] and
             Path(identity["command"]) == cad, identity)
     job = home / "箱体"
     (job / "input").mkdir(parents=True)
@@ -115,7 +115,7 @@ if __name__ == "__main__":
     parent = Path(gettempdir()).resolve(strict=True)
     require(os.name == "nt" and all(re.fullmatch(r"[A-Za-z]:", p.drive) for p in (parent, exe)),
             "Use local Windows drives")
-    require(exe.name == "CAD-Skill-2.18.0-Win64.exe" and digest(exe) == args.sha256.lower(),
+    require(exe.name == "CAD-Skill-2.18.1-Win64.exe" and digest(exe) == args.sha256.lower(),
             "Verify installer name and SHA-256 first")
     with TemporaryDirectory(prefix="cad-p0-", dir=parent) as temp:
         exercise(exe, Path(temp) / "验收 A")

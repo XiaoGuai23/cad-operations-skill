@@ -295,8 +295,8 @@ def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
     from cad_skill_core.cad_drivers.delivery_evidence import OFFLINE_ENGINE_DRIVERS
 
     evidence: dict[str, Any] = {"rules_sha256": binding["sha256"], "findings": [], "observations": {}}
-    if libredwg_only and _required_reader is None:
-        _required_reader = "libredwg"
+    # Independent checks can recover with an alternate. Replaying delivery
+    # evidence explicitly pins the exact previous reader.
     check = {
         "id": "project_editability", "title_zh": "项目 DWG 可编辑性规则",
         "category": "native_delivery", "required_for_tier": True, "applicable": True,
@@ -353,6 +353,10 @@ def project_editability_check(rules: EditabilityRules, binding: dict[str, Any],
             driver = result.get("driver_id")
             engine = result.get("engine_id", driver)
             evidence["readback_engine"] = engine
+            if (libredwg_only and result.get("status") == "succeeded"
+                    and (not isinstance(engine, str) or engine not in OFFLINE_ENGINE_DRIVERS
+                         or OFFLINE_ENGINE_DRIVERS[engine] != driver)):
+                raise ValueError("Unexpected offline DWG readback driver or engine")
             if (_required_reader is not None and result.get("status") == "succeeded"
                     and (driver != evidence["required_readback_driver"] or engine != _required_reader)):
                 raise ValueError("Unexpected DWG readback driver or engine for this delivery")

@@ -37,7 +37,7 @@ class InstallationTests(unittest.TestCase):
         packaged = m.BUNDLE / "skills" / self.guide
         packaged.parent.mkdir(parents=True)
         packaged.write_bytes(b"New guide")
-        self.new = {"schema": 1, "version": "2.18.0", "bundle_id": "CAD-Skill-2.18.0-Win64",
+        self.new = {"schema": 1, "version": "2.18.1", "bundle_id": "CAD-Skill-2.18.1-Win64",
                     "entries": {"cad-operations": "directory", self.guide: m.sha(b"New guide")},
                     "local_overrides": {}}
         self.old = {"schema": 1, "version": "2.16.1", "entries": {
@@ -451,12 +451,12 @@ class InstallationTests(unittest.TestCase):
 
     def test_restore_sw1_and_dual_engine_releases(self):
         m=self.m
-        for version in ("2.16.1","2.17.6","2.18.0"):
+        for version in ("2.16.1","2.17.6","2.18.0","2.18.1"):
             with self.subTest(version=version),patch.object(m,"APP",m.APP.parent/version):
                 m.APP.mkdir()
                 roots={**self.roots,"app":m.APP}
                 old=self.fake_old_runtime(version,sw1=True)
-                if version in ("2.17.6","2.18.0"):
+                if version in ("2.17.6","2.18.0","2.18.1"):
                     (old/"dwg/dwg2dxf.exe").unlink()  # Alternate reader still works.
                 changes=m.program_changes(self.new,[])
                 hist=m.make_backup(roots,changes,[])
@@ -464,7 +464,7 @@ class InstallationTests(unittest.TestCase):
                 m.restore(roots,self.new["entries"],hist.name,ask=False)
                 self.assertEqual((m.APP/"active.txt").read_text().strip(),old.name)
                 self.assertEqual((m.APP/"CAD SolidWorks.exe").read_bytes(),b"previous")
-                self.assertEqual((m.APP/"CAD Shell.exe").is_file(),version in ("2.17.6","2.18.0"))
+                self.assertEqual((m.APP/"CAD Shell.exe").is_file(),version in ("2.17.6","2.18.0","2.18.1"))
 
     def test_restore_unrelated_desktop_redirection(self):
         m=self.m
@@ -517,16 +517,16 @@ class InstallationTests(unittest.TestCase):
         exe=m.BUNDLE/"py/python.exe"
         pkgs=exe.parent/"pkgs"
         core=pkgs/"cad_skill_core/__init__.py"
-        meta=pkgs/"cad_operations_skill-2.18.0.dist-info/METADATA"
+        meta=pkgs/"cad_operations_skill-2.18.1.dist-info/METADATA"
         for path,data in ((exe,b"interpreter"),(core,b"# stand-in"),(meta,
-                          b"Metadata-Version: 2.1\nName: cad-operations-skill\nVersion: 2.18.0\n")):
+                          b"Metadata-Version: 2.1\nName: cad-operations-skill\nVersion: 2.18.1\n")):
             path=m.io_path(path)
             path.parent.mkdir(parents=True,exist_ok=True)
             path.write_bytes(data)
         process=SimpleNamespace(
             argv=["install.py","--runtime-info"],executable=str(exe),_base_executable=str(exe),
             path=[str(exe.parent),str(pkgs)],flags=SimpleNamespace(isolated=1,no_user_site=1,ignore_environment=1))
-        module=SimpleNamespace(__file__=str(core),__version__="2.18.0",__spec__=SimpleNamespace(origin=str(core)))
+        module=SimpleNamespace(__file__=str(core),__version__="2.18.1",__spec__=SimpleNamespace(origin=str(core)))
         return process,module,m.io_path(meta)
 
     def test_runtime_info_reads_only_this_bundle(self):
@@ -547,7 +547,7 @@ class InstallationTests(unittest.TestCase):
         self.assertTrue(output.getvalue().isascii())
         self.assertEqual(len(output.getvalue().splitlines()),1)
         self.assertEqual(json.loads(output.getvalue()),{
-            "bundle_id":self.new["bundle_id"],"version":"2.18.0","active":m.ID,"runtime":str(m.BUNDLE),
+            "bundle_id":self.new["bundle_id"],"version":"2.18.1","active":m.ID,"runtime":str(m.BUNDLE),
             "command":str(m.APP/"cad-skill.exe"),"python":process.executable,"python_isolated":True,
             "core":module.__file__})
 
@@ -582,7 +582,7 @@ class InstallationTests(unittest.TestCase):
             self.assertEqual(m.private_python(),exe)
             process.executable=str(m.APP/"obsolete/python.exe")
             with patch.object(m.subprocess,"run") as run, self.assertRaisesRegex(RuntimeError,"解释器"):
-                m.probe("2.18.0")
+                m.probe("2.18.1")
             run.assert_not_called()
             process.executable=str(exe)
             process.path.append(str(m.APP/"obsolete/pkgs"))

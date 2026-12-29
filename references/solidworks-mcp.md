@@ -2,7 +2,7 @@
 
 ## 用图形界面建模
 
-安装 Windows 2.18.0 一键整合包后，打开 **CAD Studio → SOLIDWORKS 工作树**。也可双击安装目录中的 `CAD SolidWorks.exe`。离线建模、预览及交换文件导出均无需启动桌面 CAD。
+安装 Windows 2.18.1 一键整合包后，打开 **CAD Studio → SOLIDWORKS 工作树**。也可双击安装目录中的 `CAD SolidWorks.exe`。离线建模、预览及交换文件导出均无需启动桌面 CAD。
 
 若入口仍指向旧版本，在选定安装目录打开 PowerShell，运行 `.\cad-skill.exe --doctor --json` 或 `.\cad-skill.exe --bundle-info`。核对 `bundle_id`、`active`、`runtime`、`python_isolated`、`launcher_integrity` 和 `bindings`。安装器可修复已确认归属的旧快捷方式，保留自定义目标和特殊参数。`path_resolution` 只反映外部 PATH 的静态检查结果。
 

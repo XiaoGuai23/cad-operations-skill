@@ -1,6 +1,95 @@
     // ===================== Step B: Visual DXF / DWG Upload, Highlight & Revision Studio =====================
     let pendingDwgUploadFile = null;
+    const dwgProbe = { phase: "idle", serial: 0, info: null };
 
+    // A standalone install is an explicit opt-in. Unknown or old servers are
+    // never interpreted as permission to download another copy.
+    function canInstallDwg(info) {
+      return info?.bundled === false && info.can_auto_install === true && info.ready === false
+        && typeof info.import_ready === "boolean" && info.export_ready === false;
+    }
+
+    function dwgStatusCopy() {
+      const info = dwgProbe.info;
+      if (!info) {
+        if (dwgProbe.phase === "idle") return ["离线 DWG 待检测", "", ""];
+        if (dwgProbe.phase === "failed") return ["未能检测离线 DWG", "请检查 Studio 连接和访问密钥，或先使用 DXF。", "warn"];
+        return [dwgProbe.phase === "installing" ? "正在配置 LibreDWG…" : "正在检测离线 DWG…", "", ""];
+      }
+      const prefix = info.bundled === true ? "内置离线 DWG" : "离线 DWG";
+      const engines = ["libredwg", "libredwg-alt", "acadsharp"];
+      const tools = direction => engines.filter(id => info.offline_engines?.[id]?.[direction] === true).map(dwgEngineName);
+      const readers = tools("read"), writers = tools("write");
+      if (!info.ready) {
+        const title = info.import_ready ? "仅可导入" : "不可用";
+        const why = info.import_ready ? "缺少写入程序，请先导出 DXF。"
+          : writers.length ? "缺少读取程序，无法导入或回读，请先使用 DXF。" : "请先使用 DXF。";
+        const action = info.bundled ? "重启后仍不可用时，请重新运行整合包修复。"
+          : "如已安装整合包，请从对应目录打开 CAD Studio。";
+        return [`${prefix} ${title}`, why + action, "warn"];
+      }
+      const reduced = info.bundled === true && (readers.length < engines.length || writers.length < engines.length);
+      const defaults = Array.isArray(info.available_engines) ? info.available_engines.map(dwgEngineName).filter(Boolean) : [];
+      const names = readers.length ? readers : defaults;
+      let route;
+      if (readers.length && writers.length && readers.join() !== writers.join()) {
+        route = `读取用 ${readers[0]}，写出用 ${writers[0]}。`;
+        if (readers.length > 1 || writers.length > 1) route += "失败时自动切换可用的备用程序。";
+      } else if (names.length > 1) {
+        route = `优先使用 ${names[0]}，失败时自动尝试 ${names.slice(1).join("、")}。`;
+      } else {
+        const name = names[0] || dwgEngineName(info.active_driver);
+        route = name ? `当前使用 ${name}。` : "";
+      }
+      const hint = reduced ? "部分组件不可用，建议修复整合包。" : (info.bundled ? "无需联网。" : "");
+      return [`${prefix} 可读写`, route + "导出须通过回读校验。" + hint, reduced ? "warn" : "ok"];
+    }
+
+    function paintDwgStatus(badge = document.getElementById("driverDwgBadge")) {
+      const [title, note, tone] = dwgStatusCopy();
+      if (badge) {
+        badge.className = `badge ${tone}`;
+        badge.textContent = [title, note].filter(Boolean).join(" · ");
+      }
+      const row = document.getElementById("revDwgStatusRow");
+      if (!row) return;
+      const busy = dwgProbe.phase === "checking" || dwgProbe.phase === "installing";
+      const resume = pendingDwgUploadFile && (dwgProbe.info?.import_ready || dwgProbe.info?.ready);
+      const file = pendingDwgUploadFile ? esc(pendingDwgUploadFile.name) : "";
+      row.innerHTML = `
+        <div class="studio-dwg-summary ${tone}" role="status" aria-live="polite">
+          <strong>${esc(title)}</strong>
+          ${note ? `<span>${esc(note)}</span>` : ""}
+        </div>
+        <button type="button" class="ghost" data-action="check-dwg" ${busy ? "disabled" : ""}>重新检测</button>
+        ${resume ? `<button type="button" class="secondary" data-action="retry-dwg">重试打开 ${file}</button>` : ""}
+        ${canInstallDwg(dwgProbe.info) ? `<button type="button" class="secondary" data-action="install-dwg">可选 · 联网安装 LibreDWG${file && !resume ? " 并重试 " + file : ""}</button>` : ""}`;
+    }
+
+    async function readDwgStatus() {
+      const r = await fetch("/api/v1/drivers/dwg-status", {
+        headers: authHeaders(), cache: "no-store", signal: globalThis.AbortSignal?.timeout?.(15000)
+      });
+      const info = await readJsonSafe(r);
+      if (!r.ok || typeof info?.ready !== "boolean") throw Error("DWG status unavailable");
+      return info;
+    }
+
+    function setDwgStatus(phase, info = null) {
+      dwgProbe.phase = phase;
+      dwgProbe.info = info;
+      paintDwgStatus();
+    }
+
+    async function refreshDwgStatus() {
+      if (dwgProbe.phase === "installing") return;
+      const serial = ++dwgProbe.serial;
+      setDwgStatus("checking");
+      const info = await readDwgStatus().catch(() => null);
+      if (serial === dwgProbe.serial) setDwgStatus(info ? "checked" : "failed", info);
+    }
+
+    // Only this explicit diagnostics action may probe desktop CAD.
     async function probeStudioDrivers() {
       const button = document.getElementById("btnProbeDrivers");
       const box = document.getElementById("driverResults");
@@ -8,60 +97,81 @@
       button.disabled = true;
       box.textContent = "正在检测…";
       try {
-        const [drivers, converter] = await Promise.all(
-          ["/api/v1/drivers", "/api/v1/drivers/dwg-status"].map(async url => {
-            const response = await fetch(url, { headers: authHeaders() });
-            const data = await readJsonSafe(response);
-            if (!response.ok) throw new Error(apiErrorText(data, response.status));
-            return data;
-          })
-        );
-        box.textContent = "";
-        const badge = (label, ok, detail) => {
-          const span = document.createElement("span");
-          span.className = "badge" + (ok ? " ok" : "");
-          span.textContent = label;
-          span.title = detail || "";
-          box.appendChild(span);
+        const desktop = async () => {
+          const r = await fetch("/api/v1/drivers", {
+            headers: authHeaders(), signal: globalThis.AbortSignal?.timeout?.(30000)
+          });
+          const data = await readJsonSafe(r);
+          if (!r.ok || !data?.drivers) throw Error("Desktop status unavailable");
+          return data.drivers;
         };
+        const [drivers] = await Promise.all([desktop().catch(() => null), refreshDwgStatus()]);
+        box.textContent = "";
         const statusZh = { available: "可用", unavailable: "不可用", "not-installed": "未安装", not_installed: "未安装", unsupported_platform: "平台不支持" };
-        for (const [id, info] of Object.entries(drivers.drivers || {})) {
-          badge(`${id.toUpperCase()}: ${statusZh[info.status] || info.status}`, info.status === "available", info.reason);
+        for (const [id, info] of Object.entries(drivers || {})) {
+          const span = document.createElement("span");
+          span.className = "badge" + (info?.status === "available" ? " ok" : "");
+          span.textContent = `${id.toUpperCase()} · ${statusZh[info?.status] || "未知"}`;
+          span.title = info?.reason || "";
+          box.appendChild(span);
         }
-        const engines = (converter.available_engines || []).map(dwgEngineName).filter(Boolean);
-        const ready = converter.ready ? "可读写"
-          : converter.import_ready ? "仅可导入" : converter.export_ready ? "仅可导出" : "不可用";
-        const names = engines.join("、") || dwgEngineName(converter.active_driver);
-        badge(`离线 DWG ${ready}${names ? " · " + names : ""}`, converter.ready, converter.hint_zh);
-      } catch (err) {
-        box.textContent = `驱动诊断失败，${err.message || err}`;
+        if (!drivers) box.textContent = "未能检测桌面 CAD";
+        const badge = document.createElement("span");
+        badge.id = "driverDwgBadge";
+        paintDwgStatus(badge);
+        box.appendChild(badge);
       } finally {
         button.disabled = false;
       }
     }
 
+    async function retryDwgUpload() {
+      if (!pendingDwgUploadFile || !(dwgProbe.info?.import_ready || dwgProbe.info?.ready)) return;
+      const file = pendingDwgUploadFile;
+      pendingDwgUploadFile = null;
+      paintDwgStatus();
+      await loadStudioFile(file);
+    }
+
     async function installDwgConverterStudio(autoResume = true) {
-      setAlert("正在配置 LibreDWG 转换器，请稍候…");
+      if (!canInstallDwg(dwgProbe.info)) return;
+      const serial = ++dwgProbe.serial;
+      const file = pendingDwgUploadFile;
+      const resume = autoResume && file && !dwgProbe.info.import_ready;
+      const drawing = revState;
+      const sameFile = () => file === pendingDwgUploadFile && activeTab === "revise" && revState === drawing;
+      setDwgStatus("installing");
       try {
-        const r = await fetch("/api/v1/drivers/setup-dwg", {
-          method: "POST",
-          headers: authHeaders(),
-          body: "{}"
-        });
-        const d = await r.json();
-        if (!r.ok) {
-          setAlert(d.detail || d.message_zh || JSON.stringify(d), "warn");
-          return;
+        // Recheck on click. The server may have been restarted from the bundle.
+        let info = await readDwgStatus();
+        if (serial !== dwgProbe.serial) return;
+        if (canInstallDwg(info)) {
+          const r = await fetch("/api/v1/drivers/setup-dwg", {
+            method: "POST", headers: authHeaders(), body: "{}"
+          });
+          const result = await readJsonSafe(r);
+          if (serial !== dwgProbe.serial) return;
+          if (!r.ok || result?.ready !== true) {
+            if (sameFile()) setAlert(result?.detail || "转换器尚未就绪。请重新检测，或先使用 DXF。", "warn");
+            setDwgStatus("failed");
+            await refreshDwgStatus();
+            return;
+          }
+          info = await readDwgStatus();
         }
-        setAlert(`✅ ${d.message_zh || "DWG 转换器已就绪"}`, "ok");
-        if (autoResume && pendingDwgUploadFile) {
-          const resumeFile = pendingDwgUploadFile;
-          pendingDwgUploadFile = null;
-          await loadStudioFile(resumeFile);
+        if (serial !== dwgProbe.serial) return;
+        setDwgStatus("checked", info);
+      } catch {
+        if (serial === dwgProbe.serial) {
+          setDwgStatus("failed");
+          if (sameFile()) setAlert("无法确认转换器状态。请重新检测，或先使用 DXF。", "warn");
         }
-      } catch (err) {
-        setAlert(`配置 DWG 转换器失败：${err}`, "error");
+        return;
       }
+      if (!sameFile()) return;
+      if (!dwgProbe.info.ready) setAlert("转换器尚未就绪，请查看离线 DWG 检测结果。", "warn");
+      else if (resume) await retryDwgUpload();
+      else setAlert("离线 DWG 转换器已就绪。", "ok");
     }
 
     function renderReviseSidebar() {
@@ -70,12 +180,8 @@
       const fmtTag = revState.sourceFormat !== "dwg" ? ""
         : revState.conversionDriver === "dxf-passthrough" ? "（扩展名为 DWG 的 DXF）"
         : `（${esc(revState.dwgVersion || "DWG")} → DXF · ${esc(revState.conversionSummary || "离线转换")}）`;
-      const dwgStatusHtml = `<div id="revDwgStatusRow" style="margin-top:6px;">
-        <div>优先用 LibreDWG 离线转换。失败时自动尝试可用的备用程序或 ACadSharp。导出 DWG 必须通过回读校验。</div>
-        <button type="button" class="secondary" data-action="install-dwg" style="width:100%;">
-          ${pendingDwgUploadFile ? `下载并配置 LibreDWG，重试打开 ${esc(pendingDwgUploadFile.name)}` : "下载并配置 LibreDWG"}
-        </button>
-      </div>`;
+      const entering = !document.getElementById("revDwgStatusRow");
+      const dwgStatusHtml = '<div id="revDwgStatusRow" class="studio-dwg-panel"></div>';
       const boxSet = new Set((revState.boxSelectedHandles || []).map(h => String(h).toUpperCase()));
       const boxMatchedCount = boxSet.size
         ? revState.entities.filter(e => boxSet.has(String(e.handle).toUpperCase())).length
@@ -144,6 +250,8 @@
           <button type="button" class="secondary" data-action="export-dwg" style="flex:1;">⬇ 导出当前图纸为 .dwg 工作副本</button>
         </div>
       `;
+      if (dwgProbe.phase === "idle" || (entering && !["checking", "installing"].includes(dwgProbe.phase))) refreshDwgStatus();
+      else paintDwgStatus();
       const aiEntry = document.getElementById("aiRevisionEntry");
       if (aiEntry) aiEntry.onclick = () => document.getElementById("studioAiOpen").click();
       renderEntityList();
@@ -164,40 +272,62 @@
         return;
       }
       const baseStem = (active.originalFilename || (dxfPath ? dxfPath.split(/[\\/]/).pop() : "revised")).replace(/\.(dwg|dxf)$/i, "");
+      const request = Symbol("dwg-export");
+      exportCurrentDrawingAsDwg.latest = request;
+      const isCurrent = () => {
+        if (exportCurrentDrawingAsDwg.latest !== request) return false;
+        const current = getActiveVersionBinding2D();
+        return explicitDxfPath || (current.dxfPath === dxfPath && current.sha256 === expectedSha
+          && (dxfPath || current.taskId === taskId));
+      };
       setAlert("正在离线导出 DWG 并回读核对…");
-      const r = await fetch("/api/v1/tasks/export-dwg", {
-        method: "POST",
-        headers: authHeaders(),
-        body: JSON.stringify({
-          dxf_path: dxfPath || null,
-          task_id: taskId,
-          artifact_name: active.artifactName || "drawing.dxf",
-          expected_sha256: expectedSha || null,
-          output_filename: `${baseStem}-revised.dwg`
-        })
-      });
-      const d = await r.json();
-      if (!r.ok) {
-        const message = d.status === "dwg_converter_unavailable"
-          ? "离线 DWG 转换器不可用，请下载 DXF 或重新运行整合包修复。"
-          : apiErrorText(d, r.status);
-        setAlert(message + dwgAttemptNote(d), "warn");
-        return;
+      try {
+        const r = await fetch("/api/v1/tasks/export-dwg", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({
+            dxf_path: dxfPath || null,
+            task_id: taskId,
+            artifact_name: active.artifactName || "drawing.dxf",
+            expected_sha256: expectedSha || null,
+            output_filename: `${baseStem}-revised.dwg`
+          })
+        });
+        const d = await r.json();
+        if (!isCurrent()) return;
+        if (!r.ok) {
+          const unavailable = d.status === "dwg_converter_unavailable";
+          if (unavailable && typeof refreshDwgStatus === "function" && document.getElementById("revDwgStatusRow")) {
+            refreshDwgStatus();
+          }
+          const message = unavailable ? "离线 DWG 转换器不可用，请先保存 DXF 并重新检测。" : apiErrorText(d, r.status);
+          setAlert(message + dwgAttemptNote(d), "warn");
+          return;
+        }
+        if (d?.status !== "exported" || d.roundtrip_verified !== true) {
+          setAlert("未确认 DWG 回读校验通过，已停止下载。请保留 DXF 并重试。", "warn");
+          return;
+        }
+        const dwgArt = d.artifacts?.[0];
+        if (!/\.dwg$/i.test(dwgArt?.name) || !/^\/[^/\\\s]/.test(dwgArt?.download_url)) {
+          setAlert("未生成可下载的 .dwg 产物", "error");
+          return;
+        }
+        const dl = await fetch(dwgArt.download_url, { headers: authHeaders() });
+        if (!isCurrent()) return;
+        if (!dl.ok) { setAlert("DWG 文件下载失败，请重试", "warn"); return; }
+        const blob = await dl.blob();
+        if (!isCurrent()) return;
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = dwgArt.name;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setAlert(`已导出 ${dwgArt.name}（工作副本 · ${dwgConversionSummary(d)} · ${d.dwg_version || "DWG"}）。正式交付请运行交付级验收。`, "ok");
+      } catch {
+        if (isCurrent()) setAlert("DWG 导出或下载中断。请检查 Studio 连接，保留 DXF 并重试。", "warn");
       }
-      const dwgArt = (d.artifacts || [])[0];
-      if (!dwgArt) {
-        setAlert("未生成可下载的 .dwg 产物", "error");
-        return;
-      }
-      const dl = await fetch(dwgArt.download_url, { headers: authHeaders() });
-      if (!dl.ok) { setAlert("DWG 文件下载失败，请重试", "warn"); return; }
-      const url = URL.createObjectURL(await dl.blob());
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = dwgArt.name;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setAlert(`已导出并下载 ${dwgArt.name}（工作副本 · ${dwgConversionSummary(d)} · ${d.dwg_version || "DWG"}）。正式交付请运行交付级验收。`, "ok");
     }
 
     function dwgEngineName(id) {
@@ -211,7 +341,8 @@
 
     function dwgAttemptNote(result) {
       const steps = Array.isArray(result.engine_attempts) ? result.engine_attempts : [];
-      const names = [...new Set(steps.map(step => dwgEngineName(step?.engine_id)).filter(Boolean))];
+      const tried = steps.filter(step => step?.status !== "unavailable");
+      const names = [...new Set(tried.map(step => dwgEngineName(step?.engine_id)).filter(Boolean))];
       return names.length ? `（已尝试 ${names.join("、")}）` : "";
     }
 
@@ -973,6 +1104,11 @@
       }
     }
     async function loadStudioFile(file, showRevisionForm = true) {
+      // A late setup response must never reopen a previous selection.
+      if (typeof pendingDwgUploadFile !== "undefined" && pendingDwgUploadFile) {
+        pendingDwgUploadFile = null;
+        paintDwgStatus();
+      }
       if (typeof file.size === "number" && file.size > MAX_STUDIO_UPLOAD_BYTES) {
         setAlert(`文件过大（${(file.size / (1024 * 1024)).toFixed(1)} MiB），单次上传上限为 32 MiB`, "error");
         return;
@@ -998,11 +1134,15 @@
       if (!r.ok) {
         if (d.status === "dwg_converter_unavailable") {
           pendingDwgUploadFile = file;
+          if (dwgProbe.phase !== "installing") {
+            ++dwgProbe.serial;
+            setDwgStatus("idle");
+          }
           if (activeTab === "revise" || showRevisionForm) {
             if (activeTab !== "revise") switchTab("revise");
             else renderReviseSidebar();
           }
-          setAlert("离线 DWG 转换器不可用，请上传 DXF 或重新运行整合包修复。" + dwgAttemptNote(d), "warn");
+          setAlert("离线 DWG 转换器不可用，本次未载入新图。请先导入 DXF 或重新检测后重试。" + dwgAttemptNote(d), "warn");
           return;
         }
         if (!isCadFile && !is3DModelFile) {
@@ -2662,8 +2802,15 @@
       if (apiKeyEl) {
         const savedKey = studioReadPref("apiKey", "", true);
         if (savedKey && !apiKeyEl.value) apiKeyEl.value = savedKey;
-        apiKeyEl.addEventListener("change", () => studioWritePref("apiKey", apiKeyEl.value.trim(), true));
-        apiKeyEl.addEventListener("input", () => studioWritePref("apiKey", apiKeyEl.value.trim(), true));
+        apiKeyEl.addEventListener("change", () => {
+          studioWritePref("apiKey", apiKeyEl.value.trim(), true);
+          if (document.getElementById("revDwgStatusRow")) refreshDwgStatus();
+        });
+        apiKeyEl.addEventListener("input", () => {
+          studioWritePref("apiKey", apiKeyEl.value.trim(), true);
+          ++dwgProbe.serial;
+          setDwgStatus("idle");
+        });
       }
       document.addEventListener("click", ev => {
         const el = ev.target?.closest?.("[data-action]");
@@ -2710,6 +2857,8 @@
         else if (action === "inspect-catia-product") inspectCatiaProduct();
         else if (action === "clear-companion-step") document.getElementById("ext3dCompanion").value = "";
         else if (action === "run-boolean-step") runStepBooleanStudio();
+        else if (action === "check-dwg") refreshDwgStatus();
+        else if (action === "retry-dwg") retryDwgUpload();
         else if (action === "install-dwg") installDwgConverterStudio(true);
         else if (action === "clear-drawing") clearCurrentDrawingStudio(ev);
         else if (action === "exec-revision") executeRevision(el.dataset.dryRun === "1");

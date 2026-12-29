@@ -46,13 +46,10 @@ BOOTSTRAP = (
     "py/pkgs/cad_skill_core/cli.py", "py/pkgs/cad_skill_core/cad_cn.py",
 )
 CLI_NOTE = (
-    "**Windows 整合包。** 本次明确核准的绝对安装根用 {q}$cadHome{q}。"
-    "仅未指定时设 {q}$cadHome = Join-Path $env:LOCALAPPDATA 'CAD-Skill'{q}。"
-    "先用 {q}& (Join-Path $cadHome 'cad-skill.exe') --runtime-info{q} 核对所选目录。"
-    "下文所有 {q}cad-skill{q} 命令用 {q}& \"$cadHome\\cad-skill.exe\"{q}，"
-    "中文出图检查 {q}cad-cn{q} 用 {q}& \"$cadHome\\cad-cn.exe\"{q}，Python 脚本用 {q}& \"$cadHome\\python-cad.exe\"{q}。"
-    "后续参数保持原样。使用完整路径，避免调用其他版本。无需安装 Python 或修改 PATH。"
-).format(q=chr(96))
+    "**Windows 整合包。** 下文的 `cad-skill`、`cad-cn` 和 Python 脚本分别用 "
+    "`& (Join-Path $cadHome 'cad-skill.exe')`、`& (Join-Path $cadHome 'cad-cn.exe')` 和 "
+    "`& (Join-Path $cadHome 'python-cad.exe')`，后续参数保持原样。"
+)
 
 def digest(path: Path):
     with path.open("rb") as f:
@@ -163,14 +160,22 @@ def assemble_skills(repo,payload,version):
         head=re.search(r"^# [^\n]+\n",doc,re.M)
         if not head: raise ValueError("Missing title "+key)
         rest=doc[head.end():].lstrip()
-        notes="" if "**Windows 整合包" in doc else CLI_NOTE+"\n\n"
-        notes+=(
+        notes=(
             f"**运行版本核对。** 本指引随 CAD-Skill-{version}-Win64 发布。"
-            "用 cad-skill.exe --runtime-info 核对 bundle_id、command、active、runtime、python、core 和 python_isolated。"
-            "需要检查用户注册及客户端绑定时再运行 --doctor --json，核对 launcher_integrity 和 registration。"
-            "若核验失败或版本、路径冲突，停止并告知需要修复的入口。不要自动回退到旧版便携目录、"
-            "PATH 中的同名程序或其他项目的虚拟环境。\n\n"
+            "沿用本次明确选定的本地绝对安装目录 `$cadHome`。仅未指定时设 "
+            "`$cadHome = Join-Path $env:LOCALAPPDATA 'CAD-Skill'`。"
+            "先运行 `& (Join-Path $cadHome 'cad-skill.exe') --runtime-info`，"
+            "核对 bundle_id、command、active、runtime、python、core 和 python_isolated。"
+            "核验失败、版本或路径冲突时停止，提示修复所选入口，禁止回退到旧包、PATH 或外部 Python。"
+            "排查技能注册及客户端绑定时用 `& (Join-Path $cadHome 'cad-skill.exe') --doctor --json` "
+            "检查 launcher_integrity 和 registration。\n\n"
+            "**离线 DWG 转换。** 用 `& (Join-Path $cadHome 'cad-skill.exe') setup-dwg --check-only --json` "
+            "检查本次整合包。优先使用内置 LibreDWG，失败时由整合包自动尝试备用程序和 ACadSharp。"
+            "有可用备用引擎时继续转换并回读校验。不要单独下载转换器或更改 PATH。"
+            "全部不可用时保留原图和已有成果，提示修复整合包。未通过回读的 DWG 不得交付。\n\n"
         )
+        if "**Windows 整合包" not in doc:
+            notes+=CLI_NOTE+"\n\n"
         if "**本机出图偏好" not in doc and "local-drawing.md" not in doc:
             notes+=preference+"\n\n"
         put(file,doc[:head.end()]+"\n"+notes+rest)

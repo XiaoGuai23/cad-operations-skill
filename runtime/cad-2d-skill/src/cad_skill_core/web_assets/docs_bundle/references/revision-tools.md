@@ -29,7 +29,7 @@ inputs for the original nine operations. Run `python -m cad_skill_core operation
 for the complete current operation list. Put generated examples in the active task's
 output directory. Its values are test fixtures, not manufacturing dimensions.
 
-Work from a read-only source and revise a separate DXF in code. Studio and `/api/v1/uploads` use LibreDWG for binary DWG import. Verified export needs both `dxf2dwg` and `dwg2dxf`. Check availability with `cad-skill setup-dwg --check-only --json`. When a tool is missing, keep the DXF and report the unavailable DWG step.
+Work from a read-only source and revise a separate DXF. Use the selected bundle’s launcher for `cad-skill setup-dwg --check-only --json`. Studio and the CLI try LibreDWG, alternate LibreDWG utilities and ACadSharp when available. A verified DWG needs a successful write and readback, which can use different tools. If all attempts fail, preserve existing files and report the failed stages.
 
 Keep native DIMENSION and MULTILEADER objects. Run `cad-skill acceptance drawing.dxf --tier delivery` for file readback and independent PDF comparison. Interactive grips, font substitution and native associativity require separate checks in the requested desktop CAD application on a copy of the final file. Return any defects to the code that made the drawing.
 
