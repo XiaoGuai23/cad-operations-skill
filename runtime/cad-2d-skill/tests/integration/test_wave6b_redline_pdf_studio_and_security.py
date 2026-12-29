@@ -667,6 +667,9 @@ const viewerJsPath = process.argv[3];
 
 def test_r6_p1_4_and_p1_6_cli_evidence_isolation_and_external_sha256_oracle(tmp_path: Path) -> None:
     """Verify sibling DXF CLI delivery evidence isolation and out-of-sandbox SHA-256 oracle prevention."""
+    from cad_skill_core.cad_drivers.native_ops import probe_dwg_converter_status
+
+    ready = probe_dwg_converter_status(libredwg_only=True)["export_ready"]
     shared_dir = tmp_path / "shared_deliverables"
     shared_dir.mkdir()
     part_a = shared_dir / "part_a.dxf"
@@ -676,16 +679,40 @@ def test_r6_p1_4_and_p1_6_cli_evidence_isolation_and_external_sha256_oracle(tmp_
 
     rep_a_path = tmp_path / "report_a.json"
     rep_b_path = tmp_path / "report_b.json"
-    cli.main(["acceptance", str(part_a), "--tier", "delivery", "--driver", "opensource", "--out", str(rep_a_path), "--json"])
-    assert (shared_dir / "part_a_delivery").is_dir()
-    assert (shared_dir / "part_a.delivery-evidence.json").is_file()
-    assert not (shared_dir / "delivery-evidence.json").exists()
+    def check_sibling(dxf: Path, report_path: Path) -> Path:
+        rc = cli.main(["acceptance", str(dxf), "--tier", "delivery", "--driver", "opensource",
+                       "--out", str(report_path), "--json"])
+        report = json.loads(report_path.read_bytes())
+        out_dir = shared_dir / f"{dxf.stem}_delivery"
+        assert out_dir.is_dir() and not (shared_dir / "delivery-evidence.json").exists()
+        companion = dxf.with_suffix(".delivery-evidence.json")
+        receipt = out_dir / "delivery-evidence.json"
+        binding = report["bound_artifacts"]["delivery_evidence"]
+        assert Path(binding["path"]) == receipt and sha256_file(receipt) == binding["sha256"]
+        assert verify_delivery_evidence_freshness(
+            receipt, expected_dxf_sha256=sha256_file(dxf), allowed_roots=[shared_dir]
+        )["fresh"] is True
+        if ready:
+            assert rc == 0 and report["status"] == "passed" and report["delivery_allowed"] is True
+            assert companion.is_file() and sha256_file(companion) == sha256_file(receipt)
+        else:
+            assert rc == 1 and report["status"] == "pending_confirmation"
+            assert report["delivery_allowed"] is False and report["summary"]["failed_count"] == 0
+            assert not companion.exists() and not list(out_dir.glob("*.dwg"))
+            evidence = json.loads(receipt.read_bytes())
+            assert evidence["driver"]["status"] == "pdf-only" and evidence["artifact_role"] == "preview"
+            assert evidence["delivery_allowed"] is False and evidence["bound_files"]["delivered_dwg"] is None
+            preview = out_dir / f"{dxf.stem}.preview.pdf"
+            assert Path(evidence["bound_files"]["delivered_pdf"]["path"]) == preview
+            assert preview.read_bytes().startswith(b"%PDF-")
+        return receipt
 
-    cli.main(["acceptance", str(part_b), "--tier", "delivery", "--driver", "opensource", "--out", str(rep_b_path), "--json"])
+    receipt_a = check_sibling(part_a, rep_a_path)
+    first_hash = sha256_file(receipt_a)
+    receipt_b = check_sibling(part_b, rep_b_path)
+    assert sha256_file(receipt_a) == first_hash != sha256_file(receipt_b)
     rep_b = json.loads(rep_b_path.read_text(encoding="utf-8"))
     deliv_chk_b = rep_b["checks_by_id"]["formal_dwg_pdf_delivery"]
-    assert (shared_dir / "part_b_delivery").is_dir()
-    assert (shared_dir / "part_b.delivery-evidence.json").is_file()
     assert "target_mismatch" not in deliv_chk_b["summary_zh"]
 
     # Out-of-sandbox `bound_files` path must NEVER be hashed or have its SHA-256 prefix leaked

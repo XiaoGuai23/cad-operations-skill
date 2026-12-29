@@ -286,7 +286,31 @@ def test_r3_14_and_p2_3_cli_delivery_persistence_exit_codes_and_wired_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Verify formal delivery persistence, honest exit codes, and newly wired CLI flags."""
+    from cad_skill_core.cad_drivers.delivery_evidence import verify_delivery_evidence_freshness
+    from cad_skill_core.cad_drivers.native_ops import probe_dwg_converter_status
+    from cad_skill_core.revision.common import sha256_file
+
     part_dxf = _make_part_dxf(tmp_path / "delivery_ws" / "bracket_part.dxf")
+    ready = probe_dwg_converter_status(libredwg_only=True)["export_ready"]
+
+    def check_preview(report, directory: Path) -> None:
+        assert report["status"] == "pending_confirmation" and report["delivery_allowed"] is False
+        assert report["summary"]["failed_count"] == 0
+        assert "delivery_output_dir" not in report
+        assert "dwg_reopen_audit" in report["summary"]["missing_evidence"]
+        binding = report["bound_artifacts"]["delivery_evidence"]
+        receipt = directory / "delivery-evidence.json"
+        assert Path(binding["path"]) == receipt and sha256_file(receipt) == binding["sha256"]
+        evidence = json.loads(receipt.read_bytes())
+        assert evidence["artifact_role"] == "preview" and evidence["delivery_allowed"] is False
+        assert evidence["driver"]["status"] == "pdf-only"
+        assert evidence["bound_files"]["delivered_dwg"] is None and not list(directory.glob("*.dwg"))
+        preview = directory / "bracket_part.preview.pdf"
+        assert Path(evidence["bound_files"]["delivered_pdf"]["path"]) == preview
+        assert preview.read_bytes().startswith(b"%PDF-")
+        assert verify_delivery_evidence_freshness(
+            receipt, expected_dxf_sha256=sha256_file(part_dxf), allowed_roots=[tmp_path]
+        )["fresh"] is True
 
     # 1. `acceptance --tier delivery --driver opensource` WITHOUT `--run-native` or `--delivery-dir`
     #    must persist `<stem>_delivery/` on disk (never lost in a TemporaryDirectory!)
@@ -297,14 +321,16 @@ def test_r3_14_and_p2_3_cli_delivery_persistence_exit_codes_and_wired_flags(
     deliv_json = json.loads(capsys.readouterr().out)
     expected_deliv_dir = (part_dxf.parent / "bracket_part_delivery").resolve()
     assert expected_deliv_dir.is_dir(), "Default <stem>_delivery directory was not persisted!"
-    assert Path(deliv_json["delivery_output_dir"]).resolve() == expected_deliv_dir
     assert (expected_deliv_dir / "delivery-evidence.json").is_file()
     persisted_pdfs = list(expected_deliv_dir.glob("*.pdf"))
     assert len(persisted_pdfs) >= 1 and all(p.stat().st_size > 0 for p in persisted_pdfs)
-    if deliv_json["status"] == "passed":
+    if ready:
+        assert Path(deliv_json["delivery_output_dir"]).resolve() == expected_deliv_dir
+        assert deliv_json["status"] == "passed" and deliv_json["delivery_allowed"] is True
         assert rc_deliv == 0
     else:
-        # Honest non-zero exit code when formal delivery is pending_confirmation / failed
+        # A PDF-only preview must never become a formal delivery, even with --allow-pending.
+        check_preview(deliv_json, expected_deliv_dir)
         assert rc_deliv == 1
         capsys.readouterr()
         rc_allow = cli.main(
@@ -323,12 +349,13 @@ def test_r3_14_and_p2_3_cli_delivery_persistence_exit_codes_and_wired_flags(
         )
         allow_json = json.loads(capsys.readouterr().out)
         assert (tmp_path / "custom_delivery_out" / "delivery-evidence.json").is_file()
-        assert rc_allow == (0 if allow_json["status"] in {"passed", "pending_confirmation"} else 1)
+        check_preview(allow_json, tmp_path / "custom_delivery_out")
+        assert rc_allow == 1
 
     # Explicit `--delivery-dir` always persists to the requested directory
     explicit_dir = tmp_path / "explicit_delivery_bundle"
     capsys.readouterr()
-    cli.main(
+    rc_explicit = cli.main(
         [
             "acceptance",
             str(part_dxf),
@@ -341,7 +368,12 @@ def test_r3_14_and_p2_3_cli_delivery_persistence_exit_codes_and_wired_flags(
             "--json",
         ]
     )
-    capsys.readouterr()
+    explicit = json.loads(capsys.readouterr().out)
+    if ready:
+        assert rc_explicit == 0 and explicit["delivery_allowed"] is True
+    else:
+        assert rc_explicit == 1
+        check_preview(explicit, explicit_dir)
     assert (explicit_dir / "delivery-evidence.json").is_file()
     assert len(list(explicit_dir.glob("*.pdf"))) >= 1
 

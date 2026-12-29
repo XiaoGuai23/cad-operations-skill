@@ -100,6 +100,13 @@ jobs:
           for dst in targets:
               dst.parent.mkdir(parents=True, exist_ok=True)
               shutil.copy2(font_tmp, dst)
+          # Tests isolate HOME to keep task receipts out of the runner's profile.
+          # Keep the same pinned fixture accessible to those temporary users.
+          if os.environ["RUNNER_OS"] == "Linux":
+              system_font = Path("/usr/local/share/fonts/cad-ci-unifont-16.0.04.otf")
+              subprocess.run(["sudo", "install", "-D", "-m", "0644", str(font_tmp), str(system_font)], check=True)
+              if hashlib.sha256(system_font.read_bytes()).hexdigest() != expected:
+                  raise RuntimeError("Unexpected CI font content after installation")
           if os.name != "nt" and shutil.which("fc-cache"):
               subprocess.run(["fc-cache", "-f"], check=False)
 

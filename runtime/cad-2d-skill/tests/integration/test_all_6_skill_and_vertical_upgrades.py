@@ -102,8 +102,33 @@ def test_upgrade_1_and_2_mcp_full_alignment_domain_scoping_and_skill_eval(tmp_pa
         "cad_run_acceptance",
         {"dxf_path": proj_dxf, "tier": "delivery", "driver_preference": "opensource"},
     )
-    assert acc_resp["isError"] is False
-    assert acc_resp["structuredContent"]["status"] in {"passed", "pending_confirmation"}
+    report = acc_resp["structuredContent"]
+    assert report["status"] in {"passed", "pending_confirmation"}
+    assert report["workflow"]["status"] == "passed"
+    delivery = report["checks_by_id"]["formal_dwg_pdf_delivery"]
+    evidence = delivery["evidence"]
+    assert delivery["status"] == evidence["status"] == report["status"]
+    artifacts = report["artifacts"]
+    outputs = {Path(a["name"]).suffix.lower() for a in artifacts}
+    if report["status"] == "passed":
+        assert acc_resp["isError"] is False
+        assert report["delivery_allowed"] is evidence["delivery_allowed"] is True
+        assert evidence["artifact_role"] == "formal_delivery"
+        assert {".dwg", ".pdf"} <= outputs
+    else:
+        # A runner without a DWG converter may only return preview evidence.
+        from cad_skill_core.cad_drivers.native_ops import _find_libredwg_cli
+
+        assert not all(_find_libredwg_cli(tool) for tool in ("dxf2dwg", "dwg2dxf"))
+        assert acc_resp["isError"] is True
+        assert report["delivery_allowed"] is evidence["delivery_allowed"] is False
+        assert report["summary"]["required_pending_count"] == 1
+        assert "dwg_reopen_audit" in report["summary"]["missing_evidence"]
+        assert evidence["driver"]["status"] == "pdf-only"
+        assert evidence["artifact_role"] == "preview"
+        assert not evidence["bound_files"]["delivered_dwg"]
+        assert not outputs.intersection({".dwg", ".pdf"})
+        assert not any(a.get("artifact_role") == "delivery" for a in artifacts)
 
     # Skill routing & toolchain benchmark (compatible with 9 or 10 companion skills)
     eval_rep = run_skill_routing_evaluation()

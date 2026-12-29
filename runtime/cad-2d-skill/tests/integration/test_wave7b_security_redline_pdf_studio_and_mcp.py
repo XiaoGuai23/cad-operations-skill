@@ -424,8 +424,37 @@ def test_r8_p1_2_to_4_acceptance_oracle_forged_evidence_shared_outdir_and_supers
     assert verify_acceptance_report_freshness(rep_b)["fresh"] is True
 
     # 4) Post-signoff edit + CLI `--supersede-stale` must regenerate stale delivery-evidence.json
+    from cad_skill_core.cad_drivers.native_ops import probe_dwg_converter_status
+    from cad_skill_core.revision.common import sha256_file
+
+    ready = probe_dwg_converter_status(libredwg_only=True)["export_ready"]
     cli_dxf = _make_framed_plate_dxf(ws / "cli_case" / "plate.dxf", hole_r=6.0)
     cli_rep = ws / "cli_case" / "acc-report.json"
+
+    def check_current(rc: int) -> Path:
+        report = json.loads(cli_rep.read_bytes())
+        binding = report["bound_artifacts"]["delivery_evidence"]
+        receipt = Path(binding["path"])
+        directory = cli_dxf.parent / "plate_delivery"
+        assert receipt.parent == directory and sha256_file(receipt) == binding["sha256"]
+        assert verify_acceptance_report_freshness(cli_rep)["fresh"] is True
+        assert verify_delivery_evidence_freshness(
+            receipt, expected_dxf_sha256=sha256_file(cli_dxf), allowed_roots=[ws]
+        )["fresh"] is True
+        if ready:
+            assert rc == 0 and report["status"] == "passed" and report["delivery_allowed"] is True
+        else:
+            assert rc == 1 and report["status"] == "pending_confirmation"
+            assert report["delivery_allowed"] is False and report["summary"]["failed_count"] == 0
+            evidence = json.loads(receipt.read_bytes())
+            assert evidence["driver"]["status"] == "pdf-only" and evidence["artifact_role"] == "preview"
+            assert evidence["delivery_allowed"] is False and evidence["bound_files"]["delivered_dwg"] is None
+            assert not list(directory.glob("*.dwg")) and not cli_dxf.with_suffix(".delivery-evidence.json").exists()
+            preview = Path(evidence["bound_files"]["delivered_pdf"]["path"])
+            assert preview.parent == directory and preview.name.startswith("plate.preview")
+            assert preview.read_bytes().startswith(b"%PDF-")
+        return receipt
+
     rc1 = cli_main(
         [
             "acceptance",
@@ -439,8 +468,12 @@ def test_r8_p1_2_to_4_acceptance_oracle_forged_evidence_shared_outdir_and_supers
             str(cli_rep),
         ]
     )
-    assert rc1 == 0
+    original = check_current(rc1)
+    old_digest = sha256_file(original)
     _make_framed_plate_dxf(cli_dxf, hole_r=9.0)
+    assert verify_delivery_evidence_freshness(
+        original, expected_dxf_sha256=sha256_file(cli_dxf), allowed_roots=[ws]
+    )["fresh"] is False
     # Without `--supersede-stale`, stale evidence must fail (rc != 0)
     rc_stale = cli_main(
         [
@@ -470,7 +503,8 @@ def test_r8_p1_2_to_4_acceptance_oracle_forged_evidence_shared_outdir_and_supers
             str(cli_rep),
         ]
     )
-    assert rc2 == 0
+    updated = check_current(rc2)
+    assert sha256_file(updated) != old_digest
     rep2_data = json.loads(cli_rep.read_text(encoding="utf-8"))
     assert rep2_data["summary"]["failed_count"] == 0
 

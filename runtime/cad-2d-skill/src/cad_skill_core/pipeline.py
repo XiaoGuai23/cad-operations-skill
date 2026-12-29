@@ -326,6 +326,15 @@ def run_task(
             f"canonical specification materialization failed: "
             f"{type(error).__name__}: {error}",
         )
+    # POSIX allows replacement while a descriptor remains open. Reject an
+    # inconsistent snapshot before recording the job or publishing a manifest.
+    try:
+        _revalidate_canonical_materialization(paths, canonical_spec)
+    except (OSError, ValueError, PipelineInputError) as error:
+        canonical_spec.close()
+        return _publication_failure_result(
+            paths, f"canonical specification changed before preflight: {type(error).__name__}"
+        )
     try:
         gate = traced_call("preflight", preflight, spec)
         preflight_issues = _spec_validation_issues(spec)
@@ -368,6 +377,10 @@ def run_task(
         _merge_review_issues(preflight_issues, gate)
     except Exception as error:
         canonical_spec.close()
+        try:
+            _revalidate_canonical_materialization(paths, canonical_spec)
+        except (OSError, ValueError, PipelineInputError):
+            return _publication_failure_result(paths, "canonical specification changed during preflight")
         return _failed_result(paths, "PREFLIGHT_FAILED", str(error))
     if not gate["draft_allowed"] or any(issue["severity"] == "error" for issue in preflight_issues):
         canonical_spec.close()
