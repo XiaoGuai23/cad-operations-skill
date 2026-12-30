@@ -6,6 +6,9 @@ using System.Text;
 using System.Linq;
 using System.Globalization;
 using System.Collections.Generic;
+using System.Dynamic;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text.RegularExpressions;
@@ -19,6 +22,112 @@ namespace CadSkill.Native
     internal sealed class BridgeError : Exception {
         internal readonly string Status;
         internal BridgeError(string message, string status = "failed") : base(message) { Status = status; }
+    }
+
+    // Keep the CLR dynamic binder away from the RCW. Some SOLIDWORKS installations
+    // expose IDispatch but fail the binder's type-info lookup (TYPE_E_ELEMENTNOTFOUND).
+    // Use the CLR's Automation marshaller so VARIANTs, BSTRs and EXCEPINFO stay owned
+    // by the runtime even when Invoke fails. Only by-ref arguments need a modifier.
+    internal interface IRefValue {
+        object Boxed { get; set; }
+    }
+    internal abstract class RefValue<T> : IRefValue where T:struct {
+        internal T Value;
+        protected RefValue(T value) { Value=value; }
+        object IRefValue.Boxed {
+            get { return Value; }
+            set {
+                if(!(value is T)) throw new BridgeError("SOLIDWORKS 返回的引用参数类型不符。");
+                Value=(T)value;
+            }
+        }
+    }
+    internal sealed class RefBool : RefValue<bool> { internal RefBool(bool value):base(value) {} }
+    internal sealed class RefInt : RefValue<int> { internal RefInt(int value):base(value) {} }
+    internal sealed class RefDouble : RefValue<double> { internal RefDouble(double value):base(value) {} }
+    internal sealed class DispatchNull {}
+    internal sealed class ComProxy : DynamicObject {
+        readonly object target;
+        ComProxy(object value) { target=value; }
+        internal static object Wrap(object value) {
+            if(value==null || value is ComProxy) return value;
+            if(Marshal.IsComObject(value)) return new ComProxy(value);
+            Array array=value as Array;
+            if(array!=null && array.Rank==1 && !array.GetType().GetElementType().IsValueType && !(array is string[]))
+                return array.Cast<object>().Select(Wrap).ToArray();
+            return value;
+        }
+        internal static object Unwrap(object value) {
+            ComProxy proxy=value as ComProxy;
+            if(proxy!=null) return proxy.target;
+            object[] values=value as object[];
+            if(values==null || value is string[] || value is DispatchWrapper[]) return value;
+            object[] raw=values.Select(Unwrap).ToArray();
+            // A relation's entity list needs SAFEARRAY(IDispatch), not
+            // SAFEARRAY(VARIANT). Leave mixed arrays and coordinates alone.
+            if(raw.Length>0 && raw.All(v=>v!=null && Marshal.IsComObject(v)))
+                return raw.Select(v=>new DispatchWrapper(v)).ToArray();
+            return raw;
+        }
+        static object Invoke(object raw,string name,BindingFlags flags,object[] args,ParameterModifier[] modifiers=null) {
+            try {
+                return Wrap(raw.GetType().InvokeMember(name,flags,null,raw,args,modifiers,null,null));
+            } catch(TargetInvocationException ex) {
+                if(ex.InnerException!=null) ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+                throw;
+            }
+        }
+        internal static object InvokeTyped(object value,string name,params object[] args) {
+            object raw=Unwrap(value);
+            object[] actual=new object[args.Length];
+            ParameterModifier[] modifiers=null;
+            for(int i=0;i<args.Length;i++) {
+                IRefValue output=args[i] as IRefValue;
+                if(output!=null) {
+                    if(modifiers==null) modifiers=new[]{new ParameterModifier(args.Length)};
+                    modifiers[0][i]=true;
+                    actual[i]=output.Boxed;
+                } else if(args[i] is DispatchNull) {
+                    actual[i]=Marshal.IsComObject(raw)?new DispatchWrapper(null):null;
+                } else actual[i]=Unwrap(args[i]);
+            }
+            object result=Invoke(raw,name,BindingFlags.InvokeMethod,actual,modifiers);
+            if(modifiers!=null)
+                for(int i=0;i<args.Length;i++)
+                    if(modifiers[0][i]) ((IRefValue)args[i]).Boxed=actual[i];
+            return result;
+        }
+        internal static bool Missing(COMException ex) {
+            return ex.ErrorCode==unchecked((int)0x80020003) || ex.ErrorCode==unchecked((int)0x80020006);
+        }
+        public override bool TryGetMember(GetMemberBinder binder,out object result) {
+            try { result=Invoke(target,binder.Name,BindingFlags.GetProperty,new object[0]); }
+            catch(COMException ex) {
+                if(!Missing(ex)) throw;
+                result=Invoke(target,binder.Name,BindingFlags.InvokeMethod,new object[0]);
+            }
+            return true;
+        }
+        public override bool TrySetMember(SetMemberBinder binder,object value) {
+            Invoke(target,binder.Name,BindingFlags.SetProperty,new[]{Unwrap(value)});
+            return true;
+        }
+        public override bool TryInvokeMember(InvokeMemberBinder binder,object[] args,out object result) {
+            try { result=Invoke(target,binder.Name,BindingFlags.InvokeMethod,args.Select(Unwrap).ToArray()); }
+            catch(COMException ex) {
+                if(args.Length!=0 || !Missing(ex)) throw;
+                result=Invoke(target,binder.Name,BindingFlags.GetProperty,new object[0]);
+            }
+            return true;
+        }
+        internal static bool BoolValue(object value) {
+            if(value is bool) return (bool)value;
+            if(value is short || value is int) {
+                int number=Convert.ToInt32(value,CultureInfo.InvariantCulture);
+                if(number==0 || number==1 || number==-1) return number!=0;
+            }
+            throw new BridgeError("SOLIDWORKS 返回了无效的布尔状态。");
+        }
     }
 
     internal sealed class Plan {
@@ -273,6 +382,7 @@ namespace CadSkill.Native
             return Objects(data).Select(v=>Convert.ToDouble(v, CultureInfo.InvariantCulture)).ToArray();
         }
         static bool Same(object a,object b) {
+            a=ComProxy.Unwrap(a); b=ComProxy.Unwrap(b);
             if (a==null || b==null) return false;
             if (Object.ReferenceEquals(a,b)) return true;
             if (!Marshal.IsComObject(a) || !Marshal.IsComObject(b)) return false;
@@ -337,22 +447,23 @@ namespace CadSkill.Native
                 String.Format(CultureInfo.InvariantCulture,"原生体积 {0:G12} mm³ 与预览 {1:G12} mm³ 不一致。",actual,expected));
         }
         static void FeatureHealth(dynamic f,Report r) {
-            Plan.Require(!(bool)f.IsSuppressed(),"原生特征被压缩："+(string)f.Name);
-            bool warning=false;
-            int code=(int)f.GetErrorCode2(out warning);
+            Plan.Require(!ComProxy.BoolValue((object)f.IsSuppressed()),"原生特征被压缩："+(string)f.Name);
+            var warning=new RefBool(false);
+            int code=(int)ComProxy.InvokeTyped((object)f,"GetErrorCode2",warning);
             if(code!=0) {
                 string message=(string)f.Name+" 的 SOLIDWORKS 特征状态码为 "+code+"。";
-                if(warning) r.Warn(message); else throw new BridgeError(message);
+                if(warning.Value) r.Warn(message); else throw new BridgeError(message);
             }
         }
         void Rebuild() {
             Guard();
-            Plan.Require((bool)doc.EditRebuild3(),"活动零件重建失败。");
+            Plan.Require(ComProxy.BoolValue((object)doc.EditRebuild3()),"活动零件重建失败。");
+            Guard();
         }
         static object SupportFace(dynamic body,double z) {
             foreach(dynamic f in Objects((object)body.GetFaces())) {
                 dynamic surface=f.GetSurface();
-                if(surface==null || !(bool)surface.IsPlane()) continue;
+                if(surface==null || !ComProxy.BoolValue((object)surface.IsPlane())) continue;
                 double[] normal=Doubles((object)f.Normal), plane=Doubles((object)surface.PlaneParams);
                 if(normal.Length==3 && normal[2]>0.9999999 && plane.Length==6 && Math.Abs(plane[5]*1000-z)<1e-5) return f;
             }
@@ -364,8 +475,9 @@ namespace CadSkill.Native
             doc.ClearSelection2(true);
             dynamic face=s.Parent==null ? null : SupportFace(Solid(),s.Z);
             s.UsedOffset=s.Parent!=null && face==null;
-            if(face!=null) Plan.Require((bool)face.Select4(false,null),"无法选择承载顶面。");
-            else Plan.Require((bool)((dynamic)front).Select2(false,0),"无法选择初始 XY 基准面。");
+            if(face!=null) Plan.Require(ComProxy.BoolValue((object)face.Select4(false,SelectData())),"无法选择承载顶面。");
+            else Plan.Require(ComProxy.BoolValue((object)((dynamic)front).Select2(false,0)),"无法选择初始 XY 基准面。");
+            Guard();
             doc.SketchManager.InsertSketch(true);
             dynamic sk=doc.SketchManager.ActiveSketch;
             Plan.Require(sk!=null,"未能创建原生二维草图。");
@@ -373,13 +485,19 @@ namespace CadSkill.Native
             s.Reversed=s.Boss ? !xy.Positive : (s.Through ? xy.Positive : !xy.Positive);
             return xy;
         }
-        static void Select(object item,bool append) {
-            Plan.Require(item!=null && (bool)((dynamic)item).Select4(append,null),"未能选取草图实体。");
+        object SelectData() {
+            object data=doc.SelectionManager.CreateSelectData();
+            Plan.Require(data!=null,"无法创建 SOLIDWORKS 选择数据。");
+            return data;
+        }
+        void Select(object item,bool append) {
+            Plan.Require(item!=null && ComProxy.BoolValue((object)((dynamic)item).Select4(append,SelectData())),"未能选取草图实体。");
         }
         void Relation(string type,params object[] selection) {
             Guard();
             doc.ClearSelection2(true);
             for(int i=0;i<selection.Length;i++) Select(selection[i],i!=0);
+            Guard();
             doc.SketchAddConstraints(type);
             doc.ClearSelection2(true);
         }
@@ -451,11 +569,11 @@ namespace CadSkill.Native
         static bool Near(double a,double b) { return Math.Abs(a-b)<=Math.Max(1e-5,Math.Abs(b)*1e-8); }
         static void CheckDimension(dynamic target, double mm, string label) {
             Plan.Require(target!=null && Near(Mm((object)target),mm),"尺寸回读不符："+label);
-            Plan.Require(!(bool)target.ReadOnly && (int)target.DrivenState==2,"尺寸不是可改的驱动尺寸："+label);
+            Plan.Require(!ComProxy.BoolValue((object)target.ReadOnly) && (int)target.DrivenState==2,"尺寸不是可改的驱动尺寸："+label);
         }
         void WithSilentDimensions(Action create) {
             Guard();
-            bool original=(bool)app.GetUserPreferenceToggle(dimPreference);
+            bool original=ComProxy.BoolValue((object)app.GetUserPreferenceToggle(dimPreference));
             J audit=new J{{"name","swInputDimValOnCreate"},{"original",original},{"changed",false},{"restored",false}};
             report.Preferences.Add(audit);
             try {
@@ -464,15 +582,18 @@ namespace CadSkill.Native
                     // Keep the scope limited to the actual dimension calls, never rebuilding or saving.
                     app.SetUserPreferenceToggle(dimPreference,false);
                     audit["changed"]=true;
-                    Plan.Require(!(bool)app.GetUserPreferenceToggle(dimPreference),"无法切换到无输入框的标注模式。");
+                    Plan.Require(!ComProxy.BoolValue((object)app.GetUserPreferenceToggle(dimPreference)),"无法切换到无输入框的标注模式。");
                 }
                 create();
             } finally {
                 if(original) {
-                    for(int i=0;i<3;i++) {
+                    // A busy desktop can reject several back-to-back COM calls.
+                    // Retry only the idempotent restoration, never a modeling or save call.
+                    foreach(int delay in new[]{0,100,250,500}) {
+                        if(delay!=0) System.Threading.Thread.Sleep(delay);
                         try {
                             app.SetUserPreferenceToggle(dimPreference,original);
-                            if((bool)app.GetUserPreferenceToggle(dimPreference)==original) { audit["restored"]=true; break; }
+                            if(ComProxy.BoolValue((object)app.GetUserPreferenceToggle(dimPreference))==original) { audit["restored"]=true; break; }
                         } catch(Exception e) { audit["last_restore_error"]=e.Message; }
                     }
                 } else audit["restored"]=true;
@@ -491,6 +612,7 @@ namespace CadSkill.Native
             object point=null;
             try { if(arc!=null) point=((dynamic)arc).GetCenterPoint2(); }
             catch(Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { }
+            catch(MissingMemberException) { }
             catch(COMException ex) {
                 if(ex.ErrorCode!=unchecked((int)0x80020003) && ex.ErrorCode!=unchecked((int)0x80020006)) throw;
             }
@@ -515,6 +637,7 @@ namespace CadSkill.Native
                 // Constrain the center point only, never the arc or its radius.
                 try { sketch.RelationManager.AddRelation(new object[]{point},17); }
                 catch(Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { }
+                catch(MissingMemberException) { }
                 catch(COMException) { }
                 if(!CenterIsFixed(point)) {
                     Relation("sgFIXED",point);
@@ -532,6 +655,7 @@ namespace CadSkill.Native
                 points=segments.Select(o=>(object)((dynamic)o).GetCenterPoint2()).ToArray();
                 if(points.Any(p=>p==null)) points=null;
             } catch(Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { points=null; }
+            catch(MissingMemberException) { points=null; }
             catch(COMException ex) {
                 if(ex.ErrorCode!=unchecked((int)0x80020003) && ex.ErrorCode!=unchecked((int)0x80020006)) throw;
                 points=null;
@@ -554,8 +678,12 @@ namespace CadSkill.Native
                     Guard();
                     doc.ClearSelection2(true);
                     for(int i=0;i<req.Entities.Length;i++) Select(req.Entities[i],i!=0);
-                    int error=-1;
-                    dynamic display=doc.Extension.AddSpecificDimension(req.X,req.Y,0.0,req.Kind,out error);
+                    var result=new RefInt(-1);
+                    object extension=doc.Extension;
+                    Guard();
+                    dynamic display=ComProxy.InvokeTyped(extension,"AddSpecificDimension",req.X,req.Y,0.0,req.Kind,result);
+                    Guard();
+                    int error=result.Value;
                     Plan.Require(display!=null && error==0,"添加 "+s.Name+" 的草图尺寸失败："+req.Role+"，错误码 "+error+"。");
                     dynamic d=display.GetDimension2(0);
                     CheckDimension((object)d,req.Value,s.Name+" / "+req.Role);
@@ -586,7 +714,7 @@ namespace CadSkill.Native
             dynamic sk=doc.SketchManager;
             var contour=new List<PathEdge>();
             var dims=new List<DimRequest>();
-            bool initial=(bool)sk.AddToDB;
+            bool initial=ComProxy.BoolValue((object)sk.AddToDB);
             try {
                 sk.AddToDB=true;
                 if(s.Profile=="circle") {
@@ -608,6 +736,7 @@ namespace CadSkill.Native
             DimensionSketch(s,dims);
             Plan.Require(sk.ActiveSketch!=null && Objects((object)sk.ActiveSketch.GetSketchSegments()).Length==s.Segments,
                 "草图段数与计划不一致。");
+            Guard();
             doc.ClearSelection2(true);
             sk.InsertSketch(true);
             Plan.Require(sk.ActiveSketch==null,"无法退出原生草图。");
@@ -615,7 +744,7 @@ namespace CadSkill.Native
             Plan.Require(found.Count==1,"未能唯一识别新建的二维草图。");
             NameFeature(found[0],s.Sketch);
             doc.ClearSelection2(true);
-            Plan.Require((bool)((dynamic)found[0]).Select2(false,0),"未能选择已创建的草图。");
+            Plan.Require(ComProxy.BoolValue((object)((dynamic)found[0]).Select2(false,0)),"未能选择已创建的草图。");
             return found[0];
         }
         object Extrusion(Step s) {
@@ -625,6 +754,7 @@ namespace CadSkill.Native
             double z=s.UsedOffset?s.Z/1000:0;
             double depth=s.Depth/1000;
             dynamic fm=doc.FeatureManager;
+            Guard();
             object made;
             if(s.Boss) {
                 made=fm.FeatureExtrusion3(true,false,s.Reversed,0,0,depth,0.0,
@@ -726,11 +856,11 @@ namespace CadSkill.Native
             return new J{{"name",s.Sketch},{"segments",segments.Length},{"constraint_status",state},
                 {"fully_constrained",state==3},{"verified_fixed_circle_centers",centers}};
         }
-        List<J> CheckParameters(Step s) {
+        List<J> CheckParameters(Step s,Parameter trial=null,double trialMm=0) {
             var checkedDims=new List<J>();
             foreach(Parameter p in s.Parameters) {
                 dynamic d=doc.Parameter(p.Key);
-                CheckDimension((object)d,p.Millimeters,p.Key);
+                CheckDimension((object)d,p==trial?trialMm:p.Millimeters,p.Key);
                 checkedDims.Add(new J{{"key",p.Key},{"role",p.Role},{"value_mm",Mm((object)d)},{"driving",true},{"read_only",false}});
             }
             return checkedDims;
@@ -759,24 +889,69 @@ namespace CadSkill.Native
         static double[] Bounds(dynamic body) {
             var b=new double[6];
             for(int n=0;n<6;n++) {
-                double sign=n<3?-1:1, x=0,y=0,z=0;
-                bool ok=(bool)body.GetExtremePoint(n%3==0?sign:0.0,n%3==1?sign:0.0,n%3==2?sign:0.0,out x,out y,out z);
-                Plan.Require(ok,"无法确定原生实体的几何极点。");
-                b[n]=(n%3==0?x:n%3==1?y:z)*1000;
+                double sign=n<3?-1:1;
+                RefDouble x=new RefDouble(Double.NaN),y=new RefDouble(Double.NaN),z=new RefDouble(Double.NaN);
+                bool ok=ComProxy.BoolValue(ComProxy.InvokeTyped((object)body,"GetExtremePoint",
+                    n%3==0?sign:0.0,n%3==1?sign:0.0,n%3==2?sign:0.0,x,y,z));
+                Plan.Require(ok && new[]{x,y,z}.All(p=>!Double.IsNaN(p.Value) && !Double.IsInfinity(p.Value)),
+                    "无法确定原生实体的几何极点。");
+                b[n]=(n%3==0?x.Value:n%3==1?y.Value:z.Value)*1000;
             }
             return b;
         }
-        static void PartFile(string file) {
+        // Keep in sync with sw_delivery._part_container. Assemblies and drawings
+        // can use these containers too. Check the actual document with IModelDoc2.
+        static bool PartContainer(byte[] h,long length) {
+            if(length<512 || h.Length<84) return false;
             byte[] signature={0xd0,0xcf,0x11,0xe0,0xa1,0xb1,0x1a,0xe1};
-            Plan.Require(File.Exists(file) && (File.GetAttributes(file)&FileAttributes.ReparsePoint)==0,"未生成本地零件文件。");
-            using(var stream=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
-                Plan.Require(stream.Length>=512 && signature.All(b=>stream.ReadByte()==b),"零件文件不完整，或不是原生复合文档。");
+            if(h.Take(8).SequenceEqual(signature)) {
+                int major=BitConverter.ToUInt16(h,26), shift=BitConverter.ToUInt16(h,30);
+                return ((major==3 && shift==9) || (major==4 && shift==12)) &&
+                    BitConverter.ToUInt16(h,28)==0xfffe && BitConverter.ToUInt16(h,32)==6 &&
+                    BitConverter.ToUInt32(h,44)>0 && length>=3L*(1<<shift);
             }
+            if(h[4]!=0 || h[5]!=0 || h[6]!=0 || h[7]!=4) return false;
+            // Modern files have a variable prefix. Read only the first entry
+            // header, never inflate or allocate from untrusted length fields.
+            for(int m=8;m<=58;m++) {
+                if(h[m]!=20 || h[m+1]!=0 || h[m+2]!=6 || h[m+3]!=0 || h[m+4]!=8 || h[m+5]!=0) continue;
+                long compressed=BitConverter.ToUInt32(h,m+14), original=BitConverter.ToUInt32(h,m+18);
+                long name=BitConverter.ToUInt32(h,m+22);
+                return compressed>0 && original>0 && name>=1 && name<=512 && m+26+name+compressed<=length;
+            }
+            return false;
+        }
+        static void PartFile(string file) {
+            Plan.Require(String.Equals(Path.GetExtension(file),".SLDPRT",StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(file) && (File.GetAttributes(file)&FileAttributes.ReparsePoint)==0,"未生成本地零件文件。");
+            using(var stream=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+            using(var reader=new BinaryReader(stream))
+                Plan.Require(PartContainer(reader.ReadBytes(84),stream.Length),"零件文件不完整，或无法识别原生文档结构。");
+        }
+        void CheckPartType() {
+            // doc.GetType() would otherwise bind to System.Object.GetType().
+            object kind=ComProxy.InvokeTyped((object)doc,"GetType");
+            Plan.Require(kind is int && (int)kind==1,"SOLIDWORKS 未确认当前文档为原生零件。");
+            report.DocumentTypes.Add((int)kind);
         }
         static string Fingerprint(string file) {
             using(var stream=new FileStream(file,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
             using(var sha=System.Security.Cryptography.SHA256.Create())
                 return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","").ToLowerInvariant();
+        }
+        // CloseDoc can also close non-active hidden documents. Never call it in
+        // that situation. Recheck the inventory just before each staging close.
+        object[] VisibleDocuments() {
+            object[] documents=Objects((object)app.GetDocuments());
+            Plan.Require(documents.Length==(int)app.GetDocumentCount(),"打开文档的数量已改变，已停止操作。");
+            foreach(object other in documents) {
+                if(Same(other,(object)doc)) continue;
+                if(other==null || !ComProxy.BoolValue((object)((dynamic)other).Visible)) {
+                    report.Data["stop_reason"]="hidden_document";
+                    throw new BridgeError("发现后台隐藏文档，为保护现有工作已停止。请使用无其他文档的 SOLIDWORKS 会话。");
+                }
+            }
+            return documents;
         }
         void NewPart() {
             report.Phase("new_document");
@@ -784,12 +959,13 @@ namespace CadSkill.Native
             Plan.Require(!String.IsNullOrWhiteSpace(template) && Path.IsPathRooted(template) &&
                 String.Equals(Path.GetExtension(template),".prtdot",StringComparison.OrdinalIgnoreCase) && File.Exists(template),
                 "未找到 SOLIDWORKS 默认零件模板。请在软件中指定可用的零件模板后重试。");
-            originals.AddRange(Objects((object)app.GetDocuments()));
+            originals.AddRange(VisibleDocuments());
             object previous=app.ActiveDoc;
             if(previous!=null) originals.Add(previous);
             doc=app.NewDocument(template,0,0.0,0.0);
             Plan.Require(doc!=null,"无法从默认零件模板新建零件。");
             Guard();
+            CheckPartType();
             report.Data["new_document"]=true;
             Plan.Require(Objects((object)doc.GetBodies2(0,false)).Length==0 &&
                 Objects((object)doc.GetBodies2(1,false)).Length==0 && doc.SketchManager.ActiveSketch==null,
@@ -816,16 +992,22 @@ namespace CadSkill.Native
             report.Phase("save");
             Guard(); doc.ClearSelection2(true); Rebuild();
             Plan.Require(!File.Exists(path) && !Directory.Exists(path),"暂存目录已有同名零件。");
-            int error=0,warning=0;
-            bool ok;
-            if(modern) ok=(bool)doc.Extension.SaveAs3(path,0,1,null,null,out error,out warning);
-            else ok=(bool)doc.Extension.SaveAs(path,0,1,null,out error,out warning);
+            RefInt errors=new RefInt(-1),warnings=new RefInt(0);
+            var noData=new DispatchNull();
+            object ext=doc.Extension;
+            Guard();
+            bool ok=ComProxy.BoolValue(modern
+                ?ComProxy.InvokeTyped(ext,"SaveAs3",path,0,1,noData,noData,errors,warnings)
+                :ComProxy.InvokeTyped(ext,"SaveAs",path,0,1,noData,errors,warnings));
+            int error=errors.Value,warning=warnings.Value;
             report.Data["save_errors"]=error; report.Data["save_warnings"]=warning;
             if(warning!=0) report.Warn("保存时 SOLIDWORKS 返回警告位掩码 "+warning+"。");
             Plan.Require(ok && error==0,"零件保存失败，SOLIDWORKS 错误位掩码 "+error+"。");
+            // swFileSaveWarning_e: rebuild error, needs rebuild, missing OLE, view only or invalid XML.
+            Plan.Require((warning & (1|2|0x200|0x400|0x800))==0,"保存时报告重建、内容或编辑权限异常。");
             currentPath=path;
             Guard();
-            Plan.Require(!(bool)doc.GetSaveFlag(),"SOLIDWORKS 报告保存后仍有未保存的修改。");
+            Plan.Require(!ComProxy.BoolValue((object)doc.GetSaveFlag()),"SOLIDWORKS 报告保存后仍有未保存的修改。");
             report.Data["saved"]=true;
         }
         void CheckNotOpen(string path) {
@@ -846,7 +1028,7 @@ namespace CadSkill.Native
                 String.Equals(name,Path.GetFileNameWithoutExtension(currentPath),StringComparison.OrdinalIgnoreCase)),
                 "当前零件标题与暂存路径不符，已保留窗口。");
             int count=0;
-            foreach(dynamic other in Objects((object)app.GetDocuments())) {
+            foreach(dynamic other in VisibleDocuments()) {
                 if(String.Equals((string)other.GetTitle(),name,StringComparison.OrdinalIgnoreCase)) {
                     Plan.Require(Same((object)other,(object)doc),"存在同名文档，未执行关闭。"); count++;
                 }
@@ -859,27 +1041,33 @@ namespace CadSkill.Native
         }
         void Reopen(string path) {
             CheckNotOpen(path);
-            int error=0,warning=0;
+            RefInt errors=new RefInt(-1),warnings=new RefInt(0);
             currentPath=path;
-            doc=app.OpenDoc6(path,1,1,"",out error,out warning);
+            doc=ComProxy.InvokeTyped((object)app,"OpenDoc6",path,1,1,"",errors,warnings);
+            int error=errors.Value,warning=warnings.Value;
             report.Data["open_errors"]=error; report.Data["open_warnings"]=warning;
+            if((string)report.Data["phase"]=="probe_reopen") report.Data["probe_open_warnings"]=warning;
             if(warning!=0) report.Warn("重开时 SOLIDWORKS 返回警告位掩码 "+warning+"。");
             Plan.Require(doc!=null && error==0 && EqualPath((string)doc.GetPathName(),path),
                 "无法重开本次保存的零件，SOLIDWORKS 错误位掩码 "+error+"。");
             Plan.Require(!originals.Any(o=>Same(o,(object)doc)),"重开时解析到已有文档，操作终止。");
+            // swFileLoadWarning_e: unresolved base part, already open, view only,
+            // automatic repair or missing references cannot qualify a new standalone part.
+            Plan.Require((warning & (0x40|0x80|0x200|0x40000|0x80000|0x100000))==0,"重开时报告文档冲突、修复或缺失引用。");
+            CheckPartType();
             if(!Same((object)doc,(object)app.ActiveDoc)) {
-                int activateError=0;
-                object actual=app.ActivateDoc3(Path.GetFileName(path),false,1,out activateError);
-                Plan.Require(Same(actual,(object)doc) && activateError==0,"无法激活新零件。");
+                var activateError=new RefInt(-1);
+                object actual=ComProxy.InvokeTyped((object)app,"ActivateDoc3",Path.GetFileName(path),false,1,activateError);
+                Plan.Require(Same(actual,(object)doc) && activateError.Value==0,"无法激活新零件。");
             }
             Guard();
-            Plan.Require(!(bool)doc.IsOpenedReadOnly(),"重新打开的零件为只读，不能确认尺寸可编辑。");
+            Plan.Require(!ComProxy.BoolValue((object)doc.IsOpenedReadOnly()),"重新打开的零件为只读，不能确认尺寸可编辑。");
             Rebuild();
         }
         // A volume change alone does not establish that the paired sketches
         // followed the new support height or remained coaxial. Inspect both
         // sides on the staging copy before restoring its original dimension.
-        int ProbePairs(Step first,double delta) {
+        int ProbePairs(Step first,double delta,Parameter trial=null,double trialMm=0) {
             var pairs=plan.Steps.Where(p=>p.Pilot!=null).ToList();
             if(pairs.Count==0) return 0;
             var all=Top();
@@ -893,7 +1081,7 @@ namespace CadSkill.Native
                     double z=s.Z+(s.DependsOn(first)?delta:0);
                     FeatureHealth(feature,report);
                     CheckDefinition(s,feature,z);
-                    CheckParameters(s);
+                    CheckParameters(s,trial,trialMm);
                     var kids=Children(feature).Where(k=>ObjectName(k)==s.Sketch).ToList();
                     Plan.Require(kids.Count==1,"试改后缺少配对草图："+s.Sketch);
                     CheckSketch(s,kids[0],z);
@@ -932,6 +1120,49 @@ namespace CadSkill.Native
                 trial["restored"]=true;
             }
             report.Data["edit_probe_verified"]=true;
+        }
+        // Exercise the first paired through-hole's own driving sketch dimension.
+        // Shrinking just one hole leaves the counterbore wall and its peers intact.
+        // Neither this edit nor the depth edit is ever saved to the staging file.
+        void TryChangeDiameter() {
+            Step seat=plan.Steps.FirstOrDefault(s=>s.Pilot!=null);
+            if(seat==null) return;
+            Step pilot=seat.Pilot;
+            report.Phase("diameter_probe",pilot);
+            Parameter p=pilot.Parameters.SingleOrDefault(d=>d.Role=="diameter_1");
+            Plan.Require(p!=null && Near(p.Millimeters,pilot.Diameter),"未找到配对通孔的驱动直径。");
+            double original=p.Millimeters, next=original-Math.Min(0.1,original*0.01);
+            Guard();
+            object dimension=doc.Parameter(p.Key);
+            CheckDimension(dimension,original,p.Key);
+            double before=BodyVolume(Solid());
+            J trial=new J{{"pilot_id",pilot.Id},{"parameter",p.Key},{"original_mm",original},
+                          {"original_volume_mm3",before},{"restored",false},{"saved_changes",false}};
+            report.Data["diameter_probe"]=trial;
+            try {
+                Guard();
+                WriteDimension(dimension,next);
+                Rebuild();
+                object actual=doc.Parameter(p.Key);
+                CheckDimension(actual,next,p.Key);
+                trial["probe_mm"]=Mm(actual);
+                double changed=BodyVolume(Solid());
+                trial["probe_volume_mm3"]=changed;
+                Plan.Require(changed>before+Math.Max(1e-10,before*1e-10),"减小通孔直径后实体体积未增加。");
+                trial["paired_centers_checked"]=ProbePairs(plan.Steps[0],0,p,next);
+            } finally {
+                Guard();
+                WriteDimension((object)doc.Parameter(p.Key),original);
+                Rebuild();
+                object restored=doc.Parameter(p.Key);
+                CheckDimension(restored,original,p.Key);
+                trial["restored_mm"]=Mm(restored);
+                double volume=BodyVolume(Solid());
+                trial["restored_volume_mm3"]=volume;
+                Plan.Require(Math.Abs(volume-before)<Math.Max(1e-6,before*1e-7),"恢复通孔直径后暂存件体积不符。");
+                ProbePairs(plan.Steps[0],0);
+                trial["restored"]=true;
+            }
         }
         void VerifyFinal() {
             report.Phase("readback");
@@ -997,6 +1228,8 @@ namespace CadSkill.Native
             report.Phase("probe_reopen");
             Reopen(working);
             TryChangeDepth();
+            TryChangeDiameter();
+            report.Phase("close_probe");
             CloseOwn();
             Plan.Require(hash==Fingerprint(working),"试改期间磁盘文件发生改变。保留暂存件，未交付。");
             report.Phase("publish");
@@ -1008,6 +1241,7 @@ namespace CadSkill.Native
             Reopen(output);
             report.Data["reopened"]=true;
             VerifyFinal();
+            Plan.Require(hash==Fingerprint(output),"最终回读期间磁盘文件发生改变，未通过验收。");
             report.Data["sha256"]=hash;
             report.Data["filename"]=Path.GetFileName(output);
             report.Phase("complete");
@@ -1017,13 +1251,14 @@ namespace CadSkill.Native
     internal sealed class Report {
         internal readonly List<J> Steps=new List<J>(), Checks=new List<J>(), Preferences=new List<J>();
         internal readonly List<string> Warnings=new List<string>();
+        internal readonly List<int> DocumentTypes=new List<int>();
         internal readonly J Data;
         internal Report() {
             Data=new J {{"status","failed"},{"message","未完成原生验证。"},{"phase","validation"},
                 {"attached",false},{"new_document",false},{"saved",false},{"reopened",false},
                 {"features_verified",false},{"sketches_verified",false},{"dimensions_verified",false},
                 {"volume_verified",false},{"edit_probe_verified",false},{"steps",Steps},{"readback",Checks},
-                {"warnings",Warnings},{"preferences",Preferences}};
+                {"warnings",Warnings},{"preferences",Preferences},{"document_types",DocumentTypes}};
         }
         internal void Phase(string phase, Step s=null) { Data["phase"]=phase; Data["feature_id"]=s==null?null:s.Id; }
         internal void Warn(string text) { if(!Warnings.Contains(text)) Warnings.Add(text); }
@@ -1057,7 +1292,7 @@ namespace CadSkill.Native
                 "零件："+model.Name+"\r\n特征："+model.Steps.Count+" 个\r\n文件："+output+"\r\n\r\n"+
                 "请先打开 SOLIDWORKS 并完成当前编辑。运行期间请勿切换文档或操作软件。"+
                 "程序不启动软件，不修改、保存或关闭已有文档。标注时如有必要会临时关闭输入尺寸提示并立即恢复。"+
-                "将对新零件试改厚度并恢复，验证后保留成品窗口。\r\n\r\n是否继续？";
+                "仅在新零件的暂存副本上试改厚度，有配对沉孔时还会试改通孔直径，恢复后保留成品窗口。\r\n\r\n是否继续？";
             return MessageBox.Show(message,"确认在 SOLIDWORKS 中建模",MessageBoxButtons.YesNo,
                 MessageBoxIcon.Question,MessageBoxDefaultButton.Button2,MessageBoxOptions.DefaultDesktopOnly)==DialogResult.Yes;
         }
@@ -1078,8 +1313,9 @@ namespace CadSkill.Native
             int code=1;
             r.Data["simulation"]=simulation;
             try {
-                Plan.Require(args.Length==3 || (args.Length==4 && args[3]=="--confirm"),
-                    "用法：sw-bridge.exe plan.json NEWFOLDER\\part.SLDPRT report.json [--confirm]");
+                bool require2026=args.Length==5 && args[3]=="--confirm" && args[4]=="--require-sw2026";
+                Plan.Require(args.Length==3 || (args.Length==4 && args[3]=="--confirm") || require2026,
+                    "用法：sw-bridge.exe plan.json NEWFOLDER\\part.SLDPRT report.json [--confirm [--require-sw2026]]");
                 reportPath=LocalPath(args[2],".json");
                 Plan.Require(!File.Exists(reportPath),"已有报告不能覆盖。");
                 string source=LocalPath(args[0],".json");
@@ -1089,7 +1325,7 @@ namespace CadSkill.Native
                 r.Data["plan_name"]=plan.Name;
                 r.Data["plan_sha256"]=plan.SourceSha256;
                 r.Data["planned_features"]=plan.Steps.Count;
-                if(args.Length==4) {
+                if(args.Length>=4) {
                     r.Phase("confirm");
                     if(!confirm(plan,output)) throw new BridgeError("用户已取消，未连接或更改 SOLIDWORKS。","cancelled");
                 }
@@ -1099,13 +1335,15 @@ namespace CadSkill.Native
                         try { held=mutex.WaitOne(0); } catch(System.Threading.AbandonedMutexException) { held=true; }
                         Plan.Require(held,"同一桌面会话已有原生建模任务。");
                         r.Phase("attach");
-                        object app=attach();
+                        object app=ComProxy.Wrap(attach());
                         if(app==null) throw new BridgeError("没有活动的 SOLIDWORKS 会话。","unavailable");
                         r.Data["attached"]=true;
                         r.Phase("preflight");
-                        if(!(bool)((dynamic)app).UserControl || !(bool)((dynamic)app).Visible)
+                        if(!ComProxy.BoolValue((object)((dynamic)app).UserControl) || !ComProxy.BoolValue((object)((dynamic)app).Visible))
                             throw new BridgeError("当前会话未由用户控制，或不在可见桌面。请手动打开经典桌面版 SOLIDWORKS。","unavailable");
                         int[] v=Version(app,r);
+                        if(require2026 && v[0]!=34)
+                            throw new BridgeError("本次实测只接受 SOLIDWORKS 2026（内部版本 34），未新建零件。","unavailable");
                         bool modern=v[0]>28 || (v[0]==28 && v[1]>=2);
                         int toggle=plan.Steps.Any(s=>s.Profile!="polygon") ?
                             preference(app,"swUserPreferenceToggle_e","swInputDimValOnCreate") : -1;

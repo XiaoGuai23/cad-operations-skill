@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import threading
@@ -94,6 +96,53 @@ def export_exchange(part: RebuiltPart, folder: Path, fmt: str) -> Path:
     return dest
 
 
+def _part_container(header: bytes, length: int) -> bool:
+    """Bounded precheck only. Both families also store assemblies and drawings."""
+    if length < 512 or len(header) < 84:
+        return False
+    if header.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
+        major, order, shift, mini = struct.unpack_from("<4H", header, 26)
+        return ((major, shift) in ((3, 9), (4, 12)) and order == 0xFFFE and mini == 6
+                and struct.unpack_from("<I", header, 44)[0] > 0 and length >= 3 * (1 << shift))
+    if header[4:8] != b"\x00\x00\x00\x04":
+        return False
+    # The first record has a variable offset. Match SwBuild.PartContainer without
+    # extracting data or allocating based on the file's own length fields.
+    pos = header.find(b"\x14\x00\x06\x00\x08\x00", 8, 64)
+    if pos < 0:
+        return False
+    compressed, original, name = struct.unpack_from("<III", header, pos + 14)
+    return compressed > 0 and original > 0 and 1 <= name <= 512 and pos + 26 + name + compressed <= length
+
+
+def _diameter_verified(trial, steps, readback, links) -> bool:
+    if not links:
+        return trial is None
+    if not isinstance(trial, dict) or trial.get("restored") is not True or trial.get("saved_changes") is not False:
+        return False
+    if (trial.get("pilot_id") != links[0]["pilot_id"]
+            or trial.get("paired_centers_checked") != sum(link["centers"] for link in links)):
+        return False
+    numbers = ("original_mm", "probe_mm", "restored_mm", "original_volume_mm3", "probe_volume_mm3",
+               "restored_volume_mm3")
+    if not all(type(trial.get(k)) in (int, float) and math.isfinite(trial[k]) for k in numbers):
+        return False
+    for step, result in zip(steps, readback):
+        if step["id"] != trial["pilot_id"]:
+            continue
+        dims = [d for d in result["dimensions"] if d.get("role") == "diameter_1"]
+        original, volume = trial["original_mm"], trial["original_volume_mm3"]
+        return (step["through"] and len(dims) == 1 and bool(dims[0].get("key"))
+                and dims[0]["key"] == trial.get("parameter") and original == step["diameter"]
+                and type(dims[0].get("value_mm")) in (int, float)
+                and math.isclose(dims[0]["value_mm"], original, abs_tol=1e-5, rel_tol=1e-8)
+                and 0 < trial["probe_mm"] < original
+                and math.isclose(trial["restored_mm"], original, abs_tol=1e-5, rel_tol=1e-8)
+                and volume > 0 and trial["probe_volume_mm3"] > volume + max(1e-10, volume * 1e-10)
+                and math.isclose(trial["restored_volume_mm3"], volume, abs_tol=1e-6, rel_tol=1e-7))
+    return False
+
+
 def _verified(details: dict, plan: Path, target: Path) -> bool:
     flags = ("attached", "new_document", "saved", "reopened", "features_verified", "sketches_verified",
              "dimensions_verified", "volume_verified", "bounds_verified", "edit_probe_verified")
@@ -101,17 +150,30 @@ def _verified(details: dict, plan: Path, target: Path) -> bool:
             or details.get("phase") != "complete" or details.get("filename") != target.name
             or not all(details.get(flag) is True for flag in flags)):
         return False
-    if (details.get("save_errors") != 0 or details.get("open_errors") != 0
-            or details.get("plan_sha256") != _digest(plan)):
+    kinds = details.get("document_types")
+    if kinds != [1, 1, 1] or any(type(kind) is not int for kind in kinds):
         return False
-    if not target.is_file() or target.resolve(strict=True) != target or target.stat().st_size < 512:
+    # Require a clean save and two independent reopens. Keep the masks in sync with SwBridge.cs.
+    for key, mask in (("open_errors", -1), ("save_errors", -1), ("save_warnings", 0xE03),
+                      ("open_warnings", 0x1C02C0), ("probe_open_warnings", 0x1C02C0)):
+        if type(details.get(key)) is not int or details[key] & mask:
+            return False
+    source = plan.read_bytes()
+    if details.get("plan_sha256") != hashlib.sha256(source).hexdigest():
         return False
-    if details.get("sha256") != _digest(target):
+    if target.suffix.lower() != ".sldprt" or not target.is_file() or target.resolve(strict=True) != target:
         return False
     with target.open("rb") as stream:
-        if stream.read(8) != bytes.fromhex("d0cf11e0a1b11ae1"):
+        if not _part_container(stream.read(84), os.fstat(stream.fileno()).st_size):
             return False
-    design = json.loads(plan.read_text("utf-8"))
+        stream.seek(0)
+        if details.get("sha256") != hashlib.file_digest(stream, "sha256").hexdigest():
+            return False
+    return _valid_readback(details, json.loads(source))
+
+
+def _valid_readback(details: dict, design: dict) -> bool:
+    """Validate feature data only. The file and native status gates belong to _verified."""
     steps = design["features"]
     circles = sum(len(f["centers"]) for f in design["features"] if f["profile"] == "circle")
     links = [{"pilot_id": f["counterbore_of"], "counterbore_id": f["id"], "centers": len(f["centers"])}
@@ -139,6 +201,7 @@ def _verified(details: dict, plan: Path, target: Path) -> bool:
     return (details.get("planned_features") == len(steps) and details.get("plan_name") == design["name"]
             and details.get("verified_fixed_circle_centers") == circles
             and details.get("counterbore_links") == links
+            and _diameter_verified(details.get("diameter_probe"), steps, readback, links)
             and isinstance(probe, dict) and probe.get("restored") is True
             and probe.get("paired_centers_checked") == sum(pair["centers"] for pair in links)
             and dimension_count > 0 and details.get("driving_dimensions") == dimension_count
@@ -146,10 +209,13 @@ def _verified(details: dict, plan: Path, target: Path) -> bool:
             and all(isinstance(item, dict) and item.get("restored") is True for item in preferences))
 
 
-def _launch(bridge: Path, plan: Path, target: Path, report: Path, confirm: bool) -> dict:
+def _launch(bridge: Path, plan: Path, target: Path, report: Path, confirm: bool, *, required_major: int | None = None) -> dict:
     args = [str(p) for p in (bridge, plan, target, report)]
     if confirm:
         args.append("--confirm")
+    if required_major is not None:
+        require(confirm is True and required_major == 34, "专项验收需确认并指定 SOLIDWORKS 2026。")
+        args.append("--require-sw2026")
     try:
         expected_plan = _digest(plan)
         result = subprocess.run(
@@ -168,18 +234,19 @@ def _launch(bridge: Path, plan: Path, target: Path, report: Path, confirm: bool)
         status = details.get("status")
         if status in ("failed", "cancelled", "unavailable"):
             return {"status": status, "message": str(details.get("message", "未生成原生文件。"))[:800]}
-        if not result.returncode and details.get("plan_sha256") == expected_plan and _verified(details, plan, target):
+        release_ok = required_major is None or str(details.get("revision", "")).startswith(f"{required_major}.")
+        if release_ok and not result.returncode and details.get("plan_sha256") == expected_plan and _verified(details, plan, target):
             return {"status": "verified", "message": str(details.get("message", ""))[:800],
                     "filename": target.name, "driving_dimensions": details["driving_dimensions"],
                     "fixed_centers": details["verified_fixed_circle_centers"],
                     "paired_centers": details["edit_probe"]["paired_centers_checked"],
                     "features": len(details["readback"]), "warnings": details.get("warnings", [])}
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         pass
     return {"status": "failed", "message": "缺少有效的原生零件或回读验证报告。请保留工作树并检查 SOLIDWORKS。"}
 
 
-def export_native(part: RebuiltPart, folder: Path, *, confirm: bool) -> tuple[dict, Path | None]:
+def export_native(part: RebuiltPart, folder: Path, *, confirm: bool, required_major: int | None = None) -> tuple[dict, Path | None]:
     _check_export(part)
     folder = folder.resolve(strict=True)
     plan = save_json(folder / "sw-plan.json", part.plan)
@@ -192,7 +259,7 @@ def export_native(part: RebuiltPart, folder: Path, *, confirm: bool) -> tuple[di
         result = {"status": "failed", "message": "已有一个原生建模任务正在运行。"}
     else:
         try:
-            result = _launch(bridge, plan, target, report, confirm)
+            result = _launch(bridge, plan, target, report, confirm, required_major=required_major)
         finally:
             _NATIVE.release()
     if not report.exists():

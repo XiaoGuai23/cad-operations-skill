@@ -317,10 +317,7 @@ def payload_zip(payload,work):
     return path,catalog,size
 
 def check_bridge_contract(payload,work):
-    """Exercise only the simulated entry point. The tests and their stand-ins stay out of the payload."""
-    test=work/"bridge-tests.exe"
-    compile_csharp(test,[HERE/"SwBridge.cs",HERE/"tests/BridgeTests.cs"],"/r:Microsoft.CSharp.dll",
-                   "/r:System.Web.Extensions.dll","/warnaserror+","/main:CadSkill.Native.BridgeTests")
+    """Generate the example plans with the embedded interpreter being shipped."""
     sample=work/"bridge-inputs"
     sample.mkdir()
     generate=(
@@ -333,7 +330,21 @@ def check_bridge_contract(payload,work):
     env=dict(os.environ,MPLCONFIGDIR=str(work/"mpl"),XDG_CACHE_HOME=str(work/"cache"))
     subprocess.run([str(payload/"py/python.exe"),"-B","-I","-X","utf8","-c",generate,str(sample)],
                    cwd=work,check=True,env=env,timeout=180)
-    result=subprocess.run([str(test),str(sample)],cwd=work,capture_output=True,timeout=120)
+    exercise_bridge(sample,work)
+
+def exercise_bridge(sample,work,simulated_reports=None):
+    """No active-object lookup, COM registration or CAD launch. Test binaries stay outside the payload."""
+    dispatch=work/"dispatch-tests.exe"
+    compile_csharp(dispatch,[HERE/"SwBridge.cs",HERE/"tests/DispatchTests.cs"],"/r:Microsoft.CSharp.dll",
+                   "/r:System.Web.Extensions.dll","/warnaserror+","/main:CadSkill.Native.DispatchTests")
+    subprocess.run([str(dispatch)],cwd=work,check=True,timeout=60)
+    test=work/"bridge-tests.exe"
+    compile_csharp(test,[HERE/"SwBridge.cs",HERE/"tests/BridgeTests.cs"],"/r:Microsoft.CSharp.dll",
+                   "/r:System.Web.Extensions.dll","/warnaserror+","/main:CadSkill.Native.BridgeTests")
+    args=[str(test),str(sample)]
+    if simulated_reports is not None:
+        args.append(str(simulated_reports))
+    result=subprocess.run(args,cwd=work,capture_output=True,timeout=120)
     lines=result.stdout.decode("utf-8","replace").splitlines()
     if result.returncode or not lines or not lines[-1].startswith("OFFLINE SIMULATION ONLY"):
         raise RuntimeError("Native bridge simulation failed: "+str(lines[-16:])+" "+str(result.stderr[-500:]))
