@@ -69,6 +69,33 @@ def _probe():
     return native_ops.probe_dwg_converter_status(libredwg_only=True)
 
 
+@pytest.mark.parametrize("name", ["dwg2dxf.exe", "dxf2dwg.exe"])
+def test_packaged_conversion_rejects_an_identical_executable_outside_bundle(
+        private_tools, tmp_path, monkeypatch, name):
+    # The standalone doubles have a separate fixture. Actual package entry
+    # points must still reject even matching binary bytes in another folder.
+    import shutil
+
+    other = tmp_path / "outside"
+    shutil.copytree(private_tools, other)
+    tool = other / name
+    assert pins.verified_cli(private_tools / name)
+    assert not pins.verified_cli(tool)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("An executable outside the bundle was launched")
+
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    with pytest.raises(ValueError, match="路径不匹配"):
+        if name == "dwg2dxf.exe":
+            libredwg.read_dwg(tool, tmp_path / "model.dwg", tmp_path / "model.dxf",
+                              env={}, timeout=2, ready=forbidden)
+        else:
+            libredwg._encode_private(tool, tmp_path / "model.dxf", tmp_path / "model.dwg",
+                                     env={}, timeout=2, nonplot=(), ready=forbidden)
+
+
 def test_verified_library_image_is_task_local_and_never_replaces_checks(private_tools, monkeypatch):
     import os
     from cad_skill_core._file_image import FileImage

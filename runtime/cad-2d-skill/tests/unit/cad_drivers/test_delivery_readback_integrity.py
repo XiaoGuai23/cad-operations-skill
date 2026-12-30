@@ -27,6 +27,14 @@ def _plate(tmp_path):
 
 
 def _simulated_pair(tmp_path, monkeypatch, source, *, large=False, alter=None, reintroduce_fields=False):
+    """Run these standalone process doubles independently of local installations."""
+    from cad_skill_core.cad_drivers import offline_engines
+
+    # The doubles below are standalone paths. An installed bundle would
+    # correctly reject them, then try a *real* fallback on the user's machine.
+    # Isolate discovery along with the CLI lookup, not the integrity checks.
+    monkeypatch.setattr(offline_engines, "bundle_root", lambda: None)
+    monkeypatch.setattr(offline_engines, "bundle_needs_repair", lambda: False)
     pair = {name: tmp_path / name for name in ("dxf2dwg", "dwg2dxf")}
     for exe in pair.values():
         exe.write_bytes(b"fixture")
