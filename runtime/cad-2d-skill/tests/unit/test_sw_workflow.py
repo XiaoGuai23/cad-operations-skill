@@ -31,11 +31,13 @@ def legacy():
 
 @pytest.fixture(autouse=True)
 def never_attach(monkeypatch):
+    original_launch = delivery._launch
     def fail(*args, **kwargs):
         pytest.fail("A CAD task or subprocess was requested without explicit desktop action")
     monkeypatch.setattr(delivery, "installed_bridge", fail)
     monkeypatch.setattr(sw_studio, "installed_bridge", fail)
     monkeypatch.setattr(delivery, "_launch", fail)
+    return original_launch
 
 
 @pytest.fixture()
@@ -198,29 +200,61 @@ def test_suppressed_references_stay_reopenable():
 
 
 @kernel
-def test_acceptance_requires_verified_order_hash_centers_and_no_simulation(tmp_path):
+@pytest.mark.parametrize("modern", [False, True])
+def test_acceptance_requires_verified_order_hash_centers_and_no_simulation(tmp_path, modern):
     part = rebuild(examples()["flange"])
     plan = delivery.save_json(tmp_path/"plan.json", part.plan)
     # Stub bytes for testing only this secondary guard. No real native part or COM call.
-    stub = tmp_path/"contract-test.bin"
-    stub.write_bytes(bytes.fromhex("d0cf11e0a1b11ae1") + b"TEST ONLY" + b"\0"*512)
+    stub = tmp_path/"contract-test.SLDPRT"
+    if modern:
+        header = bytearray(512)
+        header[4:8] = bytes.fromhex("00000004")
+        header[13:19] = bytes.fromhex("140006000800")
+        struct.pack_into("<III", header, 27, 25, 100, 7)
+        stub.write_bytes(header)
+    else:
+        header = bytearray(1536)
+        header[:8] = bytes.fromhex("d0cf11e0a1b11ae1")
+        struct.pack_into("<HHHH", header, 26, 3, 0xFFFE, 9, 6)
+        struct.pack_into("<I", header, 44, 1)
+        stub.write_bytes(header)
     def receipt(f):
         count = len(f["centers"]) if f["profile"] == "circle" else 0
         return {"name": f["name"], "id": f["id"], "sketch": {"verified_fixed_circle_centers": count},
-                "dimensions": [{"driving": True, "read_only": False} for _ in range(count + int(not f["through"]))]}
+                "dimensions": [{"driving": True, "read_only": False, "key": f"D{i+1}@{f['id']}",
+                                "role": f"diameter_{i+1}" if i < count else "depth",
+                                "value_mm": f["diameter"] if i < count else f["depth"]}
+                               for i in range(count + int(not f["through"]))]}
 
     data = {"status": "verified", "phase": "complete", "simulation": False, "filename": stub.name,
             "plan_name": part.model["name"], "sha256": hashlib.sha256(stub.read_bytes()).hexdigest(),
             "plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest(), "open_errors": 0, "save_errors": 0,
+            "probe_open_warnings": 0, "open_warnings": 0, "save_warnings": 0,
             "readback": [receipt(f) for f in part.plan["features"]],
             "preferences": [{"restored": True}], "planned_features": 6,
             "counterbore_links": [{"pilot_id": "f5", "counterbore_id": "f6", "centers": 8}],
             "edit_probe": {"restored": True, "paired_centers_checked": 8},
+            "document_types": [1, 1, 1],
+            "diameter_probe": {"restored": True, "saved_changes": False, "pilot_id": "f5", "parameter": "D1@f5",
+                               "original_mm": 12, "probe_mm": 11.99, "restored_mm": 12, "paired_centers_checked": 8,
+                               "original_volume_mm3": 469503.4, "probe_volume_mm3": 469505.1, "restored_volume_mm3": 469503.4},
             "driving_dimensions": 24, "verified_fixed_circle_centers": 20}
     bits = ("attached", "new_document", "saved", "reopened", "features_verified", "sketches_verified",
             "dimensions_verified", "volume_verified", "bounds_verified", "edit_probe_verified")
     data.update(dict.fromkeys(bits, True))
     assert delivery._verified(data, plan, stub)
+    other = stub.with_suffix(".SLDASM")
+    other.write_bytes(stub.read_bytes())
+    assert not delivery._verified(dict(data, filename=other.name), plan, other)
+    for kinds in ([], [1, 2, 1], [1, 1, 3], [1, 1], [1, True, 1]):
+        assert not delivery._verified(dict(data, document_types=kinds), plan, stub)
+    for key, wrong in (("pilot_id", "f6"), ("parameter", "D1@f6"), ("original_mm", 15),
+                       ("probe_mm", 12), ("probe_mm", -1), ("restored_mm", 11.99),
+                       ("probe_volume_mm3", 469503.4), ("restored_volume_mm3", 469505.1),
+                       ("paired_centers_checked", 7), ("saved_changes", True), ("restored", False)):
+        trial = {**data["diameter_probe"], key: wrong}
+        assert not delivery._verified(dict(data, diameter_probe=trial), plan, stub)
+    assert not delivery._verified(dict(data, diameter_probe=None), plan, stub)
     for key in bits:
         assert not delivery._verified({**data, key: False}, plan, stub)
     for k, bad in (("status", "simulated"), ("simulation", True), ("preferences", [{"restored": False}]),
@@ -230,6 +264,7 @@ def test_acceptance_requires_verified_order_hash_centers_and_no_simulation(tmp_p
                    ("counterbore_links", [{"pilot_id": "f4", "counterbore_id": "f6", "centers": 8}]),
                    ("verified_fixed_circle_centers", 19), ("planned_features", 5), ("sha256", ""),
                    ("plan_sha256", "0" * 64), ("preferences", []), ("open_errors", 1), ("save_errors", 1),
+                   ("save_errors", False), ("probe_open_warnings", 0x40000), ("save_warnings", 3), ("open_warnings", 0x80),
                    ("readback", [*data["readback"][:-1], dict(data["readback"][-1], dimensions=[])]),
                    ("readback", [*data["readback"][:-1], dict(data["readback"][-1], sketch={})])):
         assert not delivery._verified({**data, k: bad}, plan, stub)
@@ -239,6 +274,59 @@ def test_acceptance_requires_verified_order_hash_centers_and_no_simulation(tmp_p
     assert not delivery._verified(data, new_plan, stub)
     stub.write_bytes(b"modified")
     assert not delivery._verified(data, plan, stub)
+
+
+@pytest.mark.parametrize("offset", [12, 13, 16, 21])
+def test_modern_part_needs_a_valid_first_record(offset):
+    # These synthetic headers are only container prechecks. No native application is called.
+    header = bytearray(512)
+    header[4:8] = bytes.fromhex("00000004")
+    header[offset:offset + 6] = bytes.fromhex("140006000800")
+    struct.pack_into("<III", header, offset + 14, 25, 100, 7)
+    assert delivery._part_container(header[:84], len(header))
+    assert not delivery._part_container(header[:84], 511)
+    assert not delivery._part_container(header[:offset + 6], 512)
+    for index, value in ((7, 3), (offset, 1), (offset + 14, 0), (offset + 18, 0), (offset + 22, 0)):
+        broken = header.copy()
+        broken[index] = value
+        assert not delivery._part_container(broken[:84], len(broken))
+    for index in (offset + 14, offset + 22):
+        broken = header.copy()
+        struct.pack_into("<I", broken, index, 0xffffffff)
+        assert not delivery._part_container(broken[:84], len(broken))
+    assert not delivery._part_container(b"PK\x03\x04" + bytes(80), 512)
+    assert not delivery._part_container(bytes(84), 512)
+    assert not delivery._part_container(bytes.fromhex("d0cf11e0a1b11ae1") + bytes(76), 1536)
+
+
+def test_legacy_compound_header_requires_consistent_sector_fields():
+    header = bytearray(84)
+    header[:8] = bytes.fromhex("d0cf11e0a1b11ae1")
+    struct.pack_into("<HHHH", header, 26, 4, 0xFFFE, 12, 6)
+    struct.pack_into("<I", header, 44, 1)
+    assert delivery._part_container(header, 3 * 4096)
+    header[30] = 9
+    assert not delivery._part_container(header, 3 * 4096)
+
+
+def test_sw2026_probe_requires_consent_and_a_restricted_major(tmp_path, monkeypatch, never_attach):
+    called = []
+    report = tmp_path / "sw-report.json"
+
+    def launch(args, **kwargs):
+        called.append(args)
+        report.write_text('{"status": "unavailable"}', encoding="utf-8")
+        return SimpleNamespace(returncode=2)
+
+    monkeypatch.setattr(delivery.subprocess, "run", launch)
+    plan = delivery.save_json(tmp_path / "plan.json", {})
+    inputs = tmp_path / "bridge.exe", plan, tmp_path / "probe.SLDPRT", report
+    for confirm, major in ((False, 34), (True, 33)):
+        with pytest.raises(ModelError):
+            never_attach(*inputs, confirm=confirm, required_major=major)
+    assert not called
+    assert never_attach(*inputs, confirm=True, required_major=34)["status"] == "unavailable"
+    assert called[0][-2:] == ["--confirm", "--require-sw2026"]
 
 
 @kernel

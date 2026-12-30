@@ -129,6 +129,8 @@ cad-skill convert "D:\图纸\输出\轴套.dwg" --output-dir "D:\图纸\回读" 
 
 ## 维护者构建和验收
 
+SOLIDWORKS 2026 互操作修复有单独的[法兰实测包和验收说明](SOLIDWORKS-2026.md)。实测包解压运行，保留现有整合包和安装记录。
+
 使用 Windows x64、Python 3.11 或以上版本（推荐 3.12）、.NET Framework 4.8 及其 64 位 C# 编译器。构建 ACadSharp 还需要 x64 .NET SDK 8 或更新版本。仅构建机需要 SDK。以下命令在源码仓库根目录用已核对的构建 Python 执行。
 
 ```powershell
