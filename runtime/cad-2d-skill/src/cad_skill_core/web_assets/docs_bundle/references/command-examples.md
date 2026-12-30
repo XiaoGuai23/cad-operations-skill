@@ -1,6 +1,6 @@
 # Local command examples (CWD-independent `cad-skill` CLI)
 
-## Choose the 2.18.1 launcher
+## Choose the 2.18.2 launcher
 
 On Windows, open PowerShell in the installation directory you intend to use. Both commands below produce the same bundle report without starting desktop CAD.
 
@@ -9,7 +9,7 @@ On Windows, open PowerShell in the installation directory you intend to use. Bot
 .\cad-skill.exe --bundle-info
 ```
 
-Check `bundle_id` (`CAD-Skill-2.18.1-Win64`), `active`, `runtime`, `python`, `python_isolated` and `launcher_integrity`. Review `registration`, `guide_differences`, `bindings` and `path_resolution` if a client opens another version. The PATH check is static and cannot see shell aliases or functions. Resolve any mismatch before continuing.
+Check `bundle_id` (`CAD-Skill-2.18.2-Win64`), `active`, `runtime`, `python`, `python_isolated` and `launcher_integrity`. Review `registration`, `guide_differences`, `bindings` and `path_resolution` if a client opens another version. The PATH check is static and cannot see shell aliases or functions. Resolve any mismatch before continuing.
 
 Run the CAD commands in **CAD Skill Shell** from the Start menu or open `CAD Shell.exe` in that same directory. Change into your project directory for relative paths. The launchers use private Python and a process-local PATH. In a regular terminal, use the verified absolute paths to `cad-skill.exe`, `cad-cn.exe` and `python-cad.exe`. For a separate wheel or editable install, use the matching project environment. Bundle flags and bundled engines apply to the Windows package.
 

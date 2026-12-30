@@ -21,6 +21,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
+    from .drawing_modes import PRESENTATIONS
     validate = commands.add_parser("validate-spec", help="validate one drawing specification")
     validate.add_argument("path", type=Path)
     validate.add_argument("--json", action="store_true", dest="as_json")
@@ -602,6 +603,7 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--json", action="store_true", dest="as_json")
         command.add_argument("--max-repair-iterations", type=int, default=(0 if name == "inspect" else 3))
         command.add_argument("--standard-profile", default=None, dest="standard_profile")
+        command.add_argument("--presentation", choices=PRESENTATIONS, help="仅限用户明确指定的彩色表现用途")
         command.add_argument("--enterprise-pack", type=Path, default=None, dest="enterprise_pack_path")
         if name == "run":
             autocad = command.add_mutually_exclusive_group()
@@ -609,10 +611,16 @@ def _parser() -> argparse.ArgumentParser:
             autocad.add_argument("--no-autocad", action="store_false", dest="run_autocad")
             command.set_defaults(run_autocad=False)
             command.add_argument("--autocad-path", type=Path)
+    acc_cmd.add_argument("--presentation", choices=PRESENTATIONS, help="仅限用户明确指定的彩色表现用途")
     gears = commands.add_parser("check-gears", help="只读核对齿轮零件或装配剖视的可见轮廓")
     gears.add_argument("source", type=Path, help="DXF 或 DWG 图纸")
     gears.add_argument("--json", action="store_true", dest="as_json")
     copy = commands.add_parser("clean-copy", help="检查交付字段、齿轮轮廓或生成独立交付副本")
+    style = commands.add_parser("check-drawing-style", help="只读检查图层、实体、填充覆盖范围和可编辑性")
+    style.add_argument("source", type=Path, help="DXF 或 DWG 图纸")
+    style.add_argument("--json", action="store_true", dest="as_json")
+    for cmd in (style, copy):
+        cmd.add_argument("--presentation", choices=PRESENTATIONS, help="仅限用户明确指定的彩色表现用途")
     for cmd in (gears, copy):
         cmd.add_argument("--expect-sections", type=int, help="至少应识别的齿轮轴向剖视数，按当次图纸核对")
     copy.add_argument("source", type=Path, help="文本 DXF 或 AC1032 DWG")
@@ -681,6 +689,22 @@ def _dispatch(arguments: argparse.Namespace) -> int:
         else:
             print(plan_summary(plan))
         return 0
+    if arguments.command == "check-drawing-style":
+        from .delivery_copy import check_drawing_style
+        try:
+            result = check_drawing_style(arguments.source, presentation=arguments.presentation)
+        except (ValueError, OSError, OverflowError) as exc:
+            _write_error(str(exc), arguments.as_json)
+            return 2
+        if arguments.as_json:
+            print(_stable_json(result))
+        else:
+            print("制图检查通过" if result["status"] == "passed" else "制图检查未通过")
+            for finding in [*result["issues"], *result["warnings"]]:
+                print(f"{finding['code']}  {finding['message']}")
+            if not result["native_editability"]["passed"]:
+                print("原生图元或主体几何检查未通过，请核对引用和可编辑性")
+        return 0 if result["status"] == "passed" else 1
     if arguments.command in {"check-gears", "clean-copy"}:
         from .delivery_copy import check_gear_file, delivery_copy
         from .inspection.gear_review import describe_issue, gear_summary
@@ -689,7 +713,8 @@ def _dispatch(arguments: argparse.Namespace) -> int:
             if arguments.command == "check-gears":
                 result = check_gear_file(arguments.source, expected_count=arguments.expect_sections)
             else:
-                result = delivery_copy(arguments.source, arguments.out, expected_count=arguments.expect_sections)
+                result = delivery_copy(arguments.source, arguments.out, expected_count=arguments.expect_sections,
+                                       presentation=arguments.presentation)
         except (ValueError, OSError, OverflowError) as exc:
             _write_error(str(exc), arguments.as_json)
             return 2
@@ -707,12 +732,14 @@ def _dispatch(arguments: argparse.Namespace) -> int:
                 action = "原样复制" if result["byte_identical"] else "已清理并核对"
                 print(f"{action}，交付副本位于 {result['output_path']}")
             print("原图和后台记录保持不变。")
+            for problem in result["engineering_style"]["issues"]:
+                print(problem["message"])
         review = result["gear_contours"]
         if not arguments.as_json and review["status"] != "not_applicable":
             print(gear_summary(review))
             for issue in review["issues"]:
                 print(f"{issue['code']}  {describe_issue(issue)}")
-        return 0 if result["verified"] else (1 if review["status"] == "failed" else 2)
+        return 0 if result["verified"] else (1 if result["status"] == "failed" else 2)
     if arguments.command == "validate-spec":
         return _validate_spec(arguments.path, arguments.as_json)
     if arguments.command == "trace-reference":
@@ -785,6 +812,7 @@ def _dispatch(arguments: argparse.Namespace) -> int:
             standard_profile=getattr(arguments, "standard_profile", None),
             enterprise_pack_path=ent_pack,
             strict_by_construction=bool(ent_pack),
+            presentation=arguments.presentation,
         )
         result = run_task(arguments.task_dir, options)
     except (PipelineInputError, TypeError, ValueError) as error:
@@ -1909,6 +1937,7 @@ def _acceptance_command(arguments: argparse.Namespace) -> int:
         report = run_unified_acceptance(
             dxf_target,
             tier=arguments.tier,
+            presentation=arguments.presentation,
             drawing_spec_path=getattr(arguments, "drawing_spec_path", None),
             baseline_dxf=arguments.baseline_dxf,
             frame=getattr(arguments, "frame", None),

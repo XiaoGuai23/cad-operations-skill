@@ -1137,11 +1137,15 @@ def compute_dxf_entity_graph_digest(
             host_path = Path(dxf_path_or_doc).expanduser().resolve(strict=False)
             doc = dxf_doc
         else:
-            host_path, stat_key = dxf_file_stat_key(dxf_path_or_doc)
-            live_file_sha = sha256_file(host_path)
+            raw = (dxf_path_or_doc if isinstance(dxf_path_or_doc, Path) and dxf_path_or_doc.is_absolute()
+                   else Path(dxf_path_or_doc).expanduser())
+            live_file_sha = sha256_file(raw)
             cached_res = _DXF_GRAPH_DIGEST_SHA_CACHE.get(live_file_sha)
             if cached_res is not None:
                 return dict(cached_res)
+            # The content-only cache never stores external references. Resolve the
+            # host and validate references normally whenever a parse is needed.
+            host_path, stat_key = dxf_file_stat_key(raw)
             prev_sha = _DXF_STAT_SHA_GUARD.get(stat_key)
             if prev_sha is not None and prev_sha != live_file_sha:
                 # Defend against same-size in-place file tampering or `os.utime` timestamp spoofing
@@ -1319,6 +1323,8 @@ def compute_dxf_entity_graph_digest(
         "entity_graph_sha256": digest_sha256,
     }
     if live_file_sha is not None and xref_count == 0 and xref_block_defs == 0:
+        if sha256_file(host_path) != live_file_sha:
+            raise ValueError("DXF changed while computing its entity graph")
         _remember_graph_digest(live_file_sha, result_dict)
     return result_dict
 

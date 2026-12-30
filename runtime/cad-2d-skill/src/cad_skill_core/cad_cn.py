@@ -235,7 +235,9 @@ def locked(e):
 def dynamic(d):
     return use_measured_text(d)
 
-def normalize(doc, changes, pending):
+def normalize(doc, changes, pending, *, presentation=None):
+    from cad_skill_core.drawing_modes import validate_presentation
+    validate_presentation(presentation)
     if any(b.block.is_xref or b.block.is_xref_overlay for b in doc.blocks):
         raise ValueError("含外参，请在模板或受控改图流程中处理")
     if any(e.dxftype() == "ACAD_PROXY_ENTITY" for e in all_graphics(doc)):
@@ -275,8 +277,9 @@ def normalize(doc, changes, pending):
         lay = doc.layers.get(new)
         if lay.is_locked() or lay.is_off() or lay.is_frozen():
             raise ValueError(f"{new} 已锁定、关闭或冻结，请按模板处理")
-        lay.color = aci
-        lay.dxf.discard("true_color")
+        if not presentation:
+            lay.color = aci
+            lay.dxf.discard("true_color")
         if lay.dxf.lineweight == -3:
             lay.dxf.lineweight = round(profile.layers[old].lineweight_mm * 100)
         if lay.dxf.linetype.upper() != LINETYPES[new]:
@@ -290,14 +293,27 @@ def normalize(doc, changes, pending):
         doc.header["$"+key.upper()] = 256
     if "DIM" in doc.dimstyles:
         doc.header["$DIMSTYLE"] = "DIM"
-    for style in doc.dimstyles:
-        for key in COLORS:
-            style.dxf.set(key, 256)
+    if not presentation:
+        for style in doc.dimstyles:
+            for key in COLORS:
+                style.dxf.set(key, 256)
     count = linetypes = 0
+    from cad_skill_core.inspection.engineering_style import SITE_LAYERS, prepare_site_layers
+    targets = TARGETS
+    if prepare_site_layers(doc, presentation=presentation):
+        targets = TARGETS.union(SITE_LAYERS)
+        changes.append("分设建筑、道路、绿化、文字和标注线层")
+    if not presentation:
+        # This path is limited to a user-declared, template-free new drawing.
+        # Preserve ByBlock inside reusable symbols, not fixed colors on layer 0.
+        for e in top(doc):
+            if e.dxftype() != "VIEWPORT" and locked(e):
+                count += 1
+                bylayer(e)
     for e in all_graphics(doc):
-        if e.dxf.layer not in TARGETS:
+        if e.dxf.layer not in targets:
             continue
-        if locked(e):
+        if not presentation and locked(e):
             count += 1
             bylayer(e)
         if e.dxf.linetype.upper() != "BYLAYER":
@@ -308,16 +324,17 @@ def normalize(doc, changes, pending):
         if dynamic(e):
             changes.append(f"#{e.dxf.handle} 已核对尺寸和显示格式，恢复 {e.dxf.text}")
         override = e.override()
-        if any(key in override.dimstyle_attribs for key in COLORS):
+        if not presentation and any(key in override.dimstyle_attribs for key in COLORS):
             for key in COLORS:
                 override[key] = 256
             override.commit()
         block = e.get_geometry_block()
-        if block is not None:
+        if not presentation and block is not None:
             for part in block:
                 if part.dxf.layer in ("0", "标注线") and locked(part):
                     bylayer(part)
-    changes.append(f"清理对象颜色覆盖 {count} 处，线型覆盖 {linetypes} 处，标注三色随层")
+    changes.append(f"按明确的{presentation}用途保留配色，线型覆盖 {linetypes} 处" if presentation else
+                   f"清理对象颜色覆盖 {count} 处，线型覆盖 {linetypes} 处，标注三色随层")
     font_check(doc, True, changes, pending)
 
 def _border_rectangles(entities, ancestors=()):
@@ -463,20 +480,26 @@ def frame_check(doc, frame, errors, pending=None):
     frame_geometry_check(doc, original_spaces, model_border, errors, pending if pending is not None else [])
     return checked
 
-def audit(doc, minimum, required, pending, errors, strict=False, *, template=False):
+def audit(doc, minimum, required, pending, errors, strict=False, *, template=False, presentation=None):
     from cad_skill_core.inspection.unified_acceptance import _cross_check_geometry_associations
 
     dims = [e for e in top(doc) if e.dxftype()=="DIMENSION"]
-    if minimum is not None and len(dims) < minimum:
-        errors.append(f"布局顶层仅 {len(dims)} 个原生尺寸，至少需要 {minimum} 个")
     native = inspect_native_editability(doc, require_geometry=bool(strict or template or minimum))
+    if minimum is not None and len(dims) < minimum:
+        label = "可用于比对的普通原生尺寸" if native["native_dimensions"].get("unverified") else "原生尺寸"
+        errors.append(f"布局顶层仅 {len(dims)} 个{label}，至少需要 {minimum} 个")
     for item in native["findings"]:
         if item["code"] == "no_native_geometry":
             errors.append("未找到图框以外的原生零件几何，请先完成可编辑转绘")
+        elif item["code"] == "special_dimension_requires_review":
+            errors.append(item["message_zh"])
         else:
             errors.append(f"{item['container']} 中 #{item['handle']} {item['entity_type']} "
                           "为底图、外部引用或未验证对象，不能作为原生转绘交付")
     faults, reviews = inspect_sheet_integrity(doc, mechanical=False if template else True if strict else None)
+    if presentation:
+        reviews = [i for i in reviews if i["code"] not in {
+            "MECHANICAL_OBJECT_COLOR", "MECHANICAL_DIMENSION_COLOR", "MECHANICAL_DEFAULT_COLOR"}]
     errors.extend(item["message_zh"] for item in faults)
     pending.extend(item["message_zh"] for item in reviews)
     unresolved = []
@@ -494,9 +517,9 @@ def audit(doc, minimum, required, pending, errors, strict=False, *, template=Fal
                 pending.append(f"#{e.dxf.handle} 尺寸显示文字被覆盖 {raw!r}")
             if e.get_geometry_block() is None:
                 pending.append(f"#{e.dxf.handle} 无尺寸显示块")
-            if not template and any(not follows(e.override().get(c,0)) for c in COLORS):
+            if not template and not presentation and any(not follows(e.override().get(c,0)) for c in COLORS):
                 pending.append(f"#{e.dxf.handle} 标注颜色需复核")
-        if re.search(r"\\[cC]\d+;",raw):
+        if not presentation and re.search(r"\\[cC]\d+;",raw):
             pending.append(f"#{e.dxf.handle} 文字内有局部指定色")
     isolated = []
     for layout in doc.layouts:
@@ -508,9 +531,9 @@ def audit(doc, minimum, required, pending, errors, strict=False, *, template=Fal
         pending.append("尺寸层上有独立数字文字，需核对是否为散线尺寸 " + ", ".join(isolated[:18]))
     bad = [e.dxf.handle for e in all_graphics(doc)
            if (e.dxf.layer in TARGETS or e.dxf.layer.upper() in LAYERS) and locked(e)]
-    if bad and not template:
+    if bad and not template and not presentation:
         (errors if strict else pending).append("对象未随层 " + ", ".join(bad[:18]))
-    if not template and not follows(doc.header.get("$CECOLOR")):
+    if not template and not presentation and not follows(doc.header.get("$CECOLOR")):
         pending.append(f"新对象默认色 $CECOLOR={doc.header.get('$CECOLOR')}")
     if not template and doc.header.get("$DIMASSOC")!=2:
         pending.append("DIMASSOC 未设为 2")
@@ -527,7 +550,7 @@ def audit(doc, minimum, required, pending, errors, strict=False, *, template=Fal
             ):
                 errors.append(f"#{dim.dxf.handle} 原生标注缓存与定义点测量值不一致")
         for layer,aci in LAYERS.values():
-            if layer not in doc.layers or doc.layers.get(layer).color != aci:
+            if layer not in doc.layers or (not presentation and doc.layers.get(layer).color != aci):
                 errors.append(f"{layer} 图层或配色不符合默认值")
     texts = "\n".join(plotted_texts(doc)) if required else ""
     visible = re.sub(r"%%[cC]", "⌀", texts)
@@ -545,6 +568,8 @@ def audit(doc, minimum, required, pending, errors, strict=False, *, template=Fal
             "DIMASSOC":doc.header.get("$DIMASSOC"),"default_layer":doc.header.get("$CLAYER")}
 
 def run(args):
+    from cad_skill_core.drawing_modes import validate_presentation
+    presentation = validate_presentation(getattr(args, "presentation", None))
     from cad_skill_core.inspection.gear_review import (
         can_deliver, describe_issue, gear_summary, review_gears, verify_gear_readback,
     )
@@ -590,7 +615,7 @@ def run(args):
         if args.generated:
             before = text_map(doc)
             source_formats = _style_formats(doc)
-            normalize(doc, changes, pending)
+            normalize(doc, changes, pending, presentation=presentation)
             candidate = stage/"sheet.dxf"
             _save_generated(doc, candidate)
             from cad_skill_core.writer_copy import check_writer_fields
@@ -606,7 +631,7 @@ def run(args):
         elif args.dwg and doc.dxfversion < ezdxf.DXF2007:
             raise ValueError("请先按原码页读取模板或旧图，在独立的 R2010 以上 Unicode 副本上制图并复核")
         report["drawing"] = audit(doc, args.minimum,args.require,pending,errors,args.generated,
-                                  template=bool(args.frame))
+                                  template=bool(args.frame), presentation=presentation)
         report["drawing_time_plan"] = drawing_plan(doc, native=report["drawing"]["native_editability"])
         # Inspect the normalized geometry. Only visible object outlines can count,
         # never DIMENSION graphics or the edge of a filled region on its own.
@@ -632,7 +657,8 @@ def run(args):
         from .inspection.workflow import resolve_spec_path, review_drawing
         # --generated requests normalization. It is not a source credential.
         inspected = candidate if candidate.suffix.lower() == ".dxf" else stage/"src"/"converted.dxf"
-        review = review_drawing(inspected, spec_path=resolve_spec_path(src), formal=False, document=doc)
+        review = review_drawing(inspected, spec_path=resolve_spec_path(src), formal=False, document=doc,
+                                presentation=presentation)
         report["workflow"] = review
         report["origin"] = review["origin"]
         for problem in review["issues"]:
@@ -655,7 +681,11 @@ def run(args):
                 reopened = (load(dwg, stage/"read", reader=reader)
                             if reader in ("libredwg-alt", "acadsharp") else load(dwg, stage/"read"))
                 report["readback"] = audit(reopened,args.minimum,args.require,pending,errors,args.generated,
-                                           template=bool(args.frame))
+                                           template=bool(args.frame), presentation=presentation)
+                from cad_skill_core.inspection.engineering_style import inspect_engineering_style
+                style = inspect_engineering_style(reopened, presentation=getattr(args, "presentation", None))
+                report["readback"]["engineering_style"] = style
+                errors.extend("DWG 回读 " + item["message"] for item in style["issues"])
                 again = report["readback"]["gear_contours"] = verify_gear_readback(reopened, gears)
                 record_gear_issues(again, "DWG 回读  ")
                 contours_ok = can_deliver(again)
@@ -706,10 +736,28 @@ def run(args):
     return report
 
 def main():
+    """Keep JSON and help readable on pipes using a legacy Windows code page."""
+    restore = []
+    try:
+        for stream in (sys.stdout, sys.stderr):
+            encoding = getattr(stream, "encoding", None)
+            if encoding and encoding.lower() not in ("utf-8", "utf8") and hasattr(stream, "reconfigure"):
+                previous = (stream, encoding, stream.errors)
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+                restore.append(previous)
+        return _run_cli()
+    finally:
+        for stream, encoding, errors in reversed(restore):
+            stream.reconfigure(encoding=encoding, errors=errors)
+
+
+def _run_cli():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("input", type=Path)
+    from cad_skill_core.drawing_modes import PRESENTATIONS
+    p.add_argument("--presentation", choices=PRESENTATIONS, help="仅限用户明确指定的彩色表现用途")
     p.add_argument("--out", type=Path, help="new output directory, must not exist")
-    p.add_argument("--generated", action="store_true",help="normalize only a new template-free mechanical DXF")
+    p.add_argument("--generated", action="store_true",help="仅整理新生成、无模板的机械或总平面 DXF")
     p.add_argument("--dwg",action="store_true",help="create and verify a DWG copy from DXF")
     p.add_argument("--frame",type=Path,help="audit a drawing made on a copy of this task's frame")
     p.add_argument("--minimum",type=int,help="minimum native top-level DIMENSIONs from design baseline")

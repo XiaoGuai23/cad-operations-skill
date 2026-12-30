@@ -12,6 +12,7 @@ from typing import Any
 
 from ezdxf.lldxf.encoding import decode_dxf_unicode
 
+from ..dimension_labels import NATIVE_DIMENSIONS
 from .dimension_evidence import is_plottable
 
 
@@ -23,6 +24,7 @@ LAYERS = {
 LINETYPES = {name: role if role in {"CENTER", "HIDDEN"} else "CONTINUOUS"
              for role, (name, _) in LAYERS.items()}
 DIM_COLORS = ("dimclrd", "dimclre", "dimclrt")
+_PLACED = NATIVE_DIMENSIONS | {"INSERT", "TEXT", "MTEXT", "ATTDEF", "ATTRIB", "LINE"}
 _DIM_LAYERS = {"DIM", "DIMS", "DIMENSION", "标注线", "尺寸", "尺寸标注"}
 _BROKEN = re.compile(r"[\ufffd\ud800-\udfff]|\?{2,}|(?<=[\u3400-\u9fff])\?\s*(?=[\d\u3400-\u9fff])")
 _NOMINAL = re.compile(r"(?:[⌀ΦφØRr∅]|%%[Cc])?\s*([+-]?\d+(?:[.,]\d+)?)\s*(?:mm|[Hh]\d+|±.+)?")
@@ -56,7 +58,7 @@ def placed_graphics(doc, *, plotted_only: bool = False):
         seen.add(key)
         for entity in container:
             kind = entity.dxftype()
-            if kind not in {"INSERT", "DIMENSION", "TEXT", "MTEXT", "ATTDEF", "ATTRIB", "LINE"}:
+            if kind not in _PLACED:
                 continue
             if plotted_only and not is_plottable(doc, entity, parent):
                 continue
@@ -70,7 +72,7 @@ def placed_graphics(doc, *, plotted_only: bool = False):
                 block = entity.block()
                 if block is not None:
                     pending.append((f"block:{block.name}", block, layer, dimension_part))
-            elif kind == "DIMENSION":
+            elif kind in NATIVE_DIMENSIONS:
                 block = entity.get_geometry_block()
                 if block is not None:
                     pending.append((scope, block, layer, True))

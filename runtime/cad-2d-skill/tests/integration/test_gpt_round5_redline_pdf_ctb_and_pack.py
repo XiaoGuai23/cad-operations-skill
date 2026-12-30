@@ -456,12 +456,19 @@ def test_bug2_vector_pdf_entity_ctb_colors_lineweights_truecolor_and_stream_veri
     raw_stream = reader.pages[0].get_contents().get_data()
     assert b"[4 2.2] 0 d" in raw_stream or b"2.2] 0 d" in raw_stream
 
-    # Full opensource delivery verification passes with custom CTB stream check
+    # Choosing a CTB cannot silently opt the source into RGB presentation.
+    with pytest.raises(ValueError, match="RGB"):
+        run_opensource_vector_delivery_verification(
+            dxf_path, tmp_path / "reject_rgb", plot_layouts=["Model"], ctb_source=custom_ctb,
+        )
+    assert not list((tmp_path / "reject_rgb").glob("*.pdf"))
+    # An explicit presentation still requires exact custom CTB stream checks.
     ev = run_opensource_vector_delivery_verification(
         dxf_path,
         tmp_path / "deliv_ctb",
         plot_layouts=["Model"],
         ctb_source=custom_ctb,
+        presentation="汇报展板",
     )
     assert ev["checks"]["pdf_independent_replot_compare"]["status"] == "passed", ev
     assert ev["checks"]["pdf_independent_replot_compare"]["ctb_stream_verification"]["status"] == "passed"

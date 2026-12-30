@@ -6689,6 +6689,8 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
       - Zero reverse tidal backflow via flap-gate check protection (`backflow_volume_m3 == 0.0`)
     and returning the Pareto-optimal frontier + minimum lifecycle CAPEX + pumping energy design
     (or a clean structured `"infeasible"` report when boundary conditions admit no feasible solution).
+    Accepts `tide_levels_m` and `freeboard_min_m` when `receiving_stage_m` and
+    `min_required_freeboard_m`, respectively, are omitted.
     """
     if spec is not None and not isinstance(spec, Mapping):
         raise ValueError(f"spec must be a mapping or None, got {type(spec).__name__}")
@@ -6697,10 +6699,9 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
 
     q_in_series, step_dts_min, storm_meta = _synthesize_chicago_idf_storm_inflow(cfg)
     total_dur_min = sum(step_dts_min)
-    n_steps = len(q_in_series)
 
     # External tidal stage curve H_tide(t) [m]
-    raw_tide = cfg.get("receiving_stage_m")
+    raw_tide = cfg.get("receiving_stage_m", cfg.get("tide_levels_m"))
     tide_pts: list[float] | None = None
     if raw_tide is not None:
         if isinstance(raw_tide, (str, bytes)) or not isinstance(raw_tide, Sequence) or len(raw_tide) == 0:
@@ -6740,7 +6741,7 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
 
     top_wall_m = float(cfg.get("top_wall_m", ground_m))
     bottom_m = float(cfg.get("bottom_level_m", top_wall_m - 4.20))
-    req_freeboard = float(cfg.get("min_required_freeboard_m", 0.30))
+    req_freeboard = float(cfg.get("min_required_freeboard_m", cfg.get("freeboard_min_m", 0.30)))
     h_init = float(cfg.get("initial_level_m", bottom_m + 0.25))
     b_weir = float(cfg.get("weir_width_m", 4.0))
     if not all(math.isfinite(v) for v in (top_wall_m, bottom_m, req_freeboard, h_init, b_weir)) or req_freeboard < 0.0 or b_weir <= 0.0:
@@ -6764,17 +6765,22 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
     peak_q_in = max(q_in_series)
     max_safe_level = top_wall_m - req_freeboard
 
-    def _build_substep_forcing(max_sub_dt_s: float) -> tuple[list[float], list[float], list[float]]:
+    def _subdivisions(max_sub_dt_s: float) -> tuple[int, ...]:
         eff_dt_cap = max(max_sub_dt_s, (total_dur_min * 60.0) / 864.0)
+        min_n_sub = 3 if eff_dt_cap > 15.0 else 4
+        return tuple(
+            max(min_n_sub if step_s > eff_dt_cap else 1, math.ceil(step_s / eff_dt_cap))
+            for step_s in (dt * 60.0 for dt in step_dts_min)
+        )
+
+    def _build_substep_forcing(subdivisions: tuple[int, ...]) -> tuple[list[float], list[float], list[float]]:
         q_sub: list[float] = []
         dt_sub: list[float] = []
         tide_sub: list[float] = []
         elapsed_m = 0.0
-        for s_i in range(n_steps):
+        for s_i, n_sub in enumerate(subdivisions):
             qi = q_in_series[s_i]
             step_s = step_dts_min[s_i] * 60.0
-            min_n_sub = 3 if eff_dt_cap > 15.0 else 4
-            n_sub = max(min_n_sub if step_s > eff_dt_cap else 1, int(math.ceil(step_s / eff_dt_cap)))
             ds = step_s / float(n_sub)
             for sub_j in range(n_sub):
                 t_mid = elapsed_m + ((sub_j + 0.5) * ds) / 60.0
@@ -6783,6 +6789,13 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
                 tide_sub.append(_tide_at(t_mid))
             elapsed_m += step_dts_min[s_i]
         return q_sub, dt_sub, tide_sub
+
+    def _flap_cost(dn_mm: int) -> float:
+        return 12000.0 + 38.0 * float(dn_mm) + 0.022 * float(dn_mm * dn_mm)
+
+    def _capex(vol_m3: float, dn_mm: int, q_pump_cap: float, peak_pump_kw: float) -> float:
+        rated = max(15.0, peak_pump_kw if peak_pump_kw > 0.0 else (9.81 * q_pump_cap * 5.0 / eta_pump))
+        return unit_tank_cny_m3 * vol_m3 + _flap_cost(dn_mm) + (35000.0 + 1450.0 * rated)
 
     def _format_candidate_record(
         vol_m3: float,
@@ -6807,10 +6820,7 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
         delta_storage = area_det * (h_end - h_init)
         mass_err = abs((vol_in + vol_back) - (delta_storage + vol_grav + vol_pump + vol_ovf))
         min_fb = top_wall_m - h_peak
-        flap_cost = 12000.0 + 38.0 * float(dn_mm) + 0.022 * float(dn_mm * dn_mm)
-        pump_rated_kw = max(15.0, peak_pump_kw if peak_pump_kw > 0.0 else (9.81 * q_pump_cap * 5.0 / eta_pump))
-        pump_cost = 35000.0 + 1450.0 * pump_rated_kw
-        capex_cny = unit_tank_cny_m3 * vol_m3 + flap_cost + pump_cost
+        capex_cny = _capex(vol_m3, dn_mm, q_pump_cap, peak_pump_kw)
         lifecycle_cny = capex_cny + design_storms_lifecycle * electricity_cny_kwh * energy_kwh
         feasible = bool(
             vol_ovf <= 1e-9
@@ -6840,15 +6850,15 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
             "mass_balance_error_m3": round(mass_err, 10),
         }
 
-    def _simulate_batch(
+    def _simulate_metrics(
         cand_specs: Sequence[tuple[float, float, float, float, int, float]],
         *,
-        max_sub_dt_s: float = 10.0,
+        forcing: tuple[list[float], list[float], list[float]],
         with_flap_gate: bool = True,
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, float]]:
         if not cand_specs:
             return []
-        q_sub, dt_sub, tide_sub = _build_substep_forcing(max_sub_dt_s)
+        q_sub, dt_sub, tide_sub = forcing
         n_sub_tot = len(q_sub)
 
         try:
@@ -6856,7 +6866,9 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
         except Exception:
             np = None  # type: ignore[assignment]
 
-        if np is not None and len(cand_specs) >= 2:
+        # The unprotected outfall is evaluated separately for the selected design.
+        # Keep its reverse-flow terms in the scalar solver.
+        if np is not None and with_flap_gate and len(cand_specs) >= 2:
             mc = len(cand_specs)
             vols = np.array([c[0] for c in cand_specs], dtype=np.float64)
             w_crest = np.array([c[1] for c in cand_specs], dtype=np.float64)
@@ -6868,17 +6880,28 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
             area_det = np.maximum(10.0, vols / eff_depth_m)
             inv_area = 1.0 / area_det
             c_culv = 0.66 * (0.25 * math.pi * dns_m * dns_m) * math.sqrt(2.0 * 9.80665)
-            z_pipe = bottom_m + np.maximum(0.5 * dns_m, 0.35)
+            pipe_threshold = (bottom_m + np.maximum(0.5 * dns_m, 0.35)) + 0.015
             c_ovf = 1.55 * np.maximum(4.0 * b_weir, 2.0 * np.sqrt(area_det))
             c_weir = 1.84 * b_weir
             min_wc = float(np.min(w_crest))
+            # Conservative bounds at the longest time step. A running pump is
+            # always above its stop level. Any nonzero outlet flow requires a
+            # level above the lower of the crest and stop levels. Below the wall,
+            # even an unrestricted weir cannot exceed the culvert's capacity.
+            # Otherwise retain the full per-candidate storage/overflow limiters.
+            min_rate = area_det / max(dt_sub)
+            full_pump = ((p_stop - (bottom_m + 0.12)) * min_rate > q_pump_cap * (1.0 + 1e-12)).all()
+            max_gravity = c_culv * np.sqrt(np.maximum(0.0, top_wall_m - pipe_threshold))
+            min_available = (np.minimum(p_stop, w_crest) - bottom_m) * min_rate
+            full_storage = (min_available > (max_gravity + q_pump_cap) * (1.0 + 1e-12)).all()
+            power_factor = 9.80665 / eta_pump
+            pump_outlet = top_wall_m + 0.40
 
             h = np.full(mc, h_init, dtype=np.float64)
             h_peak = h.copy()
             pump_on = h >= p_start
             vol_in = 0.0
             vol_grav = np.zeros(mc, dtype=np.float64)
-            vol_back = np.zeros(mc, dtype=np.float64)
             vol_pump = np.zeros(mc, dtype=np.float64)
             vol_ovf = np.zeros(mc, dtype=np.float64)
             energy_kwh = np.zeros(mc, dtype=np.float64)
@@ -6886,7 +6909,6 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
 
             dh_w = np.empty(mc, dtype=np.float64)
             q_grav = np.empty(mc, dtype=np.float64)
-            q_back = np.zeros(mc, dtype=np.float64)
             q_c = np.empty(mc, dtype=np.float64)
             q_pump = np.empty(mc, dtype=np.float64)
             q_ovf = np.empty(mc, dtype=np.float64)
@@ -6900,106 +6922,96 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
                 vol_in += qi * ds
 
                 pump_on |= h >= p_start
-                pump_on &= ~(h <= p_stop)
+                pump_on &= h > p_stop
+                highest = h.max()
+                tide_threshold = ht + 0.015
+                gravity_possible = highest > min_wc and highest > tide_threshold
+                if not gravity_possible and highest <= top_wall_m and not pump_on.any():
+                    # Every outlet is closed. Integrate this inflow sample and
+                    # retain the peak, including a possible first wall crossing.
+                    h += (qi * ds) * inv_area
+                    np.maximum(h_peak, h, out=h_peak)
+                    continue
+                if gravity_possible:
+                    np.subtract(h, w_crest, out=dh_w)
+                    np.maximum(dh_w, 0.0, out=dh_w)
+                    np.multiply(dh_w, np.sqrt(dh_w), out=q_grav)
+                    q_grav *= c_weir
+                    if ht > min_wc:
+                        h2 = ht - w_crest
+                        sub_m = (h2 > 0.0) & (h > tide_threshold)
+                        if sub_m.any():
+                            rat = np.minimum(0.999999, h2[sub_m] / dh_w[sub_m])
+                            q_grav[sub_m] *= (1.0 - rat * np.sqrt(rat)) ** 0.385
+                    # Zero culvert head also closes the flap at or below the receiving stage.
+                    np.subtract(h, np.maximum(tide_threshold, pipe_threshold), out=q_c)
+                    np.maximum(q_c, 0.0, out=q_c)
+                    np.sqrt(q_c, out=q_c)
+                    q_c *= c_culv
+                    np.minimum(q_grav, q_c, out=q_grav)
+                else:
+                    q_grav.fill(0.0)
 
-                # Forward gravity weir + flap-gate culvert hydraulics (skip completely if all h <= ht + 0.015)
-                np.subtract(h, w_crest, out=dh_w)
-                np.maximum(dh_w, 0.0, out=dh_w)
-                np.multiply(dh_w, np.sqrt(dh_w), out=q_grav)
-                q_grav *= c_weir
-                q_grav[h <= ht + 0.015] = 0.0
-                if ht > min_wc:
-                    h2 = ht - w_crest
-                    sub_m = (h2 > 0.0) & (q_grav > 0.0)
-                    if np.any(sub_m):
-                        rat = np.minimum(0.999999, h2[sub_m] / dh_w[sub_m])
-                        q_grav[sub_m] *= (1.0 - rat * np.sqrt(rat)) ** 0.385
-                np.subtract(h, np.maximum(ht, z_pipe) + 0.015, out=q_c)
-                np.maximum(q_c, 0.0, out=q_c)
-                np.sqrt(q_c, out=q_c)
-                q_c *= c_culv
-                np.minimum(q_grav, q_c, out=q_grav)
-
-                if not with_flap_gate:
-                    q_back.fill(0.0)
-                    rev_m = ht > np.maximum(h + 0.015, w_crest)
-                    if np.any(rev_m):
-                        dh_r = ht - w_crest[rev_m]
-                        qw_r = c_weir * dh_r * np.sqrt(dh_r)
-                        h2_r = h[rev_m] - w_crest[rev_m]
-                        sub_r = h2_r > 0.0
-                        if np.any(sub_r):
-                            rat_r = np.minimum(0.999999, h2_r[sub_r] / dh_r[sub_r])
-                            qw_r[sub_r] *= (1.0 - rat_r * np.sqrt(rat_r)) ** 0.385
-                        qc_r = c_culv[rev_m] * np.sqrt(np.maximum(0.0, ht - np.maximum(h[rev_m], z_pipe[rev_m])))
-                        q_back[rev_m] = np.minimum(qw_r, qc_r)
-
-                np.subtract(h, bottom_m + 0.12, out=q_pump)
-                np.maximum(q_pump, 0.0, out=q_pump)
-                q_pump *= area_det / ds
-                np.minimum(q_pump, q_pump_cap, out=q_pump)
-                q_pump[~pump_on] = 0.0
-
-                np.subtract(h, top_wall_m, out=q_ovf)
-                np.maximum(q_ovf, 0.0, out=q_ovf)
-                q_ovf *= c_ovf * np.sqrt(q_ovf)
+                if full_pump:
+                    np.multiply(q_pump_cap, pump_on, out=q_pump)
+                else:
+                    np.subtract(h, bottom_m + 0.12, out=q_pump)
+                    np.maximum(q_pump, 0.0, out=q_pump)
+                    q_pump *= area_det / ds
+                    np.minimum(q_pump, q_pump_cap, out=q_pump)
+                    q_pump[~pump_on] = 0.0
 
                 np.add(q_grav, q_pump, out=tot_out)
-                tot_out += q_ovf
-                np.subtract(h, bottom_m, out=max_out)
-                max_out *= area_det / ds
-                max_out += qi
-                if not with_flap_gate:
-                    max_out += q_back
+                spills = highest > top_wall_m
+                if spills:
+                    np.subtract(h, top_wall_m, out=q_ovf)
+                    np.maximum(q_ovf, 0.0, out=q_ovf)
+                    q_ovf *= c_ovf * np.sqrt(q_ovf)
+                    tot_out += q_ovf
+                if spills or not full_storage:
+                    np.subtract(h, bottom_m, out=max_out)
+                    max_out *= area_det / ds
+                    max_out += qi
+                    over = (tot_out > max_out) & (tot_out > 1e-12)
+                    if over.any():
+                        limited = np.maximum(0.0, max_out[over])
+                        sc_q = limited / tot_out[over]
+                        q_grav[over] *= sc_q
+                        q_pump[over] *= sc_q
+                        if spills:
+                            q_ovf[over] *= sc_q
+                        tot_out[over] = limited
+                if spills:
+                    vol_ovf += q_ovf * ds
 
-                over = (tot_out > max_out) & (tot_out > 1e-12)
-                if np.any(over):
-                    sc_q = np.maximum(0.0, max_out[over]) / tot_out[over]
-                    q_grav[over] *= sc_q
-                    q_pump[over] *= sc_q
-                    q_ovf[over] *= sc_q
-                    tot_out[over] = np.maximum(0.0, max_out[over])
-
-                h_dyn = np.maximum(2.2, max(ht, top_wall_m + 0.40) - h) + 1.15
-                p_kw = (9.80665 / eta_pump) * q_pump * h_dyn
+                h_dyn = np.maximum(2.2, max(ht, pump_outlet) - h) + 1.15
+                p_kw = power_factor * q_pump * h_dyn
                 np.maximum(peak_kw, p_kw, out=peak_kw)
                 energy_kwh += p_kw * (ds / 3600.0)
 
-                if with_flap_gate:
-                    h += ((qi - tot_out) * ds) * inv_area
-                else:
-                    h += ((qi + q_back - tot_out) * ds) * inv_area
-                    vol_back += q_back * ds
+                h += ((qi - tot_out) * ds) * inv_area
                 np.maximum(h_peak, h, out=h_peak)
 
                 vol_grav += q_grav * ds
                 vol_pump += q_pump * ds
-                vol_ovf += q_ovf * ds
 
             return [
-                _format_candidate_record(
-                    cand_specs[i][0],
-                    cand_specs[i][1],
-                    cand_specs[i][2],
-                    cand_specs[i][3],
-                    cand_specs[i][4],
-                    cand_specs[i][5],
+                dict(
                     h_end=float(h[i]),
                     h_peak=float(h_peak[i]),
                     vol_in=vol_in,
                     vol_grav=float(vol_grav[i]),
-                    vol_back=float(vol_back[i]),
+                    vol_back=0.0,
                     vol_pump=float(vol_pump[i]),
                     vol_ovf=float(vol_ovf[i]),
                     energy_kwh=float(energy_kwh[i]),
                     peak_pump_kw=float(peak_kw[i]),
-                    with_flap_gate=with_flap_gate,
                 )
                 for i in range(mc)
             ]
 
         # Scalar fallback (also used for single-candidate `no_flap_baseline`)
-        out_recs: list[dict[str, Any]] = []
+        out_recs: list[dict[str, float]] = []
         for vol_m3, w_cr, p_st, p_sp, dn_mm, q_p_cap in cand_specs:
             area_det_s = max(10.0, vol_m3 / eff_depth_m)
             dn_m_s = float(dn_mm) / 1000.0
@@ -7048,16 +7060,24 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
                 v_gr += qg * ds
                 v_pm += qp * ds
                 v_ov += qo * ds
-            out_recs.append(
-                _format_candidate_record(
-                    vol_m3, w_cr, p_st, p_sp, dn_mm, q_p_cap,
-                    h_end=h_s, h_peak=h_pk_s, vol_in=v_in, vol_grav=v_gr,
-                    vol_back=v_bk, vol_pump=v_pm, vol_ovf=v_ov,
-                    energy_kwh=en_kwh, peak_pump_kw=pk_kw,
-                    with_flap_gate=with_flap_gate,
-                )
-            )
+            out_recs.append(dict(
+                h_end=h_s, h_peak=h_pk_s, vol_in=v_in, vol_grav=v_gr,
+                vol_back=v_bk, vol_pump=v_pm, vol_ovf=v_ov,
+                energy_kwh=en_kwh, peak_pump_kw=pk_kw,
+            ))
         return out_recs
+
+    def _simulate_batch(
+        cand_specs: Sequence[tuple[float, float, float, float, int, float]],
+        *,
+        forcing: tuple[list[float], list[float], list[float]],
+        with_flap_gate: bool = True,
+    ) -> list[dict[str, Any]]:
+        metrics = _simulate_metrics(cand_specs, forcing=forcing, with_flap_gate=with_flap_gate)
+        return [
+            _format_candidate_record(*cand, **stats, with_flap_gate=with_flap_gate)
+            for cand, stats in zip(cand_specs, metrics, strict=True)
+        ]
 
     # Build full candidate design space
     vol_base = max(180.0, total_storm_vol_m3)
@@ -7126,45 +7146,63 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
                 rep_specs.append((v_c, w_c, ps_c, pp_c, dn_c, qp_c))
             cand_to_rep_idx.append(r_idx)
 
+        fine_grid = _subdivisions(10.0)
+        fine_forcing = _build_substep_forcing(fine_grid)
         if total_dur_min > 240.0 and len(rep_specs) > 32:
-            # Coarse-to-fine vectorized batch pruning for long 24h storms (`< 25 ms` total!)
+            # Identical interval counts, including any short final interval, imply identical
+            # midpoint tides, step lengths and inflows within this one storm.
             coarse_dt = max(120.0, (total_dur_min * 60.0) / 360.0)
-            coarse_res = _simulate_batch(rep_specs, max_sub_dt_s=coarse_dt, with_flap_gate=True)
-            expanded_coarse: list[tuple[int, dict[str, Any]]] = []
-            for c_i, (v_c, w_c, ps_c, pp_c, dn_c, qp_c) in enumerate(all_cands):
-                base_r = coarse_res[cand_to_rep_idx[c_i]]
-                if base_r["min_freeboard_m"] >= req_freeboard - 0.12 and base_r["total_overflow_volume_m3"] <= 5.0:
-                    flap_c = 12000.0 + 38.0 * float(dn_c) + 0.022 * float(dn_c * dn_c)
-                    base_flap = 12000.0 + 38.0 * float(base_r["flap_gate_dn_mm"]) + 0.022 * float(base_r["flap_gate_dn_mm"] ** 2)
-                    adj_capex = base_r["capex_cny"] - base_flap + flap_c
-                    expanded_coarse.append((c_i, {**base_r, "capex_cny": adj_capex, "flap_gate_dn_mm": dn_c}))
+            coarse_grid = _subdivisions(coarse_dt)
+            coarse_forcing = fine_forcing if coarse_grid == fine_grid else _build_substep_forcing(coarse_grid)
+            # Keep all raw metrics, but round only the four values used for ranking.
+            # The selected designs still receive the full feasibility and mass-balance checks.
+            coarse_res = _simulate_metrics(rep_specs, forcing=coarse_forcing)
+            expanded_coarse: list[tuple[float, float, int]] = []
+            for c_i, cand in enumerate(all_cands):
+                idx = cand_to_rep_idx[c_i]
+                stats = coarse_res[idx]
+                if round(top_wall_m - stats["h_peak"], 4) >= req_freeboard - 0.12 and round(stats["vol_ovf"], 6) <= 5.0:
+                    vol, _, _, _, dn, cap = rep_specs[idx]
+                    cost = round(_capex(vol, dn, cap, stats["peak_pump_kw"]), 2)
+                    adj_capex = cost - _flap_cost(dn) + _flap_cost(cand[4])
+                    expanded_coarse.append((adj_capex, round(stats["energy_kwh"], 4), c_i))
 
-            expanded_coarse.sort(key=lambda it: (it[1]["capex_cny"], it[1]["pumping_energy_kwh"]))
+            expanded_coarse.sort()
             fine_indices: list[int] = []
             best_en = float("inf")
-            for c_i, cr in expanded_coarse:
-                if cr["pumping_energy_kwh"] < best_en - 1e-4 or len(fine_indices) < 12:
+            for _, energy, c_i in expanded_coarse:
+                if energy < best_en - 1e-4 or len(fine_indices) < 12:
                     fine_indices.append(c_i)
-                    best_en = min(best_en, cr["pumping_energy_kwh"])
+                    best_en = min(best_en, energy)
                 if len(fine_indices) >= 24:
                     break
             if not fine_indices:
                 fine_indices = list(range(min(16, len(all_cands))))
-            fine_res = _simulate_batch([all_cands[i] for i in fine_indices], max_sub_dt_s=10.0, with_flap_gate=True)
+            # Reuse only full matches of every inflow, duration, tidal stage and design field.
+            # A shortened last interval or a shared hydraulic representative with another
+            # pipe diameter requires its own fine run. Preserve the single-design scalar path.
+            if len(fine_indices) >= 2 and fine_forcing is coarse_forcing and all(
+                all_cands[i] == rep_specs[cand_to_rep_idx[i]] for i in fine_indices
+            ):
+                fine_res = [
+                    _format_candidate_record(*all_cands[i], **coarse_res[cand_to_rep_idx[i]]) for i in fine_indices
+                ]
+            else:
+                fine_res = _simulate_batch([all_cands[i] for i in fine_indices], forcing=fine_forcing)
             for sim in fine_res:
                 if sim["feasible"]:
                     feasible_designs.append(sim)
                 elif best_infeasible_cand is None or sim["min_freeboard_m"] > best_infeasible_cand["min_freeboard_m"]:
                     best_infeasible_cand = sim
         else:
-            rep_res = _simulate_batch(rep_specs, max_sub_dt_s=10.0, with_flap_gate=True)
+            rep_res = _simulate_batch(rep_specs, forcing=fine_forcing)
             for c_i, (v_c, w_c, ps_c, pp_c, dn_c, qp_c) in enumerate(all_cands):
                 base_r = rep_res[cand_to_rep_idx[c_i]]
                 if base_r["flap_gate_dn_mm"] == dn_c:
                     sim = base_r
                 else:
-                    flap_c = 12000.0 + 38.0 * float(dn_c) + 0.022 * float(dn_c * dn_c)
-                    base_flap = 12000.0 + 38.0 * float(base_r["flap_gate_dn_mm"]) + 0.022 * float(base_r["flap_gate_dn_mm"] ** 2)
+                    flap_c = _flap_cost(dn_c)
+                    base_flap = _flap_cost(base_r["flap_gate_dn_mm"])
                     new_capex = round(base_r["capex_cny"] - base_flap + flap_c, 2)
                     new_lc = round(new_capex + design_storms_lifecycle * electricity_cny_kwh * base_r["pumping_energy_kwh"], 2)
                     sim = {**base_r, "flap_gate_dn_mm": int(dn_c), "capex_cny": new_capex, "lifecycle_cost_cny": new_lc}
@@ -7186,7 +7224,7 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
                 )
                 for mul_v in (1.25, 1.60, 2.10)
             ]
-            fb_res = _simulate_batch(fb_specs, max_sub_dt_s=10.0, with_flap_gate=True)
+            fb_res = _simulate_batch(fb_specs, forcing=fine_forcing)
             evaluated_count += len(fb_res)
             for sim_fb in fb_res:
                 if sim_fb["feasible"]:
@@ -7196,7 +7234,7 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
                     best_infeasible_cand = sim_fb
     elif all_cands:
         # Evaluate 1 diagnostic candidate so infeasible report includes concrete water-level diagnostics
-        diag_res = _simulate_batch([all_cands[-1]], max_sub_dt_s=15.0, with_flap_gate=True)
+        diag_res = _simulate_batch([all_cands[-1]], forcing=_build_substep_forcing(_subdivisions(15.0)))
         evaluated_count = 1
         best_infeasible_cand = diag_res[0] if diag_res else None
 
@@ -7249,7 +7287,7 @@ def optimize_storm_detention_and_outfall(spec: Mapping[str, Any] | None = None) 
                 optimal["pump_capacity_m3_s"],
             )
         ],
-        max_sub_dt_s=10.0,
+        forcing=fine_forcing,
         with_flap_gate=False,
     )[0]
 

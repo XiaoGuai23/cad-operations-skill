@@ -1840,6 +1840,13 @@ def _containment_check(summary: dict[str, Any], *, project: bool = False) -> dic
 
 def _record_workflow(checks: list[dict[str, Any]], workflow: dict[str, Any], digest: str, *, formal: bool) -> None:
     """Fold the executable preflight into the required geometry check, preserving its prior findings."""
+    style = workflow["inspection"]["engineering_style"]
+    native = next(c for c in checks if c["id"] == "native_editability")
+    native["evidence"] = {**native["evidence"], "engineering_style": style}
+    if style["status"] != "passed":
+        native["status"] = "failed"
+        native["missing_evidence"].append("engineering_style")
+        native["summary_zh"] += " " + "、".join(i["message"] for i in style["issues"][:3])
     row = next(c for c in checks if c["id"] == "geometry_and_dimension_truth")
     state = workflow.get("status")
     if state not in ("passed", "pending_confirmation"):
@@ -1861,6 +1868,31 @@ def _record_workflow(checks: list[dict[str, Any]], workflow: dict[str, Any], dig
 def _review_digest(review: dict[str, Any]) -> str:
     data = {k: v for k, v in review.items() if k != "acceptance"}
     return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _delivery_style_problem(delivery: dict, expected: dict) -> str | None:
+    """Bind both inspections to the caller's mode, never to a hint from the drawing."""
+    if delivery.get("verification_backend") == "opensource_vector_closed_loop":
+        container = delivery
+    else:
+        checks = delivery.get("checks")
+        container = checks.get("dxf_readback_equivalence") if isinstance(checks, dict) else None
+    pair = container.get("engineering_style") if isinstance(container, dict) else None
+    incomplete = False
+    for side in ("source", "readback"):
+        proof = pair.get(side) if isinstance(pair, dict) else None
+        if not isinstance(proof, dict):
+            incomplete = True
+            continue
+        if (("status" in proof and proof["status"] != "passed")
+                or ("issues" in proof and proof["issues"] != [])):
+            return f"engineering_style:{side}_failed"
+        if any(key in proof and proof[key] != expected[key] for key in ("mode", "presentation")):
+            return "engineering_style:request_mismatch"
+        if (proof.get("schema") != expected["schema"]
+                or not all(key in proof for key in ("status", "issues", "mode", "presentation"))):
+            incomplete = True
+    return "engineering_style" if incomplete else None
 
 
 _ACCEPTANCE_DOMAIN = "cad-local-acceptance/v1"
@@ -1919,6 +1951,7 @@ def run_unified_acceptance(
     target_dxf: Path | str,
     *,
     tier: AcceptanceTier = "light",
+    presentation: str | None = None,
     baseline_dxf: Path | str | None = None,
     frame: Path | str | None = None,
     dimension_baseline: Path | str | None = None,
@@ -2005,6 +2038,11 @@ def run_unified_acceptance(
     # A supplied template owns its layer conventions. Corrupt text and
     # detached dimensions are still checked on every sheet.
     sheet_errors, sheet_reviews = inspect_sheet_integrity(doc, mechanical=False if frame is not None else None)
+    if presentation is not None:
+        from ..drawing_modes import validate_presentation
+        validate_presentation(presentation)
+        sheet_reviews = [item for item in sheet_reviews if item["code"] not in {
+            "MECHANICAL_OBJECT_COLOR", "MECHANICAL_DIMENSION_COLOR", "MECHANICAL_DEFAULT_COLOR"}]
 
     bound_artifacts: dict[str, dict[str, Any]] = {
         "target_dxf": {
@@ -2941,7 +2979,7 @@ def run_unified_acceptance(
         dxf_path, spec_path=resolved_spec_file, baseline=resolved_baseline,
         dimension_baseline=Path(dimension_baseline).expanduser().resolve(strict=True) if dimension_baseline else None,
         frame=Path(frame).expanduser().resolve(strict=True) if frame else None, formal=tier == "delivery",
-        document=release_input if release_input else doc,
+        document=release_input if release_input else doc, presentation=presentation,
     )
     _record_workflow(checks, workflow, dxf_sha, formal=tier == "delivery")
 
@@ -3260,10 +3298,6 @@ def run_unified_acceptance(
         if raw_deliv_data.get("origin") == "controlled_pipeline" and workflow["origin"] != "controlled_pipeline":
             fresh_deliv.update(fresh=False, status="failed", reason="controlled origin is not verified locally")
             fresh_deliv["mismatches"].append("delivery:unverified_origin")
-        if (fresh_deliv.get("status") == "passed" and raw_deliv_data.get("delivery_allowed") is True
-                and raw_deliv_data.get("acceptance_review_sha256") != _review_digest(workflow)):
-            fresh_deliv.update(fresh=False, status="failed", reason="source review differs")
-            fresh_deliv["mismatches"].append("delivery:changed_source_review")
         if driver_preference != "opensource" and fresh_deliv.get("status") == "passed":
             requested = {"autocad", "zwcad", "gstarcad"} if driver_preference == "auto" else {driver_preference}
             saved_driver = raw_deliv_data.get("driver")
@@ -3274,8 +3308,22 @@ def run_unified_acceptance(
                 and not matches_viewport_evidence(doc, dxf_path, raw_deliv_data)):
             fresh_deliv.update(fresh=False, status="failed", reason="missing or changed viewport projection")
             fresh_deliv["mismatches"].append("viewport_content:recheck_required")
+        if fresh_deliv["fresh"] and fresh_deliv.get("status") == "passed":
+            problem = _delivery_style_problem(raw_deliv_data, workflow["inspection"]["engineering_style"])
+            if problem == "engineering_style":
+                # Intact older copies are useful diagnostics, never a current approval.
+                fresh_deliv["status"] = "pending_confirmation"
+                fresh_deliv["missing_evidence"].append(problem)
+            elif problem:
+                fresh_deliv.update(fresh=False, status="failed", reason="drawing style verification differs")
+                fresh_deliv["mismatches"].append(problem)
+        if (fresh_deliv.get("status") == "passed" and raw_deliv_data.get("delivery_allowed") is True
+                and raw_deliv_data.get("acceptance_review_sha256") != _review_digest(workflow)):
+            fresh_deliv.update(fresh=False, status="failed", reason="source review differs")
+            fresh_deliv["mismatches"].append("delivery:changed_source_review")
+        missing = fresh_deliv.get("missing_evidence", ())
         if (
-            (not fresh_deliv["fresh"] or "local_delivery_receipt" in fresh_deliv.get("missing_evidence", ()))
+            (not fresh_deliv["fresh"] or "local_delivery_receipt" in missing or "engineering_style" in missing)
             and supersede_stale_acceptance
             and delivery_evidence_path is None
             and should_run_native
@@ -3315,7 +3363,9 @@ def run_unified_acceptance(
                     "applicable": True,
                     "status": "failed",
                     "summary_zh": (
-                        f"正式交付证据链已随文件改动失效：{', '.join(fresh_deliv['mismatches'])}"
+                        "旧记录中的源图或 DWG 回读制图检查未通过，或制图模式与本次要求不一致，请重新验收。"
+                        if any(m.startswith("engineering_style:") for m in fresh_deliv["mismatches"])
+                        else f"正式交付证据链已随文件改动失效：{', '.join(fresh_deliv['mismatches'])}"
                     ),
                     "evidence": {"freshness": fresh_deliv, "delivery_evidence": raw_deliv_data},
                     "missing_evidence": list(ALL_FORMAL_DELIVERY_CHECKS),
@@ -3386,6 +3436,8 @@ def run_unified_acceptance(
         _deliv_kw: dict[str, Any] = (
             {"dxf_doc": doc} if "dxf_doc" in inspect.signature(run_formal_delivery_verification).parameters else {}
         )
+        if presentation is not None:
+            _deliv_kw["presentation"] = presentation
         if explicit_deliv_dir is not None:
             _deliv_kw.update(output_stem=eff_out_stem, evidence_filename=eff_ev_filename)
         # Work on a private pair until the *last* required check passes.
@@ -3408,6 +3460,10 @@ def run_unified_acceptance(
                 if deliv_rep["status"] == "passed":
                     phase = "receipt"
                     check_candidate(deliv_rep, stage, eff_ev_filename, dxf_path, dxf_sha)
+                    problem = _delivery_style_problem(deliv_rep, workflow["inspection"]["engineering_style"])
+                    if problem:
+                        phase = "engineering_style"
+                        raise ValueError(problem)
                     if requested_layouts is not None and requested_layouts != deliv_rep.get("plot_layouts"):
                         raise ValueError("Delivery layout selection differs")
                     if not matches_viewport_evidence(doc, dxf_path, deliv_rep):
@@ -3520,6 +3576,8 @@ def run_unified_acceptance(
             formal["summary_zh"] = "原生 CAD 交付证据待确认。请查看缺失项和驱动核验记录。"
     if "local_delivery_receipt" in formal["missing_evidence"]:
         formal["summary_zh"] = "现有交付记录缺少本机核验凭据或来自其他环境，须重新执行完整交付验收。"
+    elif "engineering_style" in formal["missing_evidence"]:
+        formal["summary_zh"] = "源图和 DWG 回读的制图检查未完整通过，请按本次制图模式重新执行交付验收。"
     elif "layer_state_check" in formal["missing_evidence"]:
         formal["summary_zh"] = "旧交付证据缺少图层状态比对，请重新执行交付验收。"
     elif "edit_geometry_check" in formal["missing_evidence"]:
@@ -3885,7 +3943,12 @@ def _verify_workflow(payload: dict, verified: dict[str, Path], mismatches: list[
             target, spec_path=resolve_spec_path(target, verified.get("drawing_spec")),
             baseline=verified.get("baseline_dxf"), dimension_baseline=verified.get("dimension_baseline"),
             frame=verified.get("sheet_frame"), formal=tier == "delivery",
+            presentation=review["inspection"]["engineering_style"]["presentation"],
         )
+        if not _same_json_evidence(actual["inspection"]["engineering_style"],
+                                   indexed["native_editability"]["evidence"]["engineering_style"]):
+            mismatches.append("workflow:changed_engineering_style")
+            return
         if _review_digest(actual) != summary["review_sha256"]:
             mismatches.append("workflow:changed_review")
             return
@@ -4150,12 +4213,17 @@ def verify_acceptance_report_freshness(
                 if formal_passed:
                     if state["status"] != "passed":
                         mismatches.append("formal_dwg_pdf_delivery:unverified_result")
+                    elif not mismatches:
+                        expected_style = payload["workflow"]["inspection"]["engineering_style"]
+                        problem = _delivery_style_problem(delivery, expected_style)
+                        if problem:
+                            mismatches.append(f"delivery_evidence:{problem}")
                     embedded = formal.get("evidence")
                     if not isinstance(embedded, dict) or not _same_json_evidence(
                         {k: v for k, v in embedded.items() if k != "evidence_path"}, delivery,
                     ):
                         mismatches.append("formal_dwg_pdf_delivery:evidence_mismatch")
-            except (OSError, TypeError, ValueError):
+            except (KeyError, OSError, TypeError, ValueError):
                 mismatches.append("formal_dwg_pdf_delivery:invalid_delivery_evidence")
 
     if isinstance(quality, dict) and "quality_rules" in verified and "target_dxf" in verified:

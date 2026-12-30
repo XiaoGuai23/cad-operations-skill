@@ -116,6 +116,11 @@ def test_invisible_mapped_hole_cannot_be_replaced_by_a_different_circle(tmp_path
 def test_plotted_requirements_allow_nonplot_construction_but_still_detect_damage(tmp_path, redraw):
     doc, label = revision(redraw)
     doc.layers.get(label.dxf.layer).lock()
+    locked = review(tmp_path, doc, redraw)
+    assert locked["reference"]["reconstruction"]["status"] == "passed"
+    assert "LOCKED_CONTENT" in {i["code"] for i in locked["issues"]}
+    assert not locked["delivery_allowed"]
+    doc.layers.get(label.dxf.layer).unlock()
     doc.layers.add("Construction").dxf.plot = 0
     line = doc.modelspace().add_line((0, 0), (12, 20), dxfattribs={"layer": "Construction"})
     good = review(tmp_path, doc, redraw)

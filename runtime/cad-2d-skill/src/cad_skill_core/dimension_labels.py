@@ -9,9 +9,21 @@ from ezdxf.render.dim_base import format_text
 
 
 _KINDS = ("linear", "aligned", "angular", "diameter", "radius", "angular_3p", "ordinate")
+# ARC_DIMENSION shares subtype 5 with ordinary angular dimensions in older
+# DXFs. A jogged radius also has different definition points from a radius.
+SPECIAL_DIMENSIONS = {
+    "ARC_DIMENSION": ("arc_length", "弧长"),
+    "LARGE_RADIAL_DIMENSION": ("large_radius", "大半径折弯"),
+}
+NATIVE_DIMENSIONS = frozenset({"DIMENSION", *SPECIAL_DIMENSIONS})
 _PLAIN = re.compile(
     r"(?P<count>[1-9][0-9]*[×xX]\s*)?(?P<symbol>%%[cC]|[⌀ΦφØ∅R])?(?P<number>[+-]?[0-9]+(?:[.,][0-9]+)?)"
 )
+
+
+def special_dimension_message(kind, handle) -> str:
+    return (f"原生{SPECIAL_DIMENSIONS[kind][1]}标注 #{handle}（{kind}）的量值和关联几何"
+            "暂不能自动核实，须人工复核，禁止正式交付")
 
 
 def use_measured_text(dim, *, tolerance_suffix: str = "", allow_display_rounding: bool = False) -> bool:
@@ -21,7 +33,7 @@ def use_measured_text(dim, *, tolerance_suffix: str = "", allow_display_rounding
     placeholder must represent exactly its original, formatted nominal.
     A supplied tolerance must come from the formatted source dimension.
     """
-    if dim.dimtype not in (0, 1, 3, 4):
+    if dim.dxftype() != "DIMENSION" or dim.dimtype not in (0, 1, 3, 4):
         return False
     raw = dim.dxf.get("text", "") or ""
     if tolerance_suffix and (not raw.endswith(tolerance_suffix) or "<>" in tolerance_suffix):
@@ -76,6 +88,8 @@ def use_measured_text(dim, *, tolerance_suffix: str = "", allow_display_rounding
 
 def text_mode(dim) -> str:
     """A literal override is still a native dimension. One space hides its value."""
+    if dim.dxftype() in SPECIAL_DIMENSIONS:
+        return "unverified"
     raw = dim.dxf.get("text", "") or ""
     if raw and not raw.strip():
         return "suppressed"
@@ -112,17 +126,22 @@ def dimension_summary(doc) -> dict:
     top_level = 0
     seen = set()
     for scope, entity, part in placed_graphics(doc):
-        if part or entity.dxftype() != "DIMENSION" or id(entity) in seen:
+        entity_type = entity.dxftype()
+        if part or entity_type not in NATIVE_DIMENSIONS or id(entity) in seen:
             continue
         seen.add(id(entity))
         if not scope.startswith("block:"):
             top_level += 1
-        kind = entity.dimtype
-        types[_KINDS[kind] if 0 <= kind < len(_KINDS) else "other"] += 1
+        if entity_type in SPECIAL_DIMENSIONS:
+            types[SPECIAL_DIMENSIONS[entity_type][0]] += 1
+        else:
+            kind = entity.dimtype
+            types[_KINDS[kind] if 0 <= kind < len(_KINDS) else "other"] += 1
         modes[text_mode(entity)] += 1
     return {
         "count": len(seen), "top_level": top_level, "in_blocks": len(seen) - top_level,
         "types": dict(sorted(types.items())), "measured": modes["measured"],
         "overridden": modes["overridden"], "suppressed": modes["suppressed"],
+        **({"unverified": modes["unverified"]} if modes["unverified"] else {}),
         "geometry_association": "not_verified",
     }

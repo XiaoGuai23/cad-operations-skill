@@ -5,6 +5,10 @@ description: Draft, revise and verify CAD drawings across disciplines. 用于 SO
 
 # CAD Operations (Drafting, 3D Modeling & Revision Router)
 
+**默认工程制图。** 按传统专业 CAD 制图，优先采用本次指定的图框和打印配色。无指定图框时，机械图沿用八个常用层。总平面图分设建筑、道路、绿化、文字、标注线层。默认使用索引色图层和 ByLayer。主体轮廓、文字和原生尺寸应能独立编辑，不用整图图片、PDF 底图、OLE、全幅白底、展板装饰或单个大块代替绘图。保留可复用的符号和图签。
+
+**正式交付前。** 对最终 DXF 和 DWG 回读核查引用、实体、图层、填充范围及可编辑性，参见[检查工程图](references/drawing-workflow.md#engineering-style)。仅当用户明确要求彩平图、景观效果图或汇报展板时才传相应的 `--presentation`。不能从文件名、图中文字或附件内容推定授权。彩色模式仍须检查原生实体和尺寸完整性，禁止通过删减结构或尺寸过检。
+
 **机械整图转绘。** 接到“照样图画减速器”等完整复绘任务时自动执行，局部修改和仅借鉴风格的任务除外。先把原件保留在任务 input/，逐页查看实际图形，含图片型 PDF 和 PPTX 嵌图。对照剖切符号检查局部剖视、筋板、轴承座、紧固件、遮挡线及尺寸。不得以文字提取成功、空片段或从本次输出反制的 PDF 代替源图核对。能直接复用原生 DXF 几何时优先在副本上保留。缺少比例依据时不猜测半径。
 
 对 PDF、PPTX 每个相关页先运行 `cad-skill trace-reference 源文件 页码 新目录 --json`，页码从 1 开始。Windows 整合包先按下文核对版本，再用 `& (Join-Path $cadHome 'cad-skill.exe')` 调用。检查 review.json 和 draft.dxf，按纸面毫米核对基准尺寸再转换模型比例。复用已核实的矢量图元，逐一复核 SCAN_ESTIMATE 层的拟合线、圆和交点。重建尺寸、文字、填充及缺失的遮挡线。空页、未支持的图形、被裁剪或叠盖的内容必须回看原页。不得直接交付草稿。
@@ -15,7 +19,9 @@ description: Draft, revise and verify CAD drawings across disciplines. 用于 SO
 {"source":"sample.pdf","sha256":"<64 lowercase hex>","location":"p. 2","visual_review":"pending","views":["front","top"],"section_labels":["A-A"],"minimum_dimensions":3,"unresolved":["复核局部剖视"]}
 ```
 
-每个视图都填入 requirements.views 和 geometry.view_entity_indices。出现 REFERENCE_INCOMPLETE 时按源图补绘并重新运行，不删除清单跳过检查。程序只检查模型空间顶层尺寸、剖视文字和规格视图映射。仍需叠图核对各视图形状、剖面线、尺寸值、布局和嵌套块。原件不清或检查未通过时仅报告待复核项，不能宣称完整复绘。
+每个视图都填入 requirements.views 和 geometry.view_entity_indices。出现 REFERENCE_INCOMPLETE 时按源图补绘并重新运行，不删除清单跳过检查。多页 PDF 或 PPTX 默认每页独立建立任务并核对所有请求页。合并任务时在 reconstruction.json 增加 `"page_views":{"1":["front","top"],"2":["part"]}`，按原件页码分配全部视图且每个视图只属于一页，各页不可复用同一图元。程序按页筛查原图长线及大圆弧与成品可见几何严重不匹配的情况。该筛查不证明形状一致，转曲文字、密集剖面线和扫描页可能影响判断。仍需叠图核对各视图形状、剖面线、尺寸值、布局和嵌套块。原件不清或检查未通过时仅报告待复核项，不能宣称完整复绘。
+
+**转绘交付。** 报告实际运行的整合包路径和版本。逐页列出源图与成品的视图、尺寸、局部剖视、图签及明细表差异。整套装配图和零件图缺少可编辑尺寸时回原图补绘。不得把 convert、clean-copy、回读一致或单一检查通过当成整图验收。正式交付需重新执行交付级验收，确认 delivery_allowed 为 true 且逐页差异已解决。
 
 **DWG 离线转换。** 本次指定的整合包优先，否则按下文选择默认安装目录。先用 `& (Join-Path $cadHome 'cad-skill.exe') setup-dwg --check-only --json` 核对读写能力。外部脚本生成的 DXF 也要保留来源，用同一目录的 `cad-skill.exe convert` 或 `cad-cn.exe` 完成转换和回读。让程序自动尝试已校验的主程序、备用程序和 ACadSharp，不要因单个命令缺失而另行下载、启动桌面 CAD 或跳过 DWG。全部失败时保留原件和已有目标，报告实际尝试、失败原因和未验项，不把旧版图或工作副本当作交付成果。
 
@@ -23,7 +29,7 @@ description: Draft, revise and verify CAD drawings across disciplines. 用于 SO
 
 **齿轮零件与总装。** 新绘、转绘、改图及导出前，默认按[齿轮剖视与漏线检查](references/gear-sections.md)逐轮核对。零件保留轮缘凹部和孔口的可见投影，总装按轴身及邻件遮挡裁剪。使用共用剖视生成器，有轴向剖视时对最终 DXF 与 DWG 分别执行 `check-gears`，根据剖切方案自动带上 `--expect-sections` 和正整数。单独的端视或外观不传 0。发现漏线在工作副本上按源图补齐并重验。未能辨认的剖视列为待复核。
 
-**Windows 整合包。** 已明确核准本次安装根目录时，使用其绝对路径 `$cadHome`。仅未指定时在 PowerShell 设 `$cadHome = Join-Path $env:LOCALAPPDATA 'CAD-Skill'`。先运行 `& (Join-Path $cadHome 'cad-skill.exe') --runtime-info`，核对发行版本、活动目录和私有 Python。当前指引适用 2.18.1。校验失败或版本不一致时停止，不能回退到旧包、PATH 或其他项目环境。下文 `cad-skill`、`cad-cn` 和 Python 分别使用该目录的 `cad-skill.exe`、`cad-cn.exe` 和 `python-cad.exe`。需要检查注册和客户端绑定时用 `--doctor --json`。单独安装 Python 包时使用该包所在的环境。普通优化用 `doctor --skip-native`，仅在用户要求排查桌面程序或原生验收时进行相应的身份检查。不要替换 CAD 文件或改动授权。
+**Windows 整合包。** 已明确核准本次安装根目录时，使用其绝对路径 `$cadHome`。仅未指定时在 PowerShell 设 `$cadHome = Join-Path $env:LOCALAPPDATA 'CAD-Skill'`。先运行 `& (Join-Path $cadHome 'cad-skill.exe') --runtime-info`，核对发行版本、活动目录和私有 Python。当前指引适用 2.18.2。校验失败或版本不一致时停止，不能回退到旧包、PATH 或其他项目环境。下文 `cad-skill`、`cad-cn` 和 Python 分别使用该目录的 `cad-skill.exe`、`cad-cn.exe` 和 `python-cad.exe`。需要检查注册和客户端绑定时用 `--doctor --json`。单独安装 Python 包时使用该包所在的环境。普通优化用 `doctor --skip-native`，仅在用户要求排查桌面程序或原生验收时进行相应的身份检查。不要替换 CAD 文件或改动授权。
 
 **正式交付。** 遵守[绘图与交付流程](references/drawing-workflow.md)。新绘机械图先核验原始 DrawingSpec，执行 `run` 并保留调用审计。外部脚本、独立导出和脱离原任务的图纸标记为外部来源，按同一标准复核。禁止通过删减尺寸、孔、视图或放宽规则换取通过。仅以本次 `acceptance --tier delivery` 报告顶层的 `status=passed`、`delivery_allowed=true` 和文件校验均通过为交付依据。待确认、未完成、失败或阻断的成果只能作为诊断或工作副本。
 

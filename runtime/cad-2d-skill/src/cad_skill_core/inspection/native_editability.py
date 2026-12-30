@@ -3,6 +3,8 @@ from collections import Counter
 
 from ezdxf.lldxf import const
 
+from ..dimension_labels import SPECIAL_DIMENSIONS, dimension_summary, special_dimension_message
+
 _GEOMETRY = frozenset({
     "LINE", "RAY", "XLINE", "ARC", "CIRCLE", "ELLIPSE", "LWPOLYLINE",
     "POLYLINE", "SPLINE", "HATCH", "MPOLYGON", "SOLID", "TRACE", "3DFACE",
@@ -133,6 +135,10 @@ def inspect_native_editability(doc, *, require_geometry: bool = True, allow_dime
             counts[kind] += 1
             if kind in _REFERENCES or kind.startswith(("TCH_", "TDB")):
                 findings.append({**location, "code": "non_native_reference"})
+            elif kind in SPECIAL_DIMENSIONS:
+                native[kind] += 1
+                findings.append({**location, "code": "special_dimension_requires_review",
+                                 "message_zh": special_dimension_message(kind, entity.dxf.handle)})
             elif kind in _GEOMETRY or kind in _ANNOTATION:
                 native[kind] += 1
             else:
@@ -145,8 +151,6 @@ def inspect_native_editability(doc, *, require_geometry: bool = True, allow_dime
         require_geometry = False
     if not geometries and (require_geometry or not native):
         findings.append({"code": "no_native_geometry"})
-    from ..dimension_labels import dimension_summary
-
     return {
         "passed": not findings,
         "native_dimensions": dimension_summary(doc),

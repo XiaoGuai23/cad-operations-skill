@@ -2,7 +2,7 @@
 
 本文档说明 `cad-unified-acceptance/v1` 统一分级验收入口、`cad-delivery-evidence/v1` 正式交付四项文件证据，以及 `examples/public-regressions/` 公开可复现反例集。
 
-使用 Windows 2.18.1 整合包时，在选定安装目录打开 PowerShell，运行 `.\cad-skill.exe --doctor --json` 或 `.\cad-skill.exe --bundle-info`。核对 `bundle_id`、`active`、`runtime`、`python_isolated`、`launcher_integrity` 和 `conversion.offline_engines`。遇到旧指引或客户端入口时查看 `registration`、`bindings` 和 `path_resolution`。在开始菜单的 **CAD Skill Shell** 或同一目录的 `CAD Shell.exe` 中进入项目目录，运行下文示例。专用 PATH 只影响该窗口及子进程。
+使用 Windows 2.18.2 整合包时，在选定安装目录打开 PowerShell，运行 `.\cad-skill.exe --doctor --json` 或 `.\cad-skill.exe --bundle-info`。核对 `bundle_id`、`active`、`runtime`、`python_isolated`、`launcher_integrity` 和 `conversion.offline_engines`。遇到旧指引或客户端入口时查看 `registration`、`bindings` 和 `path_resolution`。在开始菜单的 **CAD Skill Shell** 或同一目录的 `CAD Shell.exe` 中进入项目目录，运行下文示例。专用 PATH 只影响该窗口及子进程。
 
 `cad-skill convert` 生成工作副本，实际文件见 `output_path`。检查 `engine_attempts`、`engine_id`、`readback_engine_id` 和 `roundtrip_verified`。导出 DWG 必须通过回读，单向导入 DXF 时 `roundtrip_verified=false`。即使往返成功，`artifact_role="working_copy"` 的副本仍为 `delivery_allowed=false`。正式放行须检查与最终文件对应的统一报告，确认 `tier="delivery"`、`status="passed"` 和 `delivery_allowed=true`。
 

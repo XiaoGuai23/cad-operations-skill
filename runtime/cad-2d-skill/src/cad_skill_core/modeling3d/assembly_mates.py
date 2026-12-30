@@ -1363,7 +1363,7 @@ def _collect_narrow_feature_refinement_rays(
 
 
 def _analyze_shell_normals_and_closure(tris: np.ndarray, norms: np.ndarray) -> tuple[np.ndarray, bool]:
-    """Return `(effective_outward_norms, is_open_or_nonmanifold)` in O(F log F) vectorized NumPy."""
+    """Return (outward normals, open/nonmanifold flag), preserving array identity unless flipped."""
     if tris.shape[0] == 0:
         return norms, True
     flat = tris.reshape(-1, 3)
@@ -1556,6 +1556,7 @@ def _check_parts_no_3d_interpenetration(
     parts_map: Mapping[str, tuple[np.ndarray, np.ndarray]],
     *,
     penetration_tol_mm: float = 0.10,
+    normalized_shell_open: Mapping[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Check all 3D part pairs for volumetric rigid interpenetration via Z-ray solid-interval intersection."""
     part_names = sorted(parts_map.keys())
@@ -1574,9 +1575,12 @@ def _check_parts_no_3d_interpenetration(
             float(tr[:, :, 1].max()),
             float(tr[:, :, 2].max()),
         )
-        nm_out, open_flag = _analyze_shell_normals_and_closure(tr, nm_raw)
-        eff_norms[pn] = nm_out
-        is_open_part[pn] = open_flag
+        if normalized_shell_open is None:
+            eff_norms[pn], is_open_part[pn] = _analyze_shell_normals_and_closure(tr, nm_raw)
+        else:
+            # Certification already checked the original winding. Re-applying
+            # its correction to outward normals would invert them a second time.
+            eff_norms[pn], is_open_part[pn] = nm_raw, normalized_shell_open[pn]
 
     collisions: list[dict[str, Any]] = []
     max_pen = 0.0
@@ -4485,6 +4489,8 @@ def _normalize_cert_mates(mates_spec: Any) -> list[MateConstraintSpec]:
 def _measure_generic_mate_feature(
     part_ref: str,
     parts_map: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    *,
+    normalized: bool = False,
 ) -> dict[str, Any]:
     """Measure planar/coaxial 3D feature geometry, supporting both standard selectors and generic cylindrical/planar parts."""
     if "." in part_ref:
@@ -4493,8 +4499,9 @@ def _measure_generic_mate_feature(
         p_name, sel = part_ref, "auto"
     if p_name not in parts_map:
         raise KeyError(f"part {p_name!r} not found in part_meshes ({sorted(parts_map.keys())})")
-    tris, norms_raw = parts_map[p_name]
-    norms, _ = _analyze_shell_normals_and_closure(tris, norms_raw)
+    tris, norms = parts_map[p_name]
+    if not normalized:
+        norms, _ = _analyze_shell_normals_and_closure(tris, norms)
     z_min = float(tris[:, :, 2].min()) if tris.shape[0] > 0 else 0.0
     z_max = float(tris[:, :, 2].max()) if tris.shape[0] > 0 else 0.0
 
@@ -4597,16 +4604,26 @@ def _se3_matrix_about_pivot(
     pivot_xyz: tuple[float, float, float],
 ) -> np.ndarray:
     """Build a 4x4 homogeneous rigid-body transform rotating `(rx, ry, rz)` about `pivot_xyz` + translating `(tx, ty, tz)`."""
-    cx, sx = cos(rx_rad), sin(rx_rad)
-    cy, sy = cos(ry_rad), sin(ry_rad)
-    cz, sz = cos(rz_rad), sin(rz_rad)
-    rx_m = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
-    ry_m = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
-    rz_m = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-    rot = rz_m @ ry_m @ rx_m
+    mat = np.eye(4, dtype=np.float64)
+    if not (rx_rad or ry_rad or rz_rad):
+        mat[:3, 3] = (tx, ty, tz)
+        return mat
+    # Compose only active rotations, preserving the original Rz @ Ry @ Rx order.
+    rot = None
+    if rz_rad:
+        cz, sz = cos(rz_rad), sin(rz_rad)
+        rot = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    if ry_rad:
+        cy, sy = cos(ry_rad), sin(ry_rad)
+        ry_m = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
+        rot = ry_m if rot is None else rot @ ry_m
+    if rx_rad:
+        cx, sx = cos(rx_rad), sin(rx_rad)
+        rx_m = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
+        rot = rx_m if rot is None else rot @ rx_m
+    assert rot is not None
     piv = np.asarray(pivot_xyz, dtype=np.float64)
     trans = piv - (rot @ piv) + np.array([tx, ty, tz], dtype=np.float64)
-    mat = np.eye(4, dtype=np.float64)
     mat[:3, :3] = rot
     mat[:3, 3] = trans
     return mat
@@ -5025,8 +5042,14 @@ def certify_assembly_mates_with_tolerances(
 
     # Normalize shell outward normals once per part
     parts_map: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    shell_open: dict[str, bool] = {}
     for pn, (tr, nm_raw) in parts_map_raw.items():
-        nm_out, _ = _analyze_shell_normals_and_closure(tr, nm_raw)
+        nm_out, shell_open[pn] = _analyze_shell_normals_and_closure(tr, nm_raw)
+        # The shell analyzer returns the original array unless its winding
+        # was reversed. Rigid updates reconstruct normals from the triangles,
+        # so apply that same correction to a copy of the indices as well.
+        if nm_out is not nm_raw:
+            tr = tr[:, [0, 2, 1]]
         parts_map[pn] = (tr, nm_out)
 
     spec_carried_links = False
@@ -5219,6 +5242,7 @@ def certify_assembly_mates_with_tolerances(
     collision_3d = _check_parts_no_3d_interpenetration(
         parts_map,
         penetration_tol_mm=max(0.08, float(geometric_tolerance_mm)),
+        normalized_shell_open=shell_open,
     )
     pair_pen_lookup: dict[tuple[str, str], float] = {}
     for col in collision_3d["collisions"]:
@@ -5240,7 +5264,7 @@ def certify_assembly_mates_with_tolerances(
 
     @lru_cache(maxsize=256)
     def _measure_feature(selector: str) -> dict[str, Any]:
-        return _measure_generic_mate_feature(selector, parts_map)
+        return _measure_generic_mate_feature(selector, parts_map, normalized=True)
 
     for mate in mate_objs_topo:
         p_feat = _measure_feature(mate.parent)
@@ -6127,6 +6151,9 @@ def certify_assembly_mates_with_tolerances(
                     corner_loop_res = res_pn
 
             # Deduplicate nearly-identical candidate poses while preserving deterministic parent order
+            if len(cand_mats) == 1:
+                pose_envelopes[pn] = [_get_or_make_pose_entry(pn, cand_mats[0])]
+                continue
             uniq_entries: list[tuple[tuple[float, ...] | None, list[Any]]] = []
             seen_pkeys: set[tuple[float, ...] | None] = set()
             for cm in cand_mats:
@@ -6251,8 +6278,13 @@ def certify_assembly_mates_with_tolerances(
                                     or (min(ba5, bb5) - max(ba2, bb2)) <= req_pen
                                 ):
                                     continue
+                                # A shallower hit cannot govern this pose or the global
+                                # witness. Keep a rounding margin when removing a bias.
+                                cutoff = max(req_pen, -previous_worst + nom_bias_pen)
+                                if nom_bias_pen:
+                                    cutoff = math.nextafter(cutoff, 0.0)
                                 clr_3d_dir = _eval_cached_pair_clr(
-                                    pa, key_a, ent_a, pb, key_b, ent_b, penetration_cutoff=max(0.0, -previous_worst)
+                                    pa, key_a, ent_a, pb, key_b, ent_b, penetration_cutoff=cutoff,
                                 )
                                 eff_clr_dir = clr_3d_dir + nom_bias_pen
                                 if eff_clr_dir < -(gtol_f + 1e-5) and eff_clr_dir < best_clr:

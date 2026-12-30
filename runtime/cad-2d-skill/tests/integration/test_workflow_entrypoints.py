@@ -181,10 +181,12 @@ def test_allow_pending_never_authorizes_delivery_without_positive_decision(task,
     assert rc == 1 and not json.loads(capsys.readouterr().out)["delivery_allowed"]
 
 
-def test_only_bound_approved_bytes_are_downloadable(tmp_path, monkeypatch):
+@pytest.mark.parametrize("style_fault", [None, "missing", "readback_failed"])
+def test_only_bound_approved_bytes_are_downloadable(tmp_path, monkeypatch, style_fault):
     import ezdxf
     from cad_skill_core.cad_drivers import delivery_evidence
     from cad_skill_core.inspection import _delivery_release
+    from cad_skill_core.inspection.engineering_style import inspect_engineering_style
 
     workspace = tmp_path / "web"
     sandbox = MCPWorkspaceSandbox(workspace)
@@ -206,12 +208,24 @@ def test_only_bound_approved_bytes_are_downloadable(tmp_path, monkeypatch):
         dwg, pdf = output_dir / "part.dwg", output_dir / "part.pdf"
         dwg.write_bytes(b"AC1032" + bytes(128))
         pdf.write_bytes(b"%PDF-1.7\n%%EOF\n")
+        simulated_readback = output_dir / "part-readback.dxf"
+        simulated_readback.write_bytes(source.read_bytes())
+        styles = {"source": inspect_engineering_style(ezdxf.readfile(source)),
+                  "readback": inspect_engineering_style(ezdxf.readfile(simulated_readback))}
+        if style_fault == "readback_failed":
+            styles["readback"]["status"] = "failed"
+        checks = {name: {"id": name, "status": "passed", "missing_evidence": []}
+                  for name in delivery_evidence.ALL_FORMAL_DELIVERY_CHECKS}
+        checks["dwg_reopen_audit"]["readback_dxf_sha256"] = binding(simulated_readback)["sha256"]
         data = {
             "status": "passed", "source_dxf_sha256": binding(source)["sha256"],
-            "driver": {"product_name": "test"}, "missing_evidence": [], "checks": {},
+            "driver": {"product_name": "test"}, "missing_evidence": [], "checks": checks,
+            "verification_backend": "opensource_vector_closed_loop", "plot_layouts": ["Model"],
             "bound_files": {"source_dxf": binding(source), "delivered_dwg": binding(dwg),
                             "delivered_pdf": {**binding(pdf), "page_count": 1}},
         }
+        if style_fault != "missing":
+            data["engineering_style"] = styles
         receipt = output_dir / evidence_filename
         receipt.write_text(json.dumps(data), encoding="utf-8")
         return {**data, "evidence_path": str(receipt)}
@@ -230,6 +244,11 @@ def test_only_bound_approved_bytes_are_downloadable(tmp_path, monkeypatch):
         target, tier="delivery", driver_preference="opensource", run_native_delivery=True,
         output_report_path=out,
     )
+    if style_fault:
+        assert report["status"] == "failed" and not report["delivery_allowed"]
+        assert report["checks_by_id"]["formal_dwg_pdf_delivery"]["evidence"]["failed_stage"] == "engineering_style"
+        assert not (root / "part.dwg").exists() and not (root / "part.pdf").exists()
+        return
     assert report["status"] == "passed", report["checks_by_id"]["formal_dwg_pdf_delivery"]
 
     def publish():

@@ -23,6 +23,40 @@ def _sheet(directory):
     return target
 
 
+@pytest.mark.parametrize("opensource", [False, True])
+def test_both_style_inspections_must_match_in_the_backend_evidence_location(opensource):
+    from cad_skill_core.inspection.engineering_style import inspect_engineering_style
+
+    doc = ezdxf.new("R2018")
+    doc.modelspace().add_circle((5, 5), 4)
+    expected = inspect_engineering_style(doc)
+    assert expected["status"] == "passed"
+    check = acceptance._delivery_style_problem
+    pair = {"source": expected.copy(), "readback": expected.copy()}
+    nested = {}
+    record = {"checks": {"dxf_readback_equivalence": nested}}
+    if opensource:
+        record["verification_backend"] = "opensource_vector_closed_loop"
+    location, other = (record, nested) if opensource else (nested, record)
+    other["engineering_style"] = copy.deepcopy(pair)
+    assert check(record, expected) == "engineering_style"
+    location["engineering_style"] = pair
+    assert check(record, expected) is None
+    for side in ("source", "readback"):
+        del pair[side]
+        assert check(record, expected) == "engineering_style"
+        for field in ("schema", "mode", "presentation", "status", "issues"):
+            pair[side] = {k: v for k, v in expected.items() if k != field}
+            assert check(record, expected) == "engineering_style"
+        for change in ({"status": "failed"}, {"status": True}, {"issues": [{"code": "LOCKED_CONTENT"}]}):
+            pair[side] = {**expected, **change}
+            assert check(record, expected) == f"engineering_style:{side}_failed"
+        for change in ({"mode": "presentation"}, {"presentation": "景观效果图"}):
+            pair[side] = {**expected, **change}
+            assert check(record, expected) == "engineering_style:request_mismatch"
+        pair[side] = expected.copy()
+
+
 @pytest.mark.parametrize("state", ["incomplete", "blocked", "failed", "pending_confirmation", "schematic_only"])
 def test_unready_spec_stops_before_reusing_or_exporting(tmp_path, monkeypatch, state):
     target = _sheet(tmp_path)

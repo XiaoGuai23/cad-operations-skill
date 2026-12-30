@@ -8,6 +8,7 @@ import re
 from ezdxf import bbox
 from ezdxf.units import MM
 
+from ..dimension_labels import NATIVE_DIMENSIONS
 from .workflow import issue
 
 
@@ -21,7 +22,9 @@ _TYPES = {"line": "LINE", "circle": "CIRCLE", "arc": "ARC", "polyline": "LWPOLYL
           "leader": "LEADER", "dimension": "DIMENSION", "text": "TEXT", "mtext": "MTEXT"}
 _TOL = 1e-3
 _ROLE = {"粗实线":"OUTLINE", "轮廓线":"OUTLINE", "中心线":"CENTER", "虚线":"HIDDEN",
-         "细实线":"THIN", "剖面线":"HATCH", "标注线":"DIM", "文字":"TEXT", "图框":"FRAME"}
+         "细实线":"THIN", "剖面线":"HATCH", "标注线":"DIM", "文字":"TEXT", "图框":"FRAME",
+         "BUILDING": "建筑", "BUILDINGS": "建筑", "ROAD": "道路", "ROADS": "道路",
+         "GREENERY": "绿化", "PLANTING": "绿化", "标注": "DIM"}
 
 
 def _view(name):
@@ -463,7 +466,7 @@ def _inspect(doc, spec, *, formal, name, controlled):
             elif kind == "LINE":
                 frame_lines.append(_extent(e,cache))
             continue
-        if kind in ("DIMENSION", "ARC_DIMENSION", "LARGE_RADIAL_DIMENSION"):
+        if kind in NATIVE_DIMENSIONS:
             dims.append(e)
             actual[kind, layer] += 1
             box = _dimension_box(e, cache)
@@ -497,8 +500,13 @@ def _inspect(doc, spec, *, formal, name, controlled):
     original_dimensions = spec.get("dimensions") or []
     needed = max(len(original_dimensions), int(contract.get("minimum_dimensions", 0)),
                  sum(item.get("kind") == "dimension" for item in expected))
-    if len(dims) < needed:
-        findings.append(issue("MISSING_DIMENSIONS", f"规约要求至少 {needed} 个原生尺寸，实测 {len(dims)} 个"))
+    # Include special dimensions in sheet extents and collisions, but never
+    # treat their subtype as a verified ordinary measurement or baseline item.
+    ordinary_dims = [e for e in dims if e.dxftype() == "DIMENSION"]
+    if len(ordinary_dims) < needed:
+        label = "实测" if len(ordinary_dims) == len(dims) else "可用于比对的普通尺寸有"
+        findings.append(issue("MISSING_DIMENSIONS",
+                              f"规约要求至少 {needed} 个原生尺寸，{label} {len(ordinary_dims)} 个"))
     if formal and params.get("orthographic_check") is False and len(required) >= 2:
         findings.append(issue("PROJECTION_DISABLED", "交付时不得取消规约要求的投影检查"))
     active = []
@@ -606,7 +614,7 @@ def _inspect(doc, spec, *, formal, name, controlled):
         ))
     if formal or housing or contract:
         sources = [None if e in excluded else e for e in entities[:len(expected)]]
-        _requirements(contract, geometry, dims, cache, findings, original_dimensions,
+        _requirements(contract, geometry, ordinary_dims, cache, findings, original_dimensions,
                       sources, mapping, view_boxes)
     complete_views = {k for k,v in view_boxes.items() if v[2]-v[0] > _TOL and v[3]-v[1] > _TOL}
     if housing and not ("front" in complete_views and {"top","bottom"} & complete_views

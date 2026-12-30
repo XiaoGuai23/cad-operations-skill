@@ -26,6 +26,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 import copy
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import hmac
 from io import BytesIO
@@ -35,6 +36,7 @@ import os
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from threading import Lock
@@ -893,10 +895,22 @@ _FAST_BT_ET_SCAN_RE = re.compile(
 )
 
 
+_SIMPLE_TEXT_BODY = re.compile(rb"(?:[^%<>()]++|\((?:[^\\()]++|\\.)*+\))*+")
+
+
 def _find_matching_top_level_et(data: bytes, start_after_bt: int) -> int:
     """Scan inside `BT ... ET` tracking `(...)` paren depth (with `\\` escapes), `<...>`, `%`, and `/Name`."""
     n = len(data)
     pos = start_after_bt
+    # A delimited first ET is unambiguous if the entire prefix consists
+    # of plain operators and balanced, non-nested literal strings. Leave
+    # comments, hex, nested strings and unsupported operators to the lexer.
+    end = data.find(b"ET", pos)
+    if (end > pos >= 0 and data[end-1] in b" \t\r\n\f\v"
+            and (end + 2 == n or data[end+2] in b" \t\r\n\f\v")
+            and data.find(b"Do", pos, end) < 0 and data.find(b"BI", pos, end) < 0
+            and _SIMPLE_TEXT_BODY.fullmatch(data, pos, end)):
+        return end
     while pos < n:
         it = _FAST_BT_ET_SCAN_RE.finditer(data, pos)
         resumed = False
@@ -1319,6 +1333,10 @@ def _fast_scan_text_stream_runs(
     need_space_before_next = False
 
     _TEXT_TOK_RE = re.compile(
+        # The two vector writers often emit a pure translation before each
+        # string. Consume the six numeric operands and Tm as one token. Bound
+        # both numbers and require a real delimiter after the operator.
+        rb"1 0 0 1 [-+]?\d{1,18}(?:\.\d{1,18})? [-+]?\d{1,18}(?:\.\d{1,18})? Tm(?=$|[\s()<>\[\]{}/%])|"
         rb"%[^\r\n]*|\((?:\\.|[^\\()])*\)|<<[^>]*>>|<[^>]*>|/[^\s()<>\[\]{}/%]+|[\[\]()<>]|[^\s()<>\[\]{}/%]+"
     )
     n = len(txt_bytes)
@@ -1408,6 +1426,15 @@ def _fast_scan_text_stream_runs(
             continue
 
         if in_tj_arr:
+            continue
+
+        if ch == 49 and tok.endswith(b" Tm"):
+            x, y = tok[8:-3].split()
+            tm = tlm = (1.0, 0.0, 0.0, 1.0, float(x), float(y))
+            if in_bt:
+                op_counts["Tm"] += 1
+            need_space_before_next = True
+            nums.clear()
             continue
 
         c0 = ch
@@ -2248,12 +2275,38 @@ def compare_pdf_pages_independent(
         )
 
     common_pages = min(count_a, count_b)
-    raster_diffs = _optional_raster_page_diff(snapshot_a, snapshot_b, common_pages) if common_pages > 0 else None
+
+    def signatures(index: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        return (
+            _comparison_page_features(reader_a, snapshot_a.sha256, index, cross_engine),
+            _comparison_page_features(reader_b, snapshot_b.sha256, index, cross_engine),
+        )
+
+    # PDFium releases the GIL during rasterization. Only the independent pypdf
+    # readers move to the worker. Both PDFium calls stay serial on this thread.
+    # Bound prefetch to one large sheet to preserve page-wise memory use.
+    first = None
+    if common_pages and max(len(snapshot_a.data), len(snapshot_b.data)) >= 64 * 1024:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cad-pdf-vectors") as worker:
+            try:
+                pending = worker.submit(signatures, 0)
+            except (OSError, RuntimeError):
+                # Constrained hosts may reject a new thread. Use the same
+                # signature checks synchronously, without swallowing errors
+                # from an actual parse or rasterization.
+                pending = None
+            raster_diffs = _optional_raster_page_diff(snapshot_a, snapshot_b, common_pages)
+            if pending is not None:
+                first = pending.result()
+    else:
+        raster_diffs = _optional_raster_page_diff(snapshot_a, snapshot_b, common_pages) if common_pages else None
     page_reports: list[dict[str, Any]] = []
 
     for idx in range(common_pages):
-        sig_a = _comparison_page_features(reader_a, snapshot_a.sha256, idx, cross_engine)
-        sig_b = _comparison_page_features(reader_b, snapshot_b.sha256, idx, cross_engine)
+        sig_a, sig_b = first if idx == 0 and first is not None else signatures(idx)
+        first = None
         page_issues: list[str] = []
 
         if sig_a["stream_bytes"] == 0 or sig_a["total_draw_ops"] == 0:
@@ -2752,6 +2805,7 @@ def run_formal_delivery_verification(
     source_dxf: Path | str,
     *,
     output_dir: Path | str,
+    presentation: str | None = None,
     task_work_dir: Path | str | None = None,
     delivered_dwg: Path | str | None = None,
     delivered_pdf: Path | str | None = None,
@@ -2803,8 +2857,14 @@ def run_formal_delivery_verification(
             plot_layouts=plot_layouts,
             ctb_source=ctb_path or "gb-standard.ctb",
             dxf_doc=dxf_doc,
+            presentation=presentation,
         )
 
+    from ..dxf_safety import read_dxf_private
+    from ..inspection.engineering_style import inspect_engineering_style
+    source_style = inspect_engineering_style(read_dxf_private(src_dxf), presentation=presentation)
+    if source_style["status"] != "passed":
+        raise ValueError(source_style["issues"][0]["message"])
     layouts = resolve_plot_layouts(src_dxf, plot_layouts, dxf_doc=dxf_doc)
     rep_summary = _summarize_representative_entities(src_dxf, dxf_doc=dxf_doc)
 
@@ -3090,12 +3150,16 @@ def run_formal_delivery_verification(
         rt_payload: dict[str, Any] = {}
         rt_summary = msg_dxfout
         readback_digest = None
+        readback_style = None
         if ok_dxfout:
             readback_dxf = s_dxfout / "readback.dxf"
             try:
                 _reject_reparse_components(readback_dxf, "native_delivery_readback")
                 _validate_dxf_file(readback_dxf)
                 readback_digest = sha256_file(readback_dxf)
+                readback_style = inspect_engineering_style(read_dxf_private(readback_dxf), presentation=presentation)
+                if readback_style["status"] != "passed":
+                    raise ValueError(readback_style["issues"][0]["message"])
                 rt_report = verify_dxf_structural_equivalence(
                     src_dxf,
                     readback_dxf,
@@ -3123,6 +3187,7 @@ def run_formal_delivery_verification(
             "summary": rt_summary,
             "readback_dwg_sha256": pub_dwg_sha_initial,
             "readback_dxf_sha256": readback_digest,
+            "engineering_style": {"source": source_style, "readback": readback_style},
             "readback_driver_id": installation.driver_id,
             "roundtrip_report": rt_payload,
             "layer_state_check": layer_state_check,
@@ -3563,15 +3628,20 @@ def compute_pdf_stream_digest(
     and `/Name` tokens) and recursively commits `/Resources/XObject` Form/Image streams, `/Rotate`,
     and `/CropBox`. When `require_painted=True`, raises `ValueError` if `total_paint_ops <= 0`.
     """
-    resolved = Path(pdf_path).expanduser().resolve(strict=True)
-    live_pdf_sha = sha256_file(resolved)
+    raw = pdf_path if isinstance(pdf_path, Path) and pdf_path.is_absolute() else Path(pdf_path).expanduser()
+    # Cached streams are keyed by freshly read bytes, never a name or timestamp.
+    live_pdf_sha = sha256_file(raw)
     cached_pdf_dig = _PDF_STREAM_DIGEST_SHA_CACHE.get(live_pdf_sha)
     if cached_pdf_dig is not None:
         if require_painted and (
             cached_pdf_dig["total_stream_bytes"] <= 0 or cached_pdf_dig["total_paint_ops"] <= 0
         ):
-            raise ValueError(f"PDF contains no painted content stream operators: {resolved.name}")
-        return copy.deepcopy(cached_pdf_dig)
+            raise ValueError(f"PDF contains no painted content stream operators: {raw.name}")
+        return {**cached_pdf_dig, "pages": [
+            {**page, "size_pt": page["size_pt"].copy(), "crop_box_pt": page["crop_box_pt"].copy()}
+            for page in cached_pdf_dig["pages"]
+        ]}
+    resolved = raw.resolve(strict=True)
     reader = PdfReader(str(resolved))
     if len(reader.pages) < 1:
         raise ValueError(f"PDF has 0 pages: {resolved.name}")
@@ -3630,6 +3700,8 @@ def compute_pdf_stream_digest(
         "digest_sha256": merkle_root,
         "pages": pages_summary,
     }
+    if sha256_file(resolved) != live_pdf_sha:
+        raise ValueError("PDF changed while computing its stream digest")
     _PDF_STREAM_DIGEST_SHA_CACHE[live_pdf_sha] = copy.deepcopy(out_pdf_dig)
     if len(_PDF_STREAM_DIGEST_SHA_CACHE) > 64:
         _PDF_STREAM_DIGEST_SHA_CACHE.pop(next(iter(_PDF_STREAM_DIGEST_SHA_CACHE)))
@@ -4065,6 +4137,9 @@ except Exception:
     _CryptoEd25519PublicKey = None  # type: ignore[assignment,misc]
 
 
+_CANONICAL_JSON = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
 def _merkle_leaf_hash_v1(leaf_name: str, status: str, payload_sha256: str) -> str:
     token = f"cad-merkle-leaf/v1:{leaf_name}:{status}:{payload_sha256.lower()}"
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -4079,7 +4154,14 @@ def _merkle_leaf_hash_v2(
     payload_sha256: str,
     summary: Mapping[str, Any] | None,
 ) -> str:
-    canon_summary = json.loads(json.dumps(dict(summary), ensure_ascii=False)) if isinstance(summary, Mapping) else None
+    # The in-process leaf summaries are flat JSON records. Avoid a second encode
+    # and a decode on each leaf; retain JSON coercion for other mappings.
+    canon_summary = None
+    if isinstance(summary, Mapping):
+        canon_summary = dict(summary)
+        if not all(type(k) is str and type(v) in (str, int, bool, float, type(None))
+                   for k, v in canon_summary.items()):
+            canon_summary = json.loads(json.dumps(canon_summary, ensure_ascii=False))
     preimage = {
         "v": "cad-merkle-leaf/v2",
         "leaf_name": str(leaf_name),
@@ -4089,7 +4171,7 @@ def _merkle_leaf_hash_v2(
         "payload_sha256": str(payload_sha256).lower(),
         "summary": canon_summary,
     }
-    canon_bytes = json.dumps(preimage, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    canon_bytes = _CANONICAL_JSON.encode(preimage).encode("utf-8")
     return hashlib.sha256(canon_bytes).hexdigest()
 
 
@@ -4801,7 +4883,7 @@ def _compute_merkle_header_commitment(
         "merkle_root": str(merkle_root).lower(),
         "base_dir_relpath": norm_rel,
     }
-    canon = json.dumps(preimage, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    canon = _CANONICAL_JSON.encode(preimage).encode("utf-8")
     return hashlib.sha256(canon).hexdigest()
 
 
@@ -4846,7 +4928,7 @@ def _merkle_witness_signature_message(
             "header_commitment_sha256": str(header_commitment_sha256).strip().lower(),
             "merkle_root": str(merkle_root).strip().lower(),
         }
-        return json.dumps(preimage_v4, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return _CANONICAL_JSON.encode(preimage_v4).encode("utf-8")
     preimage = {
         "v": "cad-merkle-witness-sig/v3",
         "schema_version": str(schema_ver),
@@ -4855,7 +4937,7 @@ def _merkle_witness_signature_message(
         "header_commitment_sha256": str(header_commitment_sha256).strip().lower(),
         "merkle_root": str(merkle_root).strip().lower(),
     }
-    return json.dumps(preimage, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return _CANONICAL_JSON.encode(preimage).encode("utf-8")
 
 
 def _normalize_sig_alg_name(raw_alg: str | None) -> str | None:
@@ -5106,10 +5188,60 @@ def _canonical_audit_digest(audit_report: Mapping[str, Any] | None) -> tuple[str
         )
     if not isinstance(audit_report, Mapping):
         raise ValueError("audit_report must be a mapping or None")
-    clean_obj = json.loads(json.dumps(dict(audit_report), ensure_ascii=False))
-    canon_bytes = json.dumps(clean_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    clean_obj = dict(audit_report)
+    if not all(type(k) is str and type(v) in (str, int, bool, float, type(None))
+               for k, v in clean_obj.items()):
+        clean_obj = json.loads(json.dumps(clean_obj, ensure_ascii=False))
+    canon_bytes = _CANONICAL_JSON.encode(clean_obj).encode("utf-8")
     digest = hashlib.sha256(b"cad-audit-evidence-digest/v1:verified:" + canon_bytes).hexdigest()
     return ("verified", digest, clean_obj)
+
+
+@lru_cache(maxsize=128)
+def _manifest_directory_parts(path: str) -> tuple[str, ...]:
+    """Cache lexical prefixes only. Never cache a filesystem decision."""
+    directory = Path(path)
+    if not directory.is_absolute() or ".." in directory.parts:
+        return ()
+    if os.name == "nt" and (len(directory.drive) != 2 or any(
+        "~" in part or ":" in part or part.endswith((" ", ".")) or not part
+        for part in directory.parts[1:]
+    )):
+        return ()
+    return tuple(str(p) for p in (*reversed(directory.parents), directory))
+
+
+def _ordinary_manifest_directory(directory: Path) -> bool:
+    # Checking a sibling's entire prefix per leaf is especially expensive on Windows.
+    # Recheck every component on *each* build and verify, including junctions.
+    parts = _manifest_directory_parts(str(directory))
+    if not parts:
+        return False
+    try:
+        for name in parts:
+            meta = os.lstat(name)
+            if (not stat.S_ISDIR(meta.st_mode)
+                    or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+@lru_cache(maxsize=128)
+def _ordinary_manifest_name(name: str) -> bool:
+    return bool(name and name not in (".", "..") and not name.endswith((" ", "."))
+                and not any(c in name for c in ("/", "\\", ":", "\x00", "~")))
+
+
+def _ordinary_manifest_file(path: Path) -> bool:
+    try:
+        meta = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(meta.st_mode) and not (
+        getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
 
 
 def _resolve_contained_merkle_artifact(
@@ -5117,6 +5249,7 @@ def _resolve_contained_merkle_artifact(
     base_resolved: Path,
     *,
     expected_suffix: str,
+    _checked_base: Path | None = None,
 ) -> tuple[Path | None, str | None]:
     """Validate and resolve a manifest artifact path strictly inside `base_resolved`.
 
@@ -5130,6 +5263,12 @@ def _resolve_contained_merkle_artifact(
     cleaned = raw_path.strip()
     if not cleaned or "\x00" in cleaned:
         return None, "invalid_artifact_path"
+    if _ordinary_manifest_name(cleaned):
+        child = base_resolved / cleaned
+        if (child.suffix.lower() == expected_suffix.lower()
+                and (base_resolved is _checked_base or _ordinary_manifest_directory(base_resolved))
+                and _ordinary_manifest_file(child)):
+            return child, None
 
     pure_host = PurePath(cleaned)
     pure_base = PurePath(base_resolved)
@@ -5222,6 +5361,21 @@ def _resolve_manifest_offline_base_dir(
     return resolved, None
 
 
+def _manifest_source(value: Path | str, suffix: str, label: str, checked: set[str]) -> Path:
+    raw = value if isinstance(value, Path) and value.is_absolute() else Path(value).expanduser()
+    parent = raw.parent
+    if raw.suffix.lower() == suffix and _ordinary_manifest_name(raw.name):
+        if str(parent) in checked or _ordinary_manifest_directory(parent):
+            checked.add(str(parent))
+            if _ordinary_manifest_file(raw):
+                return raw
+    _reject_reparse_components(raw, label)
+    resolved = raw.resolve(strict=True)
+    if not resolved.is_file() or resolved.suffix.lower() != suffix:
+        raise ValueError(f"{label} must be an existing {suffix} file")
+    return resolved
+
+
 def build_merkle_delivery_manifest(
     dxf_path: Path | str,
     *,
@@ -5249,29 +5403,18 @@ def build_merkle_delivery_manifest(
         MERKLE_DELIVERY_MANIFEST_V1_SCHEMA,
     ):
         raise ValueError(f"Unsupported Merkle manifest schema_version: {schema_version!r}")
-    raw_dxf = Path(dxf_path).expanduser()
-    _reject_reparse_components(raw_dxf, "dxf_path")
-    src_dxf = raw_dxf.resolve(strict=True)
-    if not src_dxf.is_file() or src_dxf.suffix.lower() != ".dxf":
-        raise ValueError("dxf_path must be an existing .dxf file")
+    checked_dirs: set[str] = set()
+    src_dxf = _manifest_source(dxf_path, ".dxf", "dxf_path", checked_dirs)
 
     src_pdf: Path | None = None
     if pdf_path is not None:
-        raw_pdf = Path(pdf_path).expanduser()
-        _reject_reparse_components(raw_pdf, "pdf_path")
-        src_pdf = raw_pdf.resolve(strict=True)
-        if not src_pdf.is_file() or src_pdf.suffix.lower() != ".pdf":
-            raise ValueError("pdf_path must be an existing .pdf file")
+        src_pdf = _manifest_source(pdf_path, ".pdf", "pdf_path", checked_dirs)
         if src_pdf == src_dxf:
             raise ValueError("pdf_path cannot alias dxf_path")
 
     src_dwg: Path | None = None
     if dwg_path is not None:
-        raw_dwg = Path(dwg_path).expanduser()
-        _reject_reparse_components(raw_dwg, "dwg_path")
-        src_dwg = raw_dwg.resolve(strict=True)
-        if not src_dwg.is_file() or src_dwg.suffix.lower() != ".dwg":
-            raise ValueError("dwg_path must be an existing .dwg file")
+        src_dwg = _manifest_source(dwg_path, ".dwg", "dwg_path", checked_dirs)
         if src_dwg in {src_dxf, src_pdf}:
             raise ValueError("dwg_path cannot alias dxf_path or pdf_path")
 
@@ -5290,10 +5433,15 @@ def build_merkle_delivery_manifest(
         eff_base = out_manifest.resolve(strict=False).parent
     else:
         parents = [p.parent for p in (src_dxf, src_pdf, src_dwg) if p is not None]
-        eff_base = Path(os.path.commonpath([str(p) for p in parents])).resolve(strict=True)
+        eff_base = (parents[0] if all(p == parents[0] for p in parents)
+                    else Path(os.path.commonpath([str(p) for p in parents])).resolve(strict=True))
 
+    artifact_paths: dict[Path, str] = {}
     for label, art in (("dxf_path", src_dxf), ("pdf_path", src_pdf), ("dwg_path", src_dwg)):
         if art is None:
+            continue
+        if art.parent == eff_base and _ordinary_manifest_name(art.name):
+            artifact_paths[art] = art.name
             continue
         try:
             rel_p = art.relative_to(eff_base)
@@ -5301,12 +5449,13 @@ def build_merkle_delivery_manifest(
             raise ValueError(f"{label} escapes base_dir") from exc
         if any(part in ("..", "") for part in rel_p.parts):
             raise ValueError(f"{label} contains unsafe relative segments")
+        artifact_paths[art] = rel_p.as_posix()
 
     # Leaf 0: DXF entity graph
     dxf_digest = compute_dxf_entity_graph_digest(src_dxf, allowed_xref_roots=[eff_base], dxf_doc=dxf_doc)
     l0_status = "verified"
     l0_payload_sha = str(dxf_digest["digest_sha256"])
-    l0_relpath = src_dxf.relative_to(eff_base).as_posix()
+    l0_relpath = artifact_paths[src_dxf]
     l0_summary: dict[str, Any] = {
         "entity_count": dxf_digest["entity_count"],
         "layer_count": dxf_digest["layer_count"],
@@ -5331,7 +5480,7 @@ def build_merkle_delivery_manifest(
         pdf_digest = compute_pdf_stream_digest(src_pdf, require_painted=True)
         l1_status = "verified"
         l1_payload_sha = str(pdf_digest["digest_sha256"])
-        l1_relpath: str | None = src_pdf.relative_to(eff_base).as_posix()
+        l1_relpath: str | None = artifact_paths[src_pdf]
         l1_summary: dict[str, Any] = {
             "page_count": pdf_digest["page_count"],
             "total_stream_bytes": pdf_digest["total_stream_bytes"],
@@ -5353,10 +5502,17 @@ def build_merkle_delivery_manifest(
     )
 
     # Leaf 2: DWG structure
-    dwg_digest = compute_dwg_structure_digest(src_dwg)
+    if src_dwg is None:
+        from .native_ops import manifest_export_ready
+        # No driver name is committed for an omitted artifact. Obtain only
+        # the live availability bit for this request. Execution always
+        # revalidates the selected converter independently.
+        dwg_digest = compute_dwg_structure_digest(None, converter_status={"export_ready": manifest_export_ready()})
+    else:
+        dwg_digest = compute_dwg_structure_digest(src_dwg)
     l2_status = str(dwg_digest["status"])
     l2_payload_sha = str(dwg_digest["digest_sha256"])
-    l2_relpath: str | None = src_dwg.relative_to(eff_base).as_posix() if src_dwg is not None else None
+    l2_relpath: str | None = artifact_paths[src_dwg] if src_dwg is not None else None
     l2_summary: dict[str, Any] = {
         "dwg_present": bool(dwg_digest["dwg_present"]),
         "acad_magic": dwg_digest.get("acad_magic"),
@@ -5914,9 +6070,11 @@ def verify_merkle_delivery_manifest(
             "errors": ["unsupported_schema_version"],
         }
 
+    checked_base = None
     if base_dir is not None:
-        raw_base = Path(base_dir).expanduser()
-        if ".." in raw_base.parts or raw_base.is_symlink():
+        raw_base = base_dir if isinstance(base_dir, Path) and base_dir.is_absolute() else Path(base_dir).expanduser()
+        ordinary = _ordinary_manifest_directory(raw_base)
+        if ".." in raw_base.parts or (not ordinary and raw_base.is_symlink()):
             return {
                 "schema_version": schema_ver,
                 "verified": False,
@@ -5928,7 +6086,10 @@ def verify_merkle_delivery_manifest(
                 "errors": ["unsafe_base_dir"],
             }
         try:
-            eff_base = raw_base.resolve(strict=True)
+            if ordinary:
+                eff_base = checked_base = raw_base
+            else:
+                eff_base = raw_base.resolve(strict=True)
         except OSError:
             return {
                 "schema_version": schema_ver,
@@ -6048,7 +6209,7 @@ def verify_merkle_delivery_manifest(
             if rec_status != "verified":
                 leaf_errors.append("invalid_dxf_leaf_status")
             safe_dxf, p_err = _resolve_contained_merkle_artifact(
-                raw_rel, eff_base, expected_suffix=".dxf"
+                raw_rel, eff_base, expected_suffix=".dxf", _checked_base=checked_base
             )
             if p_err or safe_dxf is None:
                 leaf_errors.append(p_err or "invalid_artifact_path")
@@ -6078,7 +6239,7 @@ def verify_merkle_delivery_manifest(
                     live_summary = {"page_count": 0, "total_stream_bytes": 0, "total_paint_ops": 0}
             elif rec_status == "verified":
                 safe_pdf, p_err = _resolve_contained_merkle_artifact(
-                    raw_rel, eff_base, expected_suffix=".pdf"
+                    raw_rel, eff_base, expected_suffix=".pdf", _checked_base=checked_base
                 )
                 if p_err or safe_pdf is None:
                     leaf_errors.append(p_err or "invalid_artifact_path")
@@ -6116,7 +6277,7 @@ def verify_merkle_delivery_manifest(
                     }
             elif rec_status == "verified":
                 safe_dwg, p_err = _resolve_contained_merkle_artifact(
-                    raw_rel, eff_base, expected_suffix=".dwg"
+                    raw_rel, eff_base, expected_suffix=".dwg", _checked_base=checked_base
                 )
                 if p_err or safe_dwg is None:
                     leaf_errors.append(p_err or "invalid_artifact_path")
@@ -6172,6 +6333,7 @@ def verify_merkle_delivery_manifest(
             if not isinstance(rec_summary, Mapping) or dict(rec_summary) != live_summary:
                 leaf_errors.append("summary_mismatch")
 
+        proof_valid = False
         if live_payload_sha is not None:
             live_leaf_hash = _merkle_leaf_hash(
                 leaf_name,
@@ -6187,7 +6349,8 @@ def verify_merkle_delivery_manifest(
             if live_leaf_hash != rec_leaf_hash:
                 leaf_errors.append("leaf_hash_mismatch")
             if expected_root and _SHA256_HEX_RE.match(expected_root):
-                if not _verify_merkle_proof_chain(live_leaf_hash, rec_proof, expected_root):
+                proof_valid = _verify_merkle_proof_chain(live_leaf_hash, rec_proof, expected_root)
+                if not proof_valid:
                     leaf_errors.append("merkle_proof_mismatch")
         else:
             live_leaf_hash = "0" * 64
@@ -6201,11 +6364,7 @@ def verify_merkle_delivery_manifest(
             "verified": leaf_ok,
             "status": rec_status,
             "errors": leaf_errors,
-            "proof_valid": (
-                _verify_merkle_proof_chain(live_leaf_hash, rec_proof, expected_root)
-                if live_payload_sha is not None and _SHA256_HEX_RE.match(expected_root)
-                else False
-            ),
+            "proof_valid": proof_valid,
         }
 
     recomputed_n01 = _merkle_node_hash(recomputed_leaf_hashes[0], recomputed_leaf_hashes[1])

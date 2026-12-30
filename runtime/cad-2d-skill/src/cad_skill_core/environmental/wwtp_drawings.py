@@ -676,8 +676,8 @@ def generate_wwtp_hydraulic_bundle(
             (x_cur + wall_t, y_top),
         ]
         msp.add_lwpolyline(u_poly, close=True, dxfattribs={"layer": "TANK_OUTLINE"})
-        hatch = msp.add_hatch(color=9, dxfattribs={"layer": "TANK_HATCH"})
-        hatch.set_pattern_fill("ANSI31", scale=0.8)
+        hatch = msp.add_hatch(color=256, dxfattribs={"layer": "TANK_HATCH"})
+        hatch.set_pattern_fill("ANSI31", color=256, scale=0.8)
         hatch.paths.add_polyline_path(u_poly, is_closed=True)
 
         # Internal water surface line + water-level mark + bottom invert text

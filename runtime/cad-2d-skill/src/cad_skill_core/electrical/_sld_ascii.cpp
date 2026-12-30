@@ -32,10 +32,22 @@ struct Reader {
     }
 
     bool field(Span& value, bool allow_empty = false) {
-        const auto* nl = static_cast<const char*>(memchr(pos, '\n', end - pos));
-        const char* last = nl ? nl : end;
-        value = {pos, last - pos};
-        pos = nl ? nl + 1 : end;
+        // Short DXF fields dominate the hot path. Skip only complete words
+        // known to contain no LF. The scalar tail handles either byte order,
+        // unaligned start addresses, and the last unterminated field.
+        const char* initial = pos;
+        while (end - pos >= 8) {
+            uint64_t chunk;
+            memcpy(&chunk, pos, sizeof(chunk));
+            chunk ^= UINT64_C(0x0a0a0a0a0a0a0a0a);
+            const uint64_t zero = (chunk - UINT64_C(0x0101010101010101))
+                                  & ~chunk & UINT64_C(0x8080808080808080);
+            if (zero) break;
+            pos += sizeof(chunk);
+        }
+        while (pos != end && *pos != '\n') ++pos;
+        value = {initial, pos - initial};
+        if (pos != end) ++pos;
         return (allow_empty || value.size != 0) && !value.equals({"  0", 3});
     }
 
@@ -53,6 +65,30 @@ struct Number {
     Span text;
     double value;
 };
+
+// Accept a plain decimal only when both the numerator and the denominator
+// are exact binary64 integers. A single division then rounds the rational
+// once, including at a snap threshold. All other spellings use CPython.
+bool short_decimal(Span text, double& result) {
+    if (text.size == 0 || text.size > 18) return false;
+    const bool negative = text.data[0] == '-';
+    const Py_ssize_t first = negative ? 1 : 0;
+    uint64_t digits = 0;  // At most 18 decimal digits, even for invalid input.
+    Py_ssize_t dot = -1;
+    for (Py_ssize_t i = first; i < text.size; ++i) {
+        const unsigned digit = static_cast<unsigned>(text.data[i] - '0');
+        if (digit < 10) digits = 10 * digits + digit;
+        else if (text.data[i] == '.' && dot == -1) dot = i;
+        else return false;
+    }
+    if (dot <= first || dot + 1 == text.size || digits > (UINT64_C(1) << 53)) return false;
+    // A leading digit and the decimal point leave at most 16 fractional digits.
+    static constexpr double powers[] = {1., 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
+                                        1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16};
+    result = static_cast<double>(digits) / powers[text.size - dot - 1];
+    if (negative) result = -result;
+    return true;
+}
 
 // Keep only borrowed spans into this invocation's immutable input. Repeated
 // coordinates are common on bus bars. Hash collisions require a byte match.
@@ -72,6 +108,11 @@ bool number(Reader& input, Number* memo, double bound, double& result) {
     auto& entry = memo[(hash * UINT64_C(11400714819323198485)) >> 49];
     if (text.equals(entry.text)) {
         result = entry.value;
+        return true;
+    }
+    if (short_decimal(text, result)) {
+        if (fabs(result) > bound) return false;
+        entry = {text, result};
         return true;
     }
     // Use CPython's locale-independent, correctly rounded decimal conversion.

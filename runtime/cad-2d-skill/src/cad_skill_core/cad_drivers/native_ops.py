@@ -1075,6 +1075,22 @@ def probe_dwg_converter_status(
     return status
 
 
+def manifest_export_ready() -> bool:
+    """Live availability only. No converter is opened to sign a DXF/PDF pair.
+
+    An omitted file needs only the availability bit. A verified bidirectional
+    worker alone proves that bit, without opening the much larger LibreDWG
+    libraries. This does not change engine priority for actual conversions.
+    """
+    if os.name == "nt":
+        root = offline.bundle_root()
+        if root is not None and offline.sharp_inventory_ready(root):
+            return True
+        if root is None and not offline.bundle_needs_repair() and _find_libredwg_cli("dwg2dxf") is None:
+            return False
+    return bool(probe_dwg_converter_status(libredwg_only=True)["export_ready"])
+
+
 def _libredwg_converter_status() -> dict[str, object]:
     private_clis = None
     root = offline.bundle_root()

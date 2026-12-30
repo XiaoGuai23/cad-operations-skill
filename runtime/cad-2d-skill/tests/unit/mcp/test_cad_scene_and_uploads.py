@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import os
 from pathlib import Path
 
 import ezdxf
@@ -35,13 +36,23 @@ def test_hot_scene_has_one_content_read_per_file_without_repo_fallback(tmp_path,
         assert initial.status_code == 200, initial.text
         reads, probes = [], []
         real_open = Path.open
+        real_fd_open = os.open
 
         def track(path, mode="r", *args, **kwargs):
             if mode.startswith("r") and path.suffix == ".dxf":
                 reads.append(path.name)
             return real_open(path, mode, *args, **kwargs)
 
+        def track_descriptor(path, flags, *args, **kwargs):
+            # The main file checksum uses a raw descriptor. Xrefs may be
+            # opened as streams. Count both and retain the exact read order.
+            name = Path(os.fsdecode(path))
+            if not (flags & os.O_WRONLY) and name.suffix == ".dxf":
+                reads.append(name.name)
+            return real_fd_open(path, flags, *args, **kwargs)
+
         monkeypatch.setattr(Path, "open", track)
+        monkeypatch.setattr(os, "open", track_descriptor)
         monkeypatch.setattr(sandbox, "_candidate_repo_root", lambda: probes.append(True))
         repeated = client.post("/api/v1/cad-scene", json=request)
         assert repeated.status_code == 200

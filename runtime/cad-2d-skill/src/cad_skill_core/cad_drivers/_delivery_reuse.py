@@ -1,7 +1,8 @@
 """Bounded, process-local intermediate results for repeated large-sheet delivery.
 
-A snapshot is created exclusively from an object parsed or drawn in this
-process. Its bytes are never accepted from a request, a file or a disk cache.
+Snapshots contain objects parsed or drawn in this process and may include
+validated source records. No serialized Python object is accepted from a
+request, a file or a disk cache.
 An audit, reversible edit, or renderer always gets its own mutable object graph.
 """
 from __future__ import annotations
@@ -14,9 +15,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
-from cad_skill_core.dxf_safety import BINARY_DXF_SENTINEL, decode_r12_labels, parse_dxf_bytes
+from cad_skill_core.dxf_safety import BINARY_DXF_SENTINEL, decode_r12_labels, parse_dxf_bytes as _full_parse
+
+if TYPE_CHECKING:
+    from ._plot_sheet import PlainSnapshot
 
 _SLOT_LIMIT = 16 * 1024 * 1024
 _MIN_BYTES = 512 * 1024
@@ -38,7 +42,7 @@ class _Snapshot:
 
 
 _LOCK = threading.Lock()
-_drawings: dict[Role, tuple[str, _Snapshot]] = {}
+_drawings: dict[Role, tuple[str, _Snapshot | PlainSnapshot]] = {}
 _plots: dict[Engine, tuple[tuple[Any, ...], bytes, _Snapshot]] = {}
 _COPY_ERRORS = (pickle.PickleError, AttributeError, TypeError, ValueError, RecursionError)
 
@@ -55,6 +59,14 @@ def _standalone(doc: Any) -> bool:
     ) and all(e.dxftype() in {
         "LINE", "LWPOLYLINE", "ARC", "CIRCLE", "HATCH", "TEXT", "MTEXT",
     } for e in doc.modelspace())
+
+
+def parse_dxf_bytes(payload: bytes, *, readback: bool = False) -> tuple[Any, PlainSnapshot | None]:
+    """Parse only these hash-bound bytes, selecting the profile for their role."""
+    from ._plot_sheet import prepare_plain_model
+
+    prepared = prepare_plain_model(payload, readback=readback)
+    return (_full_parse(payload), None) if prepared is None else prepared
 
 
 def private_copy(
@@ -88,13 +100,14 @@ def private_copy(
         with io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8", errors="ignore") as header:
             if not is_dxf_stream(header):
                 raise OSError(f"File '{path}' is not a DXF file.")
-    doc = decode_r12_labels(parse_dxf_bytes(payload))
+    doc, seed = parse_dxf_bytes(payload) if role == "source" else parse_dxf_bytes(payload, readback=True)
+    doc = decode_r12_labels(doc)
     doc.filename = str(path)
     del payload
     check(path, digest)
     if _standalone(doc):
         try:
-            image = _Snapshot(doc)
+            image = seed if seed is not None else _Snapshot(doc)
         except _COPY_ERRORS:
             return doc
         if len(image) <= _SLOT_LIMIT:

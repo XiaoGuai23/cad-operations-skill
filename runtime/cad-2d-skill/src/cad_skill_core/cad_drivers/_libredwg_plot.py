@@ -11,6 +11,70 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_image = ContextVar("_libredwg_exact_comparison", default=None)
+_LIBRARY = "libredwg-0.dll"
+
+
+class LibraryChecks:
+    """One immutable, digest-approved image for a single large-sheet job.
+
+    Reopen and compare the entire file at each use. No timestamps, handles
+    or approval decisions survive a conversion. Fall back to hashing if
+    the speculative read doesn't complete or the image isn't available.
+    """
+
+    def __init__(self) -> None:
+        self._approved = None
+
+    def _prepare(self, home: Path) -> None:
+        from .._file_image import FileImage
+
+        path = home / _LIBRARY
+        try:
+            st = path.lstat()
+            if (not stat.S_ISREG(st.st_mode) or path.resolve(strict=True) != path
+                    or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    or not 8 * 1024**2 <= st.st_size <= 48 * 1024**2):
+                return
+            with path.open("rb") as src:
+                data = src.read(st.st_size + 1)
+            image = FileImage(path, data)
+            if len(data) == st.st_size and image.digest == _BUNDLE[_LIBRARY]:
+                self._approved = image
+        except (OSError, MemoryError, RuntimeError, ValueError):
+            pass
+
+    @contextmanager
+    def preparing(self):
+        self.clear()
+        home = _private_folder()
+        if home is None:
+            yield
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                work = pool.submit(self._prepare, home)
+            except (OSError, RuntimeError):
+                # No background thread: keep ordinary per-file checks.
+                work = None
+            yield
+            if work is not None:
+                work.result()
+
+    @contextmanager
+    def bind(self):
+        token = _image.set(self._approved)
+        try:
+            yield
+        finally:
+            _image.reset(token)
+
+    def clear(self) -> None:
+        self._approved = None
 
 
 # Members of the same archive pinned by native_ops._LIBREDWG_WIN64_SHA256.
@@ -47,6 +111,14 @@ def _verified_member(file: Path, expected: str) -> bool:
                 or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             return False
         with file.open("rb") as src:
+            image = _image.get()
+            if image is not None and image.path == file and image.digest == expected:
+                if len(image.data) != meta.st_size:
+                    return False
+                try:
+                    return image.current_digest(src) == expected
+                except MemoryError:
+                    src.seek(0)
             return hashlib.file_digest(src, "sha256").hexdigest() == expected
     except (OSError, RuntimeError, ValueError):
         return False

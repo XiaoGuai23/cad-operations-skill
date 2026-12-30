@@ -274,8 +274,12 @@ def _reference(target, raw, spec, bindings, *, original_spec=None):
     return output, problems
 
 
-def _discipline_review(target, doc, raw, quality):
+def _discipline_review(target, doc, raw, quality, *, generated=False, presentation=None):
+    from .engineering_style import inspect_engineering_style
     from .discipline_review import review_disciplines
+    style = inspect_engineering_style(doc, generated=generated, presentation=presentation)
+    quality["engineering_style"] = style
+    quality["issues"].extend(style["issues"])
     try:
         summaries, problems = review_disciplines(target, doc, raw)
         if summaries:
@@ -305,7 +309,7 @@ def _light_inspection(path: Path, digest: str):
 
 def review_drawing(target_dxf: Path, *, spec_path: Path | None = None, baseline: Path | None = None,
                    dimension_baseline: Path | None = None, frame: Path | None = None,
-                   formal: bool = True, document=None, audit=None) -> dict:
+                   formal: bool = True, document=None, audit=None, presentation=None) -> dict:
     from ..dxf_safety import read_dxf_private
     from .rubric_scorer import _score_dxf, score_dxf_drawing
     from .sheet_review import inspect_sheet
@@ -365,7 +369,7 @@ def review_drawing(target_dxf: Path, *, spec_path: Path | None = None, baseline:
     check = preflight(raw)
     state.record("validate-spec", check["issues"], reason=str(check["readiness"]) if spec else "external_without_spec")
     cached = None
-    if (not formal and not staged and not source_issues and not spec and not baseline and not dimension_baseline
+    if (presentation is None and not formal and not staged and not source_issues and not spec and not baseline and not dimension_baseline
             and not (target.parent / "reconstruction.json").exists()
             and not frame and target.parent.name != "output" and target.stat().st_size >= 262144
             and not any(target.parent.glob("audit*.json")) and not (target.parent/"reference-map.json").exists()):
@@ -385,7 +389,8 @@ def review_drawing(target_dxf: Path, *, spec_path: Path | None = None, baseline:
             doc = document if document is not None else read_dxf_private(target)
         quality = inspect_sheet(doc, raw, formal=formal, name=target.name,
                                 controlled=origin == "controlled_pipeline")
-        _discipline_review(target, doc, raw, quality)
+        _discipline_review(target, doc, raw, quality, generated=origin == "controlled_pipeline",
+                           presentation=presentation)
         if formal and origin == "external":
             # A detached construction line with no design context can be
             # converted, but does not establish a complete drawing by itself.

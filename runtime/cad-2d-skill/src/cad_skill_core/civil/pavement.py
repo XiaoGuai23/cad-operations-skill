@@ -106,8 +106,8 @@ def make_pavement_dxf(spec: dict[str, Any], outdir: Path) -> Path:
         return e
 
     def hatch_rect(x1: float, y_top: float, x2: float, y_bot: float, spacing: float = 4.0):
-        hatch = msp.add_hatch(color=8, dxfattribs={"layer": "HATCH"})
-        hatch.set_pattern_fill("ANSI31", scale=max(0.25, spacing / 3.175))
+        hatch = msp.add_hatch(color=256, dxfattribs={"layer": "HATCH"})
+        hatch.set_pattern_fill("ANSI31", color=256, scale=max(0.25, spacing / 3.175))
         hatch.paths.add_polyline_path(
             [(x1, y_bot), (x2, y_bot), (x2, y_top), (x1, y_top)],
             is_closed=True,

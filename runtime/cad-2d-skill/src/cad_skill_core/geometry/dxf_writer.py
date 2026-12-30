@@ -77,6 +77,15 @@ def write_dxf(
     """Write ``spec`` as a validated, re-openable R2018 millimetre DXF."""
 
     entities = tuple(spec.geometry.entities)
+    from ..standards.profile import with_site_layers
+    standard = with_site_layers(standard, entities)
+    from ..inspection.engineering_style import SITE_ALIASES, has_site_layers
+    if has_site_layers(e.layer for e in entities):
+        # Work on copies so the original DrawingSpec and its audit hash stay intact.
+        entities = tuple(
+            e.model_copy(update={"layer": SITE_ALIASES.get(e.layer.upper(), e.layer)})
+            for e in entities
+        )
     if not entities:
         raise ValueError("geometry requires at least one entity")
     used_font_roles = _validate_entities(entities, standard, fonts)
@@ -84,6 +93,9 @@ def write_dxf(
     document = ezdxf.new("R2018")
     document.units = units.MM
     document.header["$INSUNITS"] = units.MM
+    document.header["$CECOLOR"] = 256
+    for key in ("$DIMCLRD", "$DIMCLRE", "$DIMCLRT"):
+        document.header[key] = 256
     _add_linetypes(document, standard)
     _add_layers(document, standard)
     _add_styles(document, standard, fonts, spec=spec)
@@ -406,8 +418,8 @@ def _emit_entity(modelspace: ezdxf.layouts.Modelspace, entity: DrawingEntity) ->
             dxfattribs=attributes,
         )
     elif isinstance(entity, HatchEntity):
-        hatch = modelspace.add_hatch(dxfattribs=attributes)
-        hatch.set_pattern_fill(entity.pattern)
+        hatch = modelspace.add_hatch(color=256, dxfattribs=attributes)
+        hatch.set_pattern_fill(entity.pattern, color=256)
         hatch.paths.add_polyline_path(entity.boundary, is_closed=True)
     elif isinstance(entity, TextEntity):
         modelspace.add_text(
