@@ -42,7 +42,7 @@ from cad_skill_core.rendering.preview import (
 from .common import RevisionError, sha256_file
 
 _WIDTH, _HEIGHT, _DPI = 1120, 840, 140
-_RENDER_VERSION = 'cad-region-renderer/v7'
+_RENDER_VERSION = 'cad-region-renderer/v8'
 _MAX_FOREGROUND_GRAY = 102
 _REVIEW_FOREGROUND = frozenset({
     'TEXT', 'MTEXT', 'ATTRIB', 'ATTDEF', 'DIMENSION', 'LEADER', 'MLEADER', 'MULTILEADER',
@@ -223,6 +223,14 @@ def _review_foreground(entity, properties):
         properties.color = '#' + f'{_MAX_FOREGROUND_GRAY:02x}' * 3 + color[7:]
 
 
+class _ReviewFrontend(DeterministicFrontend):
+    def draw_simple_mtext(self, mtext, properties):
+        # ezdxf's simple text path omits the background mask on plain MTEXT.
+        if mtext.dxf.get('bg_fill', 0) & 1:
+            return self.draw_complex_mtext(mtext, properties)
+        return super().draw_simple_mtext(mtext, properties)
+
+
 def _record(prepared):
     doc, bindings, evidence = prepared
     snapshots = _snapshot_font_caches(bindings)
@@ -252,7 +260,7 @@ def _record(prepared):
                 if name not in context.fonts and len(paths) == 1:
                     context.fonts[name] = get_ttf_font_face(next(iter(paths)))
             # Repeat captures must not introduce random differences in section lines.
-            frontend = DeterministicFrontend(context, recorder, config=config)
+            frontend = _ReviewFrontend(context, recorder, config=config)
             frontend.push_property_override_function(_review_foreground)
             # The library default is a class-level cache of AbstractFont objects;
             # it survives backend rebinding between sequential render requests.
@@ -299,7 +307,7 @@ def _export(player, regions, output, label, pdf):
             width, height = (box[2] - box[0]) * scale / _WIDTH, (box[3] - box[1]) * scale / _HEIGHT
             fig = plt.figure(figsize=(8, 6), dpi=_DPI)
             try:
-                rect = [(1 - width) / 2, .025 + (.90 - height) / 2, width, height]
+                rect = [(1 - width) / 2, (1 - height) / 2, width, height]
                 ax = fig.add_axes(rect)
                 # Clip the recorded vectors, not a raster screenshot. Cropping a
                 # copy leaves the one master recording available for every view.
@@ -312,7 +320,6 @@ def _export(player, regions, output, label, pdf):
                 ax.set_ylim(box[1], box[3])
                 ax.set_aspect('equal', adjustable='box')
                 ax.axis('off')
-                fig.suptitle(f'{label} | region {index}', fontsize=12)
                 name = f'region-{index:02d}-{label}.png'
                 fig.savefig(output / name, dpi=_DPI, facecolor='white')
                 if pdf_pages is not None:

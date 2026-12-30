@@ -119,10 +119,11 @@ def test_pattern_review_repeats_uncached_pixels_and_pdf_paths(preview, patterned
     assert patterned_section.read_bytes() == before
 
 
-def test_pattern_review_invalidates_old_jitter_cache(preview, patterned_section, tmp_path, monkeypatch):
+@pytest.mark.parametrize('old_version', ['cad-region-renderer/v5', 'cad-region-renderer/v7'])
+def test_pattern_review_invalidates_old_cache(preview, patterned_section, tmp_path, monkeypatch, old_version):
     cache = tmp_path / "cache"
     with monkeypatch.context() as previous:
-        previous.setattr(preview, "_RENDER_VERSION", "cad-region-renderer/v5")
+        previous.setattr(preview, "_RENDER_VERSION", old_version)
         old = preview.preview_file(patterned_section, tmp_path / "old", cache=cache)
     cold = preview.preview_file(patterned_section, tmp_path / "new", cache=cache)
     warm = preview.preview_file(patterned_section, tmp_path / "again", cache=cache)
@@ -220,8 +221,8 @@ def test_white_mtext_mask_stays_white_and_hides_line(preview, tmp_path, font, fi
     assert (pixels.mean(axis=2) < 60).mean() < 0.05
     # Compare with no mask to verify it is not merely omitted.
     text.dxf.bg_fill = 0
-    other = preview.render_regions(doc, [[-2, -3, 19, 6]], tmp_path, 'unmasked', font_map={'Standard': font})
-    unmasked = np.array(Image.open(tmp_path / other['images'][0]).convert('RGB'))
+    other = preview.render_regions(doc, [[-2, -3, 19, 6]], tmp_path / 'unmasked', 'mask', font_map={'Standard': font})
+    unmasked = np.array(Image.open(tmp_path / 'unmasked' / other['images'][0]).convert('RGB'))
     assert ((unmasked.mean(axis=2) < 60) & (pixels.mean(axis=2) > 240)).sum() > 100
 
 
@@ -408,3 +409,19 @@ def test_cache_artifact_changed_during_copy_is_not_published(preview, tmp_path, 
     result = preview.preview_file(source, tmp_path / 'two', cache=cache)
     assert not result['cache_hit']
     assert Image.open(tmp_path / 'two' / result['images'][0]).size == (1120, 840)
+
+
+@pytest.mark.parametrize("regions", [None, [[-1, -1, 11, 1], [9, -1, 21, 1]]])
+def test_preview_keeps_region_labels_off_png_and_pdf(preview, tmp_path, regions):
+    source = tmp_path / "source.dxf"
+    drawing().saveas(source)
+    output = tmp_path / "render"
+    report = preview.preview_file(source, output, regions=regions, pdf=True)
+    pages = PdfReader(output / report["pdf"]).pages
+    assert len(pages) == len(report["images"]) == (len(regions) if regions else 1)
+    for page, name in zip(pages, report["images"]):
+        with Image.open(output / name) as image:
+            pixels = np.asarray(image.convert("L"))
+        assert pixels[:40].min() == 255
+        assert pixels.min() < 200
+        assert not page.extract_text().strip()
