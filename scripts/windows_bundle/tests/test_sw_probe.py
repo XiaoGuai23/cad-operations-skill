@@ -106,7 +106,10 @@ class ProbeTests(TestCase):
         sha = "a" * 40
         tools = SimpleNamespace(digest=lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
         with TemporaryDirectory() as tmp, mock.patch.object(build, "git", side_effect=[sha, ""]):
-            root, out = Path(tmp) / "portable", Path(tmp) / "out"
+            # Match main(): the workspace may be under a redirected runner TEMP.
+            # Resolve it before creating any files, never the individual payload entries.
+            work = Path(tmp).resolve(strict=True)
+            root, out = work / "portable", work / "out"
             for rel in ("runs/private/part.SLDPRT", "runs/private/feedback.json", "SW-Probe.exe",
                         "使用说明.txt", "runtime/py/python.exe"):
                 path = root / rel
@@ -128,14 +131,18 @@ class ProbeTests(TestCase):
         build = load("build_sw_probe")
         tools = SimpleNamespace(digest=lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
         with TemporaryDirectory() as tmp, mock.patch.object(build, "git", side_effect=["a" * 40, ""]):
-            root = Path(tmp) / "portable"
+            work = Path(tmp).resolve(strict=True)
+            root = work / "portable"
             (root / "runtime").mkdir(parents=True)
             (root / "SW-Probe.exe").write_bytes(b"launcher")
             (root / "使用说明.txt").write_bytes(b"description")
             (root / "runtime/script.py").write_bytes(b"changed")
             (root.parent / "index.txt").write_text("0" * 64 + " script.py\n")
-            with self.assertRaises(ValueError):
-                build.archive(tools, root, Path(tmp) / "out", "a" * 40)
+            with self.assertRaisesRegex(ValueError, "Archive verification failed"):
+                build.archive(tools, root, work / "out", "a" * 40)
+            with mock.patch.object(Path, "resolve", return_value=work / "other"):
+                with self.assertRaisesRegex(ValueError, "Unexpected redirection"):
+                    build.archive(tools, root, work / "redirected", "a" * 40)
 
     def test_self_check_never_calls_native_and_live_requires_confirmation(self):
         runs = []
