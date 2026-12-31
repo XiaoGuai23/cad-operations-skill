@@ -528,3 +528,53 @@ def test_glyph_lookup_failure_replots_the_whole_page_with_both_labels(tmp_path, 
         assert w > 12 and h > 2
     operators = [name for _, name in PdfReader(dst).pages[0].get_contents().operations]
     assert operators.count(b"BT") == operators.count(b"ET")
+
+
+def test_independent_native_diameter_uses_exact_installed_font_despite_stale_backend_cache(tmp_path, monkeypatch):
+    """A verified local font is not proof that the independent renderer selected it."""
+    import shutil
+    from ezdxf.fonts import fonts
+    from ezdxf.fonts.font_manager import get_ttf_font_face
+    from matplotlib.font_manager import findfont
+    from cad_skill_core.fonts import style_map
+
+    declared, cached = tmp_path / "installed", tmp_path / "old-cache"
+    declared.mkdir()
+    cached.mkdir()
+    good, bad = declared / "Engineering.ttf", cached / "Engineering.ttf"
+    shutil.copyfile(findfont("DejaVu Sans"), good)
+    shutil.copyfile(findfont("DejaVu Serif"), bad)
+    assert style_map._font_covers_text(good, set("⌀20Ø"))
+    assert not style_map._font_covers_text(bad, {"⌀"})
+    monkeypatch.setattr(style_map, "trusted_font_roots", lambda: (declared,))
+    manager = fonts.font_manager
+    monkeypatch.setattr(manager._font_cache, "_cache", dict(manager._font_cache._cache))
+    monkeypatch.setattr(manager, "_loaded_ttf_fonts", dict(manager._loaded_ttf_fonts))
+    monkeypatch.setattr(fonts.TrueTypeFont, "_glyph_caches", dict(fonts.TrueTypeFont._glyph_caches))
+    manager._font_cache.add_entry(bad, get_ttf_font_face(bad))
+    stale = fonts.make_font(bad.name, 1.0)
+    assert stale.glyph_cache.cmap.get(0x2300) is None
+
+    doc = ezdxf.new("R2018")
+    doc.units = 4
+    doc.styles.new("DIM", dxfattribs={"font": good.name})
+    doc.dimstyles.new("ENG", dxfattribs={"dimtxsty": "DIM", "dimtxt": 3})
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(0, 0), (100, 0), (100, 60), (0, 60)], close=True)
+    msp.add_circle((50, 30), 10)
+    dim = msp.add_diameter_dim(center=(50, 30), radius=10, angle=45,
+                               dimstyle="ENG", text="⌀20")
+    dim.render()
+    assert style_map.inspect_glyph_coverage(doc)["findings"] == []
+    assert not style_map.verified_style_replacements(doc)
+    source, output = tmp_path / "plate.dxf", tmp_path / "replot.pdf"
+    doc.saveas(source)
+    original = source.read_bytes()
+
+    result = plots._export_dxf_matplotlib_pdf(source, output, layout_names=["Model"])
+    assert output.is_file() and result["page_count"] == 1
+    assert any(row["style"] == "DIM" and row["selected"] == good.name
+               for row in result["outline_font_replacements"])
+    assert source.read_bytes() == original and doc.styles.get("DIM").dxf.font == good.name
+    assert manager._font_cache.get(good.name, "").file_path == bad
+    assert fonts.TrueTypeFont._glyph_caches[good.name.casefold()] is stale.glyph_cache

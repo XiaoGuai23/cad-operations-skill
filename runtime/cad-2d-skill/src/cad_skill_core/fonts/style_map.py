@@ -281,6 +281,11 @@ def resolve_trusted_requested_font(
     raw = str(requested or "").strip()
     if not raw:
         return None
+    from .bundled_font import FONT_FILENAME, bundled_font_path
+    # The reserved bundle name can never resolve to a duplicate system font.
+    requested_basename = PureWindowsPath(raw).name if "\\" in raw else Path(raw).name
+    if requested_basename.casefold() == FONT_FILENAME.casefold():
+        return bundled_font_path()
     resolved_roots: list[Path] = []
     for root in (*extra_roots, *trusted_font_roots()):
         try:
@@ -470,6 +475,10 @@ def _style_map_for_chars(
         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
         Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
     ]
+    from .bundled_font import bundled_font_path
+    private_font = bundled_font_path()
+    if private_font is not None:
+        cjk_candidates.append(private_font)
     existing_cjk = [p.resolve() for p in cjk_candidates if p.is_file()]
     default_cjk = next(
         (p for p in existing_cjk if _font_covers_text(p, all_used)),
@@ -505,9 +514,16 @@ def _style_map_for_chars(
 
 
 def verified_style_replacements(
-    doc: ezdxf.document.Drawing, names: Sequence[str] | None = None,
+    doc: ezdxf.document.Drawing, names: Sequence[str] | None = None, *,
+    include_declared: bool = False,
 ) -> dict[str, tuple[Path, str]]:
-    """Return only full-coverage substitutions for used non-ASCII styles. Never edit the document."""
+    """Return full-coverage local fonts for used non-ASCII styles.
+
+    By default return only substitutions, preserving generated STYLE behavior.
+    A renderer can request the verified declared fonts too: their presence on
+    disk does not establish that its separate font cache resolves them. Never
+    edit the document.
+    """
     allowed = None if names is None else {name.casefold() for name in names}
     used = _collect_style_used_chars(doc)
     choices: dict[str, str] | None = None
@@ -522,6 +538,8 @@ def verified_style_replacements(
             continue
         requested = resolve_trusted_requested_font(style.dxf.get("font", ""))
         if requested and _font_covers_text(requested, chars):
+            if include_declared:
+                result[name] = (requested, "".join(sorted(chars)))
             continue
         if choices is None:
             choices = _style_map_for_chars(doc, used, shx_only=False)

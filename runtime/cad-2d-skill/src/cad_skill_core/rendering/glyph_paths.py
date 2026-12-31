@@ -83,7 +83,9 @@ def draw_checked_outline_layout(doc, layout, backend, config):
 
     bindings = tuple(
         preview._FontBinding(name, doc.styles.get(name).dxf.font, path, path.name, chars)
-        for name, (path, chars) in verified_style_replacements(doc).items()
+        # Bind verified declarations as well as substitutions. ezdxf's local
+        # font cache can be stale (e.g. a font was installed after first start).
+        for name, (path, chars) in verified_style_replacements(doc, include_declared=True).items()
     )
     snapshot = preview._snapshot_font_caches(bindings)
     try:

@@ -264,6 +264,8 @@ def check_installer(exe,home,previous=None):
     require(run(cad,"--version")=="cad-skill "+version,"CLI version mismatch")
     check_gear_cli(run,app,home)
     check_trace_cli(run,app,home)
+    print(run(app/"python-cad.exe", Path(__file__).resolve().parent / "tests/verify_private_font.py",
+              "--require-dwg"), flush=True)
     tests = Path(__file__).resolve().parents[2] / "runtime/cad-2d-skill/tests"
     for filename in ("test_mechanical_trace.py", "test_reference_checklist.py"):
         run(app/"python-cad.exe", "-c",

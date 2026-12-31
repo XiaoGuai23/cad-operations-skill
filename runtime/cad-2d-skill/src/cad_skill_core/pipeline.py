@@ -1197,6 +1197,8 @@ def _resolve_fonts(
     inventory = discover_fonts(
         build_font_search_roots(autocad_roots=autocad_roots, windows_roots=system_font_roots)
     )
+    from cad_skill_core.fonts.bundled_font import with_bundled_fallback
+    inventory = with_bundled_fallback(inventory)
     policy = load_font_policy(resolve_font_policy_path())
     zh_labels = (
         "图名 图号 比例 投影 第一角投影 技术要求 明细栏 序号 名称 数量 主视图 俯视图 仰视图 左视图 右视图 剖视"
