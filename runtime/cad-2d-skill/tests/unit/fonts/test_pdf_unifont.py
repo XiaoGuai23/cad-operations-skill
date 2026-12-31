@@ -215,3 +215,76 @@ def test_failed_native_registration_tries_the_next_working_face(tmp_path, monkey
     assert len(attempted) == 2
     assert ord("管") in supported and ord("母") not in supported
     assert supported == set(pdfmetrics.getFont(name).face.charWidths)
+
+
+def test_private_verified_unifont_is_available_without_any_system_fonts(tmp_path, monkeypatch):
+    """The Windows bundle's private font must participate without installing it globally."""
+    from hashlib import sha256
+    from cad_skill_core.fonts import bundled_font
+    from cad_skill_core.fonts.models import FontInventory, load_font_policy
+    from cad_skill_core.fonts.resolve import resolve_font
+    import importlib
+    pdf_module = importlib.import_module("cad_skill_core.fonts.pdf_unifont")
+    monkeypatch.setattr(pdf_module, "_UNIFONT_FILES", ())
+    pdf_unifont = pdf_module.pdf_unifont
+
+    monkeypatch.delenv("CAD_FONT_POLICY_PATH", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    directory = tmp_path / "private"
+    directory.mkdir()
+    path = directory / bundled_font.FONT_FILENAME
+    _write_cff(path)
+    monkeypatch.setattr(bundled_font, "_BUNDLE_DIR", directory)
+    monkeypatch.setattr(bundled_font, "FONT_SHA256", sha256(path.read_bytes()).hexdigest())
+    assert bundled_font.bundled_font_path() == path
+    inventory = bundled_font.with_bundled_fallback(FontInventory(()))
+    policy = load_font_policy()
+    for name in ("cjk", "latin", "engineering"):
+        assert bundled_font.POLICY_NAME in policy.ordered_for(name)
+    selected = resolve_font("中文⌀25", inventory, policy)
+    assert selected.primary_path == path and selected.missing_characters == ()
+    assert style_map.resolve_trusted_requested_font(path.name) == path
+    pdf = pdf_unifont(set("中文⌀25"))
+    assert pdf is not None and pdf.face.filename == str(path)
+    # Another local file with an identical name is not silently trusted.
+    assert path.is_file()
+    path.write_bytes(b"tampered")
+    assert bundled_font.bundled_font_path() is None
+    assert bundled_font.with_bundled_fallback(FontInventory(())).fonts == ()
+
+
+def test_private_upstream_font_satisfies_both_pdf_engines(tmp_path):
+    """Re-use the pinned, already verified CI font without requiring a system install."""
+    import os
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import sys
+    from hashlib import sha256
+
+    from cad_skill_core.fonts import bundled_font
+
+    ci_font = style_map.resolve_trusted_requested_font("cad-ci-unifont-16.0.04.otf")
+    if ci_font is None or sha256(ci_font.read_bytes()).hexdigest() != bundled_font.FONT_SHA256:
+        pytest.skip("pinned GNU Unifont CI asset is not available")
+    private = tmp_path / "private"
+    private.mkdir()
+    shutil.copyfile(ci_font, private / bundled_font.FONT_FILENAME)
+    script = Path(__file__).resolve().parents[5] / "scripts/windows_bundle/tests/verify_private_font.py"
+    assert script.is_file()
+    env = dict(os.environ)
+    env.pop("CAD_FONT_POLICY_PATH", None)
+    output = tmp_path / "output"
+    output.mkdir()
+    command = (
+        "import runpy,sys; from pathlib import Path; "
+        "from cad_skill_core.fonts import bundled_font; "
+        "bundled_font._BUNDLE_DIR=Path(sys.argv[1]); "
+        "runpy.run_path(sys.argv[2])['exercise'](Path(sys.argv[3]), require_dwg=False)"
+    )
+    proc = subprocess.run([sys.executable, "-c", command, str(private), str(script), str(output)],
+                          env=env, text=True, capture_output=True, timeout=90)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "PASS private font:" in proc.stdout

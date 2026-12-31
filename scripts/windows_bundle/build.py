@@ -36,6 +36,11 @@ EXTRA = [
     ("mingw-w64-libiconv-1.18-1.src.tar.zst",MINGW,"d40dc594479c0fba9aa492c5cbf63dd81a7cc4b91cc1d93619bb43c622d04709"),
     ("mingw-w64-pcre2-10.47-1.src.tar.zst",MINGW,"d1af57f4346ec9542f1d191c94c470340f6268bfa732718f6db1b89d75fd6502"),
 ]
+FONT_RECORD = (
+    "unifont-16.0.04.otf",
+    "https://ftp.gnu.org/gnu/unifont/unifont-16.0.04/unifont-16.0.04.otf",
+    "0e3981ab552231b5a2a870f2b61741903a4bf25c23ef5aeb05fdced1b3c7af4d",
+)
 SCRIPTS = ("cad_cn.py", "_libredwg_bylayer.py")
 # Pin the executable, isolation policy, dispatch code and release manifest into
 # all stable launchers. Conversion workers have their own independent checks.
@@ -104,6 +109,7 @@ def dependencies(cache,offline):
     data=read("dependencies.lock.json")
     cache.mkdir(exist_ok=True,parents=True)
     records=[(n,url+n,h) for n,url,h in EXTRA]+[(r["file"],r["url"],r["sha256"]) for r in data]
+    records.append(FONT_RECORD)
     records.extend(converter.artifacts())
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         list(pool.map(lambda r:get(cache,offline,r),records))
@@ -252,6 +258,18 @@ def runtime(repo,payload,cache,wheels,project):
             if hashlib.sha256(buf).hexdigest()!=sha:raise ValueError(name)
             put(payload/"dwg"/name,buf)
     notices=payload/"licenses"
+    # Ship the unmodified OFL font within the isolated runtime, not in SYSTEM Fonts.
+    font_module=ast.parse((src/"fonts/bundled_font.py").read_text("utf-8"))
+    font_constants={stmt.targets[0].id:ast.literal_eval(stmt.value)
+                    for stmt in font_module.body if isinstance(stmt,ast.Assign)
+                    and isinstance(stmt.targets[0],ast.Name)
+                    and stmt.targets[0].id in ("FONT_FILENAME","FONT_SHA256")}
+    filename,url,sha=FONT_RECORD
+    if font_constants["FONT_SHA256"]!=sha or digest(cache/filename)!=sha:
+        raise ValueError("Private engineering font identity mismatch")
+    put(to/"fonts/bundled"/font_constants["FONT_FILENAME"],(cache/filename).read_bytes())
+    for name in ("LICENSE.txt","NOTICE.txt"):
+        put(notices/"Unifont"/name,(HERE/"notices/Unifont"/name).read_bytes())
     for dependency in ("cryptography","cffi","pycparser"):
         version_info=next((r for r in wheels if r["name"].lower()==dependency),None)
         if version_info is None:
@@ -274,6 +292,7 @@ def runtime(repo,payload,cache,wheels,project):
         "\nPython 3.12.10 x64  https://www.python.org/downloads/release/python-31210/\n"+
         "Python 许可条款见 py/LICENSE.txt。第三方 Python 库的许可和版权声明在 py/pkgs 下相应的 .dist-info 目录内，"+
         "原始发行文件和摘要列于 dependencies.lock.json。\n"+
+        "内置 GNU Unifont 16.0.04 私有字体（SIL OFL 1.1），详见 Unifont/NOTICE.txt 和 LICENSE.txt。\n"+
         "DWG 转换组件、授权条款和对应源码详见 LibreDWG/THIRD-PARTY-LibreDWG.txt 和 ACadSharp/NOTICE.txt。\n"+
         "\n".join(f"{r['name']} {r['version']}   https://pypi.org/project/{r['name']}/{r['version']}/" for r in wheels)+"\n")
     private_roots=(repo,payload,Path.home(),Path(sys.base_prefix),Path(sys.prefix))

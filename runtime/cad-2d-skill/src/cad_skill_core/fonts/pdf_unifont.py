@@ -132,9 +132,11 @@ def _load(path: Path) -> TTFont | None:
 
 def pdf_unifont(required: set[str]) -> TTFont | None:
     """Look up fixed basenames under the same trusted roots as the outline renderer."""
+    from .bundled_font import bundled_font_path
     with _LOCK:
-        for filename in _UNIFONT_FILES:
-            path = resolve_trusted_requested_font(filename)
+        paths = [resolve_trusted_requested_font(filename) for filename in _UNIFONT_FILES]
+        paths.append(bundled_font_path())
+        for path in paths:
             if path is None:
                 continue
             try:
