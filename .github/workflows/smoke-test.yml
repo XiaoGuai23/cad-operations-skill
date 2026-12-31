@@ -110,15 +110,27 @@ jobs:
           if os.name != "nt" and shutil.which("fc-cache"):
               subprocess.run(["fc-cache", "-f"], check=False)
 
-          policy_json = json.dumps(
-              {"fonts": {"cjk": ["Unifont"], "latin": ["Unifont"], "engineering": ["Unifont"]}},
-              indent=2,
-          ) + "\n"
+          # Keep the CI system font first, but preserve the private bundle
+          # fallback from the shipped policy for isolated no-system-font tests.
+          # Derive it from both original policy files so a missing production
+          # preference cannot be hidden by the CI override.
+          from yaml import safe_load
+          groups = ("cjk", "latin", "engineering")
           for rel in (
               "runtime/cad-2d-skill/knowledge/drawing-rules/font-policy.yaml",
               "runtime/cad-2d-skill/src/cad_skill_core/web_assets/knowledge/drawing-rules/font-policy.yaml",
           ):
-              Path(rel).write_text(policy_json, encoding="utf-8")
+              path = Path(rel)
+              original = safe_load(path.read_text(encoding="utf-8"))["fonts"]
+              fallback = "CAD Skill Unifont"
+              for group in groups:
+                  if fallback not in original[group]:
+                      raise RuntimeError(f"Missing private font fallback in shipped {rel}: {group}")
+              policy_json = json.dumps(
+                  {"fonts": {group: ["Unifont", fallback] for group in groups}},
+                  indent=2,
+              ) + "\n"
+              path.write_text(policy_json, encoding="utf-8")
 
           from ezdxf.fonts import fonts as ez_fonts
           ez_fonts.build_system_font_cache()
