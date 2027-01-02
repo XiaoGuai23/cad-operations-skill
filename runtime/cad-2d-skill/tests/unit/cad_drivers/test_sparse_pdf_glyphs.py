@@ -168,3 +168,59 @@ def test_direct_export_keeps_backend_subsetter_after_private_plot(replaced_font,
     assert not calls
     assert pdf_font_cache.subset_for_batch(current, "A轴") is not current
     assert len(calls) == 1
+
+
+def test_direct_subset_uses_current_file_for_a_single_remapped_glyph(replaced_font, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from cad_skill_core.rendering import pdf_font_cache
+
+    old, current, bound = replaced_font
+    stale = SimpleNamespace(fname=str(bound[0]), num_glyphs=old.num_glyphs, get_char_index=old.get_char_index)
+    monkeypatch.setattr(pdf_font_cache, "_SUBSETS", {})
+    # Asking for both swapped letters would give the same set of indices.
+    compact = pdf_font_cache.subset_for_batch(stale, "A")
+    assert compact is not stale
+    assert compact.get_char_index(ord("A"))
+    assert not compact.get_char_index(ord("轴"))
+    assert not compact.get_char_index(ord("轮"))
+    assert compact.load_char(ord("A")).horiAdvance == current.load_char(ord("A")).horiAdvance
+    for path, expected in zip(compact.get_path(), current.get_path(), strict=True):
+        np.testing.assert_array_equal(path, expected)
+
+
+@pytest.mark.parametrize("attribute, value", [("face_index", 1), ("num_faces", 2)])
+def test_subsets_do_not_mix_collection_faces(font_path, attribute, value, monkeypatch):
+    from types import SimpleNamespace
+    from cad_skill_core.rendering import pdf_font_cache
+
+    face = SimpleNamespace(fname=str(font_path), **{attribute: value})
+    monkeypatch.setattr(pdf_font_cache, "_SUBSETS", {})
+    assert pdf_font_cache.subset_for_batch(face, "A") is face
+    assert not pdf_font_cache._SUBSETS
+
+
+def test_extended_glyph_table_is_not_decoded_as_traditional_truetype(font_path, monkeypatch):
+    from fontTools.ttLib import TTFont
+    from matplotlib.ft2font import FT2Font
+    from cad_skill_core.rendering import pdf_font_cache
+
+    # A font can expose both tables. The compact reader only knows the
+    # lowercase glyf/loca pair with 16-bit component references.
+    original = TTFont.__contains__
+    monkeypatch.setattr(TTFont, "__contains__", lambda self, tag: tag == "GLYF" or original(self, tag))
+    assert pdf_font_cache._sparse_truetype(FT2Font(str(font_path)), "A轮") is None
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_missing_character_does_not_publish_partial_subset(font_path, monkeypatch, verified):
+    from hashlib import sha256
+    from matplotlib.ft2font import FT2Font
+    from cad_skill_core.rendering import pdf_font_cache
+
+    face = FT2Font(str(font_path))
+    assert face.get_char_index(ord("齿")) == 0
+    bound = (font_path, sha256(font_path.read_bytes()).hexdigest()) if verified else None
+    monkeypatch.setattr(pdf_font_cache, "_SUBSETS", {})
+    assert pdf_font_cache.subset_for_batch(face, "A齿", verified_font=bound) is face
+    assert not pdf_font_cache._SUBSETS

@@ -83,6 +83,10 @@ def private_font_file(data: bytes) -> tuple[Path, str]:
 class _GlyphNames:
     """Collect component references while fontTools expands a static glyph."""
 
+    # fontTools 4.69 also accepts extended GLYF data. Our reader only
+    # extracts classic glyf outlines with 16-bit component references.
+    extended = False
+
     def __init__(self, count: int) -> None:
         self.count = count
         # Include the recommended TrueType glyphs, as Matplotlib does.
@@ -121,7 +125,9 @@ def _sparse_truetype(face: Any, characters: str) -> bytes | None:
             raise PermissionError("This TrueType font disallows unrestricted outline subsetting")
         if (
             "glyf" not in src or src["post"].formatType != 3.0
-            or any(tag in src for tag in ("fvar", "COLR", "SVG ", "sbix", "CBDT"))
+            or any(tag in src for tag in (
+                "GLYF", "CFF ", "CFF2", "VARC", "fvar", "COLR", "SVG ", "sbix", "CBDT",
+            ))
             or src["maxp"].numGlyphs != face.num_glyphs
         ):
             return None
@@ -181,6 +187,9 @@ def subset_for_batch(
     src = Path(face.fname)
     if src.suffix.lower() != ".ttf" or len(characters) > 2048 or not characters:
         return face
+    # The per-file cache and sparse reader describe single-face fonts only.
+    if getattr(face, "face_index", 0) != 0 or getattr(face, "num_faces", 1) != 1:
+        return face
     try:
         # Only a private, content-bound plot can opt into sparse extraction.
         # Direct exports and caller-owned drawings use the backend's normal
@@ -206,17 +215,32 @@ def subset_for_batch(
                 data = None
             if data is None:
                 from fontTools.ttLib import TTFont
+                from matplotlib.ft2font import FT2Font
 
                 with TTFont(str(src), lazy=True) as original:
                     if "OS/2" in original and original["OS/2"].fsType & 0x302:
                         return face
-                with _backend_pdf_ps.get_glyphs_subset(str(src), characters) as subset:
-                    data = _backend_pdf_ps.font_as_file(subset).getvalue()
+                    # A cached face can predate a file replacement. Resolve
+                    # glyphs from this file and reject incomplete subsets.
+                    current = FT2Font(original.reader.file)
+                    glyphs = {current.get_char_index(ord(c)) for c in characters}
+                    if 0 in glyphs:
+                        return face
+                if hasattr(_backend_pdf_ps, "SubsetResults"):
+                    # Matplotlib 3.11 consumes a FontPath and glyph IDs.
+                    font_path = font_manager.FontPath(str(src), 0)
+                    with _backend_pdf_ps.get_glyphs_subset(font_path, glyphs) as subset:
+                        data = _backend_pdf_ps.font_as_file(subset.font).getvalue()
+                else:
+                    with _backend_pdf_ps.get_glyphs_subset(str(src), characters) as subset:
+                        data = _backend_pdf_ps.font_as_file(subset).getvalue()
             if len(data) > _MAX_FONT_BYTES or font_file_digest(src) != key[0]:
                 return face
-            path, digest = _SUBSETS[key] = private_font_file(data)
+            path, digest = private_font_file(data)
         subset_face = font_manager.get_font(str(path))
         if all(subset_face.get_char_index(ord(c)) for c in characters):
+            if cached is None:
+                _SUBSETS[key] = (path, digest)
             return subset_face
     except Exception:
         # Subsetting is optional. Preserve the normal backend on unsupported versions,
