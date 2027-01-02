@@ -3001,6 +3001,18 @@ def _resolve_cjk_mpl_font_and_ft2() -> tuple[Any, str | None, Any]:
                     return FontProperties(fname=ext_s), ext_s, ft_ext
             except Exception:
                 continue
+
+    # The offline bundle's font is private and never registered with the OS.
+    from cad_skill_core.fonts.bundled_font import bundled_font_path
+
+    private_font = bundled_font_path()
+    if private_font is not None:
+        try:
+            ft = get_font(str(private_font))
+            if _is_valid_cjk_ft2font(ft, private_font.name):
+                return FontProperties(fname=str(private_font)), str(private_font), ft
+        except Exception:
+            pass
     return None, None, None
 
 

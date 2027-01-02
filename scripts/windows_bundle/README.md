@@ -203,3 +203,7 @@ python -I -B -X utf8 scripts/windows_bundle/smoke.py $exe --previous $old --prev
 仅支持改孔径、改长度、平移、修改普通文字、倒角和圆角。模型每次最多提议 16 步。核对操作清单和红绿预演，点击确认才会生成新副本。选区或源文件变化要重新预演。原有交付要求继续生效。复杂代理对象、未开放接口的服务及无法返回规定格式的模型无法保证兼容。
 
 **English**  Select geometry, open AI revision and use the current local MCP endpoint with Codex, provide a compatible API endpoint and model ID, or paste a JSON plan. Only the instruction, selected handles and available units go to the model. Verify the destination and costs first. Check the visual preview before confirming a new copy.
+
+### Private engineering font fallback
+
+The Windows bundle includes the unchanged, SHA-256-pinned GNU Unifont 16.0.04 (SIL OFL 1.1) in its isolated Python runtime. It is used only as a fallback for missing glyph coverage and is not installed system-wide. License and attribution are shipped under `licenses/Unifont/`. Existing native CAD fonts retain priority; the private fallback is not a guarantee of font availability on another CAD installation.

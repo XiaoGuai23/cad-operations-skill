@@ -1,0 +1,12 @@
+GNU Unifont 16.0.04 (unifont-16.0.04.otf)
+
+Copyright © 1998-2025 Roman Czyborra, Paul Hardy, Qianqian Fang, Andrew Miller,
+Johnnie Weaver, David Corbett, Nils Moskopp, Rebecca Bettencourt, Ho-Seok Ee, et al.
+
+The original, unmodified font is redistributed under the SIL Open Font License
+Version 1.1. Upstream also offers GPL version 2 or later with the GNU font
+embedding exception. The upstream license text is in LICENSE.txt.
+
+Source: https://ftp.gnu.org/gnu/unifont/unifont-16.0.04/
+Font: https://ftp.gnu.org/gnu/unifont/unifont-16.0.04/unifont-16.0.04.otf
+SHA-256: 0e3981ab552231b5a2a870f2b61741903a4bf25c23ef5aeb05fdced1b3c7af4d
