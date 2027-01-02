@@ -211,3 +211,61 @@ def test_replot_uses_actual_readback_digest_and_nonplot_state(sheet, tmp_path):
         assert third and not third["render_reused"]
         assert Path(second["pdf_path"]).name == "second.pdf"
     assert not doc.layers.get("0").is_off()
+
+
+def test_replot_deflate_is_scoped_and_cache_respects_primary_size(sheet, tmp_path, monkeypatch):
+    import matplotlib as mpl
+    from matplotlib.backends.backend_pdf import PdfPages
+    from pypdf import PdfReader
+
+    path, digest = sheet
+    doc = _read(path, digest, "readback")
+    levels = []
+    save = PdfPages.savefig
+
+    def record(self, *args, **kwargs):
+        levels.append(mpl.rcParams["pdf.compression"])
+        return save(self, *args, **kwargs)
+
+    monkeypatch.setattr(PdfPages, "savefig", record)
+
+    def render(name, size=None):
+        return plots._export_dxf_matplotlib_pdf(
+            path, tmp_path / name, layout_names=["Model"], doc=doc, primary_pdf_size=size,
+        )
+
+    with reuse.plotting(doc, digest, "readback"), mpl.rc_context({"pdf.compression": 6}):
+        first = render("fast.pdf", 400_000)
+        again = render("fast-again.pdf", 400_001)
+        assert first and not first["render_reused"] and first["size"] <= 400_000
+        assert again and again["render_reused"] and again["sha256"] == first["sha256"]
+        normal = render("default.pdf")
+        assert normal and not normal["render_reused"]
+        assert levels == [1, 6] and mpl.rcParams["pdf.compression"] == 6
+        def page_bytes(info):
+            return PdfReader(info["pdf_path"]).pages[0].get_contents().get_data()
+        assert page_bytes(first) == page_bytes(normal)
+        assert render("default-again.pdf", 400_000)["render_reused"]
+        with mpl.rc_context({"pdf.compression": 3}):
+            render("custom.pdf", 50)
+            assert levels == [1, 6, 3] and mpl.rcParams["pdf.compression"] == 3
+
+        # Simulate a larger fast copy while preserving a valid PDF with comments.
+        def padded(self, *args, **kwargs):
+            record(self, *args, **kwargs)
+            if mpl.rcParams["pdf.compression"] == 1:
+                import random
+                noise = random.Random(42).randbytes(440_000).hex().encode("ascii")
+                self._file.write(b"%" + noise + b"\n")
+
+        monkeypatch.setattr(PdfPages, "savefig", padded)
+        reuse._plots.clear()
+        fallback = render("fallback.pdf", 400_000)
+        assert fallback and levels[-2:] == [1, 6] and fallback["size"] <= 400_000
+        assert render("fallback-again.pdf", 400_000)["render_reused"]
+        reuse._plots.clear()
+        big = render("big.pdf", 400_001)
+        assert big["size"] > 400_000
+        assert render("big-again.pdf", 400_001)["render_reused"]
+        assert not render("small.pdf", 400_000)["render_reused"]
+        assert levels[-2:] == [1, 6]

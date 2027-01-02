@@ -5,14 +5,16 @@ from __future__ import annotations
 from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from functools import lru_cache
 from heapq import heappop, heappush
 import gc
 import hashlib
 from itertools import chain, count
 import json
 from math import atan2, cos, degrees, floor, hypot, isfinite, radians, sin
-from operator import itemgetter
+from operator import itemgetter, length_hint
 from pathlib import Path
 import re
 import threading
@@ -620,6 +622,39 @@ def _pt_seg_dist2_np(px: Any, py: Any, x1: Any, y1: Any, x2: Any, y2: Any) -> An
     return rx * rx + ry * ry
 
 
+_TERMINAL_BATCH = 32 * 1024
+
+
+def _cluster_distance2_np(px: Any, py: Any, starts: Any, counts: Any, kinds: Any, geometry: Any) -> Any:
+    """Minimum squared distance from each endpoint to its candidate cluster.
+
+    The caller caps the full expansion at 3,500,000 primitives. Expand the
+    owner index once, then project in bounded batches so large clusters do
+    not require full-size copies of every coordinate and intermediate.
+    A cluster spanning batches contributes to the same output minimum.
+    """
+    assert _np is not None
+    result = _np.full(len(counts), _np.inf, dtype=_np.float64)
+    owner = _np.repeat(_np.arange(len(counts), dtype=_np.int32), counts)
+    offsets = starts - (_np.cumsum(counts, dtype=_np.int32) - counts)
+    for first in range(0, len(owner), _TERMINAL_BATCH):
+        batch = owner[first:first + _TERMINAL_BATCH]
+        members = _np.arange(first, first + len(batch), dtype=_np.int32) + offsets[batch]
+        segments = kinds[members] == 1
+        if _np.any(segments):
+            ids = batch[segments]
+            x1, y1, x2, y2 = geometry.take(members[segments], axis=0).T
+            d2 = _pt_seg_dist2_np(px[ids], py[ids], x1, y1, x2, y2)
+            _np.minimum.at(result, ids, d2)
+        circles = ~segments
+        if _np.any(circles):
+            ids = batch[circles]
+            cx, cy, radius, _ = geometry.take(members[circles], axis=0).T
+            distance = _np.maximum(0.0, _np.hypot(px[ids] - cx, py[ids] - cy) - radius)
+            _np.minimum.at(result, ids, distance * distance)
+    return result
+
+
 def _segs_within_tol_np(s1_arr: Any, s2_arr: Any, tol2: float) -> Any:
     assert _np is not None
     x1, y1, x2, y2 = s1_arr[:, 0], s1_arr[:, 1], s1_arr[:, 2], s1_arr[:, 3]
@@ -714,7 +749,7 @@ def _candidate_pairs_from_bboxes_arr(b_arr: Any, tol: float) -> tuple[Any, Any] 
     # Rows from consecutive devices normally contain long ordered runs.
     # Stable sorting exploits these and keeps coincident starts in file order.
     order = _np.argsort(b_arr[:, 0], kind="stable").astype(_np.int32)
-    bs = b_arr[order]
+    bs = b_arr.take(order, axis=0)
     if _sld_graph is not None:
         raw = _sld_graph.pairs(bs, order, tol)
         if raw is not None:
@@ -782,8 +817,8 @@ def _bipartite_bbox_pairs_arr(a_arr: Any, b_arr: Any, tol: float) -> tuple[Any, 
     if nar_ids.size > 0:
         bn = b_arr if not wide_ids.size else b_arr[nar_ids]
         ord_n = _np.argsort(bn[:, 0], kind="stable").astype(_np.int32)
-        bn_s = bn[ord_n]
-        sorted_b_ids = nar_ids[ord_n]
+        bn_s = bn.take(ord_n, axis=0)
+        sorted_b_ids = nar_ids[ord_n] if wide_ids.size else ord_n
         if _sld_graph is not None and not wide_ids.size:
             raw = _sld_graph.bipartite(a_arr, bn_s, sorted_b_ids, tol)
             if raw is not None:
@@ -1033,6 +1068,24 @@ def _compute_text_bbox_from_fields(
 
     if abs(rot_deg) <= 1e-9:
         return (anchor_x + u0, anchor_y + v0, anchor_x + u1, anchor_y + v1)
+    lx, ly, bx, by, rx, ry, tx, ty = _rotated_text_terms(u0, u1, v0, v1, rot_deg)
+    return (
+        anchor_x + lx - ly,
+        anchor_y + bx + by,
+        anchor_x + rx - ry,
+        anchor_y + tx + ty,
+    )
+
+
+@lru_cache(maxsize=512)
+def _rotated_text_terms(
+    u0: float, u1: float, v0: float, v1: float, rot_deg: float,
+) -> tuple[float, float, float, float, float, float, float, float]:
+    """Reuse only rotation products, with every scalar input in the key.
+
+    Repeated label widths are common in feeder bays. Never combine the two
+    offsets before adding the anchor: that can change a border decision.
+    """
     rad = radians(rot_deg)
     cs, sn = cos(rad), sin(rad)
     # The local rectangle has ordered bounds. Each projected extremum
@@ -1043,10 +1096,10 @@ def _compute_text_bbox_from_fields(
     low_u, high_u = (u0, u1) if sn >= 0 else (u1, u0)
     low_v, high_v = (v0, v1) if cs >= 0 else (v1, v0)
     return (
-        anchor_x + left_u * cs - left_v * sn,
-        anchor_y + low_u * sn + low_v * cs,
-        anchor_x + right_u * cs - right_v * sn,
-        anchor_y + high_u * sn + high_v * cs,
+        left_u * cs, left_v * sn,
+        low_u * sn, low_v * cs,
+        right_u * cs, right_v * sn,
+        high_u * sn, high_v * cs,
     )
 
 
@@ -1129,21 +1182,34 @@ def _single_line_containment(
     segments: Sequence[tuple[float, float, float, float]],
     frame: tuple[float, float, float, float] | None,
     title: tuple[float, float, float, float] | None,
+    *,
+    rows: Any | None = None,
+    not_single: Sequence[int] = (),
 ) -> tuple[int, int]:
     """Filter single LINE entities by bounds, then clip title candidates exactly."""
     assert _np is not None
-    rows = _segment_rows(segments)
+    if rows is None:
+        rows = _segment_rows(segments)
     left = _np.minimum(rows[:, 0], rows[:, 2])
     right = _np.maximum(rows[:, 0], rows[:, 2])
     bottom = _np.minimum(rows[:, 1], rows[:, 3])
     top = _np.maximum(rows[:, 1], rows[:, 3])
     oob = hits = 0
+    # An index tuple would be interpreted by NumPy as one index per axis.
+    # Keep only one integer index array for both clipping masks.
+    excluded = _np.asarray(not_single, dtype=_np.intp) if len(not_single) else None
     if frame is not None:
         x0, y0, x1, y1 = frame
-        oob = int(_np.count_nonzero((left < x0) | (right > x1) | (bottom < y0) | (top > y1)))
+        outside = (left < x0) | (right > x1) | (bottom < y0) | (top > y1)
+        if excluded is not None:
+            outside[excluded] = False
+        oob = int(_np.count_nonzero(outside))
     if title is not None:
         x0, y0, x1, y1 = title
-        candidates = _np.flatnonzero((right >= x0) & (left <= x1) & (top >= y0) & (bottom <= y1))
+        inside = (right >= x0) & (left <= x1) & (top >= y0) & (bottom <= y1)
+        if excluded is not None:
+            inside[excluded] = False
+        candidates = _np.flatnonzero(inside)
         hits = sum(_segment_intersects_open_rect(segments[i], *title) for i in candidates.tolist())
     return oob, hits
 
@@ -1155,6 +1221,8 @@ def _audit_frame_and_title_block_containment(
     frame_tol_mm: float = 0.5,
     title_inset_mm: float = 0.5,
     line_segments: Sequence[tuple[float, float, float, float]] = (),
+    line_rows: Any | None = None,
+    not_single: Sequence[int] = (),
 ) -> dict[str, Any]:
     """Verify all BUS / WIRE / EQUIP primitives stay inside the inner frame and out of the title block."""
     frame_rects: list[tuple[float, float, float, float]] = []
@@ -1236,6 +1304,7 @@ def _audit_frame_and_title_block_containment(
                 line_segments,
                 (fx0, fy0, fx1, fy1) if inner_frame_bbox is not None else None,
                 (ix0, iy0, ix1, iy1) if title_block_bbox is not None else None,
+                rows=line_rows, not_single=not_single,
             )
         for idx, (ent_obj, eff_layer) in enumerate(expanded_items):
             lu = eff_layer.strip().upper()
@@ -2537,6 +2606,8 @@ def _audit_equipment_wire_bus_graph(
     bus_segs: Sequence[tuple[float, float, float, float]],
     *,
     equip_prims_override: Sequence[list[tuple[str, tuple[float, ...]]]] | None = None,
+    equip_line_rows: list[tuple[float, float, float, float]] | None = None,
+    equip_other: dict[int, list[tuple[str, tuple[float, ...]]]] | None = None,
     equip_np_pack: tuple[Any, Any, Any, list[tuple[float, float, float, float]], dict[int, list[tuple[str, tuple[float, ...]]]]] | None = None,
     wire_arr_override: Any | None = None,
     wire_bboxes_arr_override: Any | None = None,
@@ -2554,12 +2625,22 @@ def _audit_equipment_wire_bus_graph(
         n_equip = int(eq_kind_arr.shape[0])
         equip_prims_per_entity: list[list[tuple[str, tuple[float, ...]]]] = []
     else:
-        equip_prims_per_entity = (
-            list(equip_prims_override)
-            if equip_prims_override is not None
-            else [_entity_primitives(ent) for ent in equip_entities]
-        )
-        n_equip = len(equip_prims_per_entity)
+        if equip_line_rows is not None:
+            assert equip_other is not None
+            n_equip = len(equip_line_rows)
+            equip_prims_per_entity = []
+            if _np is None or (n_equip < 96 and len(wire_segs) < 96):
+                equip_prims_per_entity = [
+                    equip_other[i] if i in equip_other else [("seg", row)]
+                    for i, row in enumerate(equip_line_rows)
+                ]
+        else:
+            equip_prims_per_entity = (
+                list(equip_prims_override)
+                if equip_prims_override is not None
+                else [_entity_primitives(ent) for ent in equip_entities]
+            )
+            n_equip = len(equip_prims_per_entity)
         eq_kind_arr = None
         eq_geom_arr = None
         eq_bbox_arr = None
@@ -2657,34 +2738,43 @@ def _audit_equipment_wire_bus_graph(
     if use_vec_graph:
         assert _np is not None
         if equip_np_pack is None:
-            eq_kinds_build = [0] * n_equip
-            eq_geom_rows = [(0.0, 0.0, 0.0, 0.0)] * n_equip
+            if equip_line_rows is not None:
+                # Lines already occupy their original entity slot. Fill only
+                # the exceptions, including empty and multi-primitive symbols.
+                assert equip_other is not None
+                eq_kind_arr = _np.ones(n_equip, dtype=_np.int8)
+                eq_geom_rows = equip_line_rows
+                other_prims = equip_other.items()
+            else:
+                eq_kind_arr = _np.zeros(n_equip, dtype=_np.int8)
+                eq_geom_rows = [(0.0, 0.0, 0.0, 0.0)] * n_equip
+                other_prims = enumerate(equip_prims_per_entity)
             eq_multi_map = {}
-            for idx_eq, prims in enumerate(equip_prims_per_entity):
+            for idx_eq, prims in other_prims:
                 n_pr = len(prims)
-                if n_pr == 1:
+                if n_pr == 0:
+                    eq_kind_arr[idx_eq] = 0
+                elif n_pr == 1:
                     k0, d0 = prims[0]
                     if k0 == "seg":
-                        eq_kinds_build[idx_eq] = 1
+                        eq_kind_arr[idx_eq] = 1
                         eq_geom_rows[idx_eq] = d0  # type: ignore[assignment]
                     else:
-                        eq_kinds_build[idx_eq] = 2
+                        eq_kind_arr[idx_eq] = 2
                         eq_geom_rows[idx_eq] = (d0[0], d0[1], d0[2], 0.0)
                 elif n_pr > 1:
-                    eq_kinds_build[idx_eq] = 3
+                    eq_kind_arr[idx_eq] = 3
                     eq_multi_map[idx_eq] = prims
-            eq_kind_arr = _np.asarray(eq_kinds_build, dtype=_np.int8)
             eq_geom_arr = _segment_rows(eq_geom_rows)
-            eq_bbox_arr = _np.zeros((n_equip, 4), dtype=_np.float64)
-            s_m = eq_kind_arr == 1
-            if _np.any(s_m):
-                gs = eq_geom_arr[s_m]
-                eq_bbox_arr[s_m, 0] = _np.minimum(gs[:, 0], gs[:, 2])
-                eq_bbox_arr[s_m, 1] = _np.minimum(gs[:, 1], gs[:, 3])
-                eq_bbox_arr[s_m, 2] = _np.maximum(gs[:, 0], gs[:, 2])
-                eq_bbox_arr[s_m, 3] = _np.maximum(gs[:, 1], gs[:, 3])
-            c_m = eq_kind_arr == 2
-            if _np.any(c_m):
+            # Empty slots have zero rows. Circle and multi-primitive bounds
+            # overwrite their slots after this contiguous pass.
+            eq_bbox_arr = _np.empty_like(eq_geom_arr)
+            eq_bbox_arr[:, 0] = _np.minimum(eq_geom_arr[:, 0], eq_geom_arr[:, 2])
+            eq_bbox_arr[:, 1] = _np.minimum(eq_geom_arr[:, 1], eq_geom_arr[:, 3])
+            eq_bbox_arr[:, 2] = _np.maximum(eq_geom_arr[:, 0], eq_geom_arr[:, 2])
+            eq_bbox_arr[:, 3] = _np.maximum(eq_geom_arr[:, 1], eq_geom_arr[:, 3])
+            c_m = _np.flatnonzero(eq_kind_arr == 2)
+            if c_m.size:
                 gc_a = eq_geom_arr[c_m]
                 eq_bbox_arr[c_m, 0] = gc_a[:, 0] - gc_a[:, 2]
                 eq_bbox_arr[c_m, 1] = gc_a[:, 1] - gc_a[:, 2]
@@ -3323,11 +3413,7 @@ def _audit_equipment_wire_bus_graph(
                             ord_k_pos = eq_kind_arr[ent_order_by_cid] > 0
                             mem_arr = ent_order_by_cid[ord_k_pos & valid_c_mask[cid_arr[ent_order_by_cid]]]
                         pk_arr = eq_kind_arr[mem_arr]
-                        mem_geom = eq_geom_arr[mem_arr]
-                        p0_arr = mem_geom[:, 0]
-                        p1_arr = mem_geom[:, 1]
-                        p2_arr = mem_geom[:, 2]
-                        p3_arr = mem_geom[:, 3]
+                        mem_geom = eq_geom_arr.take(mem_arr, axis=0)
                     else:
                         vc_prim_cnts = _np.empty(n_vc, dtype=_np.int32)
                         flat_pk: list[int] = []
@@ -3352,10 +3438,7 @@ def _audit_equipment_wire_bus_graph(
                                     flat_p2.append(d_pv[2])
                                     flat_p3.append(0.0)
                         pk_arr = _np.asarray(flat_pk, dtype=_np.int8)
-                        p0_arr = _np.asarray(flat_p0, dtype=_np.float64)
-                        p1_arr = _np.asarray(flat_p1, dtype=_np.float64)
-                        p2_arr = _np.asarray(flat_p2, dtype=_np.float64)
-                        p3_arr = _np.asarray(flat_p3, dtype=_np.float64)
+                        mem_geom = _np.column_stack((flat_p0, flat_p1, flat_p2, flat_p3)).astype(_np.float64, copy=False)
                     vc_prim_starts = _np.zeros(n_vc, dtype=_np.int32)
                     if n_vc > 1:
                         vc_prim_starts[1:] = _np.cumsum(vc_prim_cnts[:-1], dtype=_np.int32)
@@ -3394,36 +3477,15 @@ def _audit_equipment_wire_bus_graph(
                             ep_hit_p = _np.zeros(n_pairs, dtype=bool)
                             use_ep1_all = in1_p.copy()
                         if endpoint_masks is None and tot_exp > 0:
-                            n_act = int(act_p_idx.size)
                             act_vc = pair_vc[act_p_idx]
-                            exp_act = _np.repeat(_np.arange(n_act, dtype=_np.int32), cnts_act)
-                            cum_p = _np.cumsum(cnts_act, dtype=_np.int32)
-                            exp_prim = _np.repeat(vc_prim_starts[act_vc], cnts_act) + (
-                                _np.arange(tot_exp, dtype=_np.int32) - _np.repeat(cum_p - cnts_act, cnts_act)
-                            )
+                            starts_act = vc_prim_starts[act_vc]
                             in1_act = in1_p[act_p_idx]
                             in2_act = in2_p[act_p_idx]
                             qx_act = _np.where(in1_act, pw_x1[act_p_idx], pw_x2[act_p_idx])
                             qy_act = _np.where(in1_act, pw_y1[act_p_idx], pw_y2[act_p_idx])
-                            qx_e = qx_act[exp_act]
-                            qy_e = qy_act[exp_act]
-
-                            dq_exp = _np.empty(tot_exp, dtype=_np.float64)
-                            is_seg_e = pk_arr[exp_prim] == 1
-                            if _np.any(is_seg_e):
-                                sp_i = exp_prim[is_seg_e]
-                                dq_exp[is_seg_e] = _pt_seg_dist2_np(
-                                    qx_e[is_seg_e], qy_e[is_seg_e],
-                                    p0_arr[sp_i], p1_arr[sp_i], p2_arr[sp_i], p3_arr[sp_i],
-                                )
-                            is_cir_e = ~is_seg_e
-                            if _np.any(is_cir_e):
-                                cp_i = exp_prim[is_cir_e]
-                                dcq = _np.maximum(0.0, _np.hypot(qx_e[is_cir_e] - p0_arr[cp_i], qy_e[is_cir_e] - p1_arr[cp_i]) - p2_arr[cp_i])
-                                dq_exp[is_cir_e] = dcq * dcq
-
-                            dq_min_act = _np.full(n_act, _np.inf, dtype=_np.float64)
-                            _np.minimum.at(dq_min_act, exp_act, dq_exp)
+                            dq_min_act = _cluster_distance2_np(
+                                qx_act, qy_act, starts_act, cnts_act, pk_arr, mem_geom,
+                            )
 
                             both_act = in1_act & in2_act
                             if _np.any(both_act):
@@ -3431,28 +3493,10 @@ def _audit_equipment_wire_bus_graph(
                                 cnts_b = cnts_act[b_sub]
                                 tot_b = int(_np.sum(cnts_b))
                                 if tot_b > 0:
-                                    exp_b = _np.repeat(_np.arange(b_sub.size, dtype=_np.int32), cnts_b)
-                                    cum_b = _np.cumsum(cnts_b, dtype=_np.int32)
-                                    prim_b = _np.repeat(vc_prim_starts[act_vc[b_sub]], cnts_b) + (
-                                        _np.arange(tot_b, dtype=_np.int32) - _np.repeat(cum_b - cnts_b, cnts_b)
+                                    q2_ids = act_p_idx[b_sub]
+                                    d2_min_b = _cluster_distance2_np(
+                                        pw_x2[q2_ids], pw_y2[q2_ids], starts_act[b_sub], cnts_b, pk_arr, mem_geom,
                                     )
-                                    q2x_b = pw_x2[act_p_idx[b_sub]][exp_b]
-                                    q2y_b = pw_y2[act_p_idx[b_sub]][exp_b]
-                                    d2_b = _np.empty(tot_b, dtype=_np.float64)
-                                    sb_m = pk_arr[prim_b] == 1
-                                    if _np.any(sb_m):
-                                        spb = prim_b[sb_m]
-                                        d2_b[sb_m] = _pt_seg_dist2_np(
-                                            q2x_b[sb_m], q2y_b[sb_m],
-                                            p0_arr[spb], p1_arr[spb], p2_arr[spb], p3_arr[spb],
-                                        )
-                                    cb_m = ~sb_m
-                                    if _np.any(cb_m):
-                                        cpb = prim_b[cb_m]
-                                        dcb = _np.maximum(0.0, _np.hypot(q2x_b[cb_m] - p0_arr[cpb], q2y_b[cb_m] - p1_arr[cpb]) - p2_arr[cpb])
-                                        d2_b[cb_m] = dcb * dcb
-                                    d2_min_b = _np.full(b_sub.size, _np.inf, dtype=_np.float64)
-                                    _np.minimum.at(d2_min_b, exp_b, d2_b)
                                     d1_cur = dq_min_act[b_sub]
                                     better_ep2 = d2_min_b < d1_cur
                                     dq_min_act[b_sub] = _np.minimum(d1_cur, d2_min_b)
@@ -3683,7 +3727,9 @@ def _audit_equipment_wire_bus_graph(
         is_jdot_bulk = _np.zeros(n_clusters, dtype=bool)
         cid_to_jidx = _np.full(n_clusters, -1, dtype=_np.int32)
         if _np.any(is_c01):
-            c01_ents = ent_order_by_cid[is_c01[cid_arr[ent_order_by_cid]] & (eq_kind_arr[ent_order_by_cid] == 2)]
+            # Test in entity order once, then select in stable cluster order.
+            circle_only = is_c01[cid_arr] & (eq_kind_arr == 2)
+            c01_ents = ent_order_by_cid[circle_only[ent_order_by_cid]]
             c01_cids = cid_arr[c01_ents]
             c01_g = eq_geom_arr[c01_ents]
             if has_bus_bbs:
@@ -3710,9 +3756,8 @@ def _audit_equipment_wire_bus_graph(
                 j_cids_b = c01_cids[r_le_11]
                 is_jdot_bulk[j_cids_b] = True
                 j_arr_all = c01_g[r_le_11, :3]
-                j_rows_b = j_arr_all.tolist()
-                cid_to_jidx[j_cids_b] = _np.arange(len(j_rows_b), dtype=_np.int32)
-                junction_centers.extend((rj[0], rj[1], rj[2]) for rj in j_rows_b)
+                cid_to_jidx[j_cids_b] = _np.arange(len(j_arr_all), dtype=_np.int32)
+                junction_centers.extend(map(tuple, j_arr_all.tolist()))
 
         s4_cand_m = (
             valid_c_mask
@@ -5075,6 +5120,8 @@ except ImportError:
 
 _FAST_SLD_CACHE_LOCK = threading.Lock()
 _FAST_SLD_CACHE: OrderedDict[DXFContentKey, dict[str, Any]] = OrderedDict()
+_SLD_OVERLAP_BYTES = 2 * 1024 * 1024
+_SLD_DIGEST_SLOT = threading.Lock()
 _FAST_ALLOWED_TYPES = frozenset({"LINE", "CIRCLE", "ARC", "TEXT", "LWPOLYLINE"})
 _DXF_CODE_MAP: dict[str, int] = {}
 for _c_num in (0, 1, 2, 3, 5, 6, 7, 8, 10, 11, 20, 21, 30, 31, 38, 39, 40, 41, 42, 43, 48, 50, 51, 60, 62, 67, 70, 71, 72, 73, 90, 100, 210, 220, 230, 330, 370, 410, 1000, 1001, 1002, 1070, 1071):
@@ -5148,14 +5195,22 @@ def _try_fast_parse_ascii_sld(
     cache_key: DXFContentKey,
 ) -> dict[str, Any] | None:
     """Fast C-slice extractor for flat ASCII SLD DXFs; returns `None` to fall back to `ezdxf` on any complex/binary entity."""
+    if cache_key[1] != len(raw_bytes):
+        return None
     with _FAST_SLD_CACHE_LOCK:
         cached = _FAST_SLD_CACHE.get(cache_key)
         if cached is not None:
             _FAST_SLD_CACHE.move_to_end(cache_key)
             return cached
 
-    st_size = cache_key[1]
-    if st_size <= 0 or st_size > DEFAULT_MAX_INPUT_BYTES:
+    snapshot = _parse_sld_snapshot(raw_bytes)
+    if snapshot is not None:
+        _remember_sld_snapshot(cache_key, snapshot)
+    return snapshot
+
+
+def _parse_sld_snapshot(raw_bytes: bytes) -> dict[str, Any] | None:
+    if not 0 < len(raw_bytes) <= DEFAULT_MAX_INPUT_BYTES:
         return None
     if raw_bytes.startswith(BINARY_DXF_SENTINEL):
         return None
@@ -6515,7 +6570,9 @@ def _try_fast_parse_ascii_sld(
         if c_line_bulk_ok and eq_line_segs_bulk is not None:
             if n_eq_lines_bulk > 0 and eq_kinds_list:
                 eq_kind_f = _np.concatenate((_np.ones(n_eq_lines_bulk, dtype=_np.int8), _np.asarray(eq_kinds_list, dtype=_np.int8)))
-                eq_geom_f = _np.vstack((eq_line_segs_bulk, _np.asarray(eq_geom_rows, dtype=_np.float64)))
+                extra = _np.fromiter(chain.from_iterable(eq_geom_rows), dtype=_np.float64,
+                                     count=4 * len(eq_geom_rows)).reshape(-1, 4)
+                eq_geom_f = _np.concatenate((eq_line_segs_bulk, extra))
             elif n_eq_lines_bulk > 0:
                 eq_kind_f = _np.ones(n_eq_lines_bulk, dtype=_np.int8)
                 eq_geom_f = eq_line_segs_bulk
@@ -6557,7 +6614,9 @@ def _try_fast_parse_ascii_sld(
         if c_line_bulk_ok and wire_line_segs_bulk is not None:
             n_wl_b = int(wire_line_segs_bulk.shape[0])
             if n_wl_b > 0 and wire_segs:
-                fast_wire_arr = _np.vstack((wire_line_segs_bulk, _np.asarray(wire_segs, dtype=_np.float64)))
+                extra = _np.fromiter(chain.from_iterable(wire_segs), dtype=_np.float64,
+                                     count=4 * len(wire_segs)).reshape(-1, 4)
+                fast_wire_arr = _np.concatenate((wire_line_segs_bulk, extra))
             elif n_wl_b > 0:
                 fast_wire_arr = wire_line_segs_bulk
             elif wire_segs:
@@ -6639,7 +6698,13 @@ def _try_fast_parse_ascii_sld(
             # Check wire_segs (excluding ARC jumpers whose circle bboxes are in contain_single_circles), bus_segs, and badge contain_single_segs
             if fast_wire_bboxes_arr is not None and fast_wire_arr is not None:
                 n_w_all = int(fast_wire_bboxes_arr.shape[0])
-                if jumper_wire_indices:
+                if c_line_bulk_ok and wire_line_segs_bulk is not None:
+                    # Flat decoding stores LINEs first and appends only arc
+                    # jumpers. Their circles are checked separately below.
+                    line_end = len(wire_line_segs_bulk)
+                    wb_c = fast_wire_bboxes_arr[:line_end]
+                    wa_c = fast_wire_arr[:line_end]
+                elif jumper_wire_indices:
                     w_line_m = _np.ones(n_w_all, dtype=bool)
                     w_line_m[list(jumper_wire_indices)] = False
                     wb_c = fast_wire_bboxes_arr[w_line_m]
@@ -6826,12 +6891,56 @@ def _try_fast_parse_ascii_sld(
         "jumper_wire_indices": jumper_wire_indices,
         "containment_checks": containment_checks,
     }
+    return snapshot
+
+
+def _remember_sld_snapshot(cache_key: DXFContentKey, snapshot: dict[str, Any]) -> None:
     with _FAST_SLD_CACHE_LOCK:
         _FAST_SLD_CACHE[cache_key] = snapshot
         _FAST_SLD_CACHE.move_to_end(cache_key)
         while len(_FAST_SLD_CACHE) > _FAST_SLD_CACHE_MAX:
             _FAST_SLD_CACHE.popitem(last=False)
-    return snapshot
+
+
+def _read_sld_bytes(
+    raw: bytes, identity: tuple[str, int, int, int],
+) -> tuple[Any, dict[str, Any] | None]:
+    """On a cold large input, hash the immutable buffer while parsing it.
+
+    Metadata can rule out a hit but never authorizes one. The worker only
+    reads bytes, never a document or path. Concurrent audits use at most
+    one additional worker, and always join it before returning.
+    """
+    if len(raw) != identity[1]:
+        raise ValueError("DXF changed while reading the electrical drawing")
+    if len(raw) >= _SLD_OVERLAP_BYTES and _SLD_DIGEST_SLOT.acquire(blocking=False):
+        try:
+            with _READONLY_DXF_CACHE_LOCK:
+                possible_hit = any(k[:-1] == identity for k in _READONLY_DXF_CACHE)
+            with _FAST_SLD_CACHE_LOCK:
+                possible_hit = possible_hit or any(k[:-1] == identity for k in _FAST_SLD_CACHE)
+            if not possible_hit:
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="sld-digest") as worker:
+                    try:
+                        digest = worker.submit(hashlib.sha256, raw)
+                    except RuntimeError:  # Threads unavailable. Use the serial path below.
+                        pass
+                    else:
+                        snapshot = _parse_sld_snapshot(raw)
+                        key: DXFContentKey = (*identity, digest.result().hexdigest())
+                        if snapshot is not None:
+                            _remember_sld_snapshot(key, snapshot)
+                        return None, snapshot
+        finally:
+            _SLD_DIGEST_SLOT.release()
+
+    key = (*identity, hashlib.sha256(raw).hexdigest())
+    with _READONLY_DXF_CACHE_LOCK:
+        doc = _READONLY_DXF_CACHE.get(key)
+        if doc is not None:
+            _READONLY_DXF_CACHE.move_to_end(key)
+            return doc, None
+    return None, _try_fast_parse_ascii_sld(raw, key)
 
 
 def audit_electrical_sld(
@@ -6969,16 +7078,7 @@ def _audit_electrical_sld_impl(
             # an editor's later save and associate it with the previous digest.
             with dxf_path.open("rb", buffering=0) as stream:
                 raw = stream.read(identity[1] + 1)
-            if len(raw) != identity[1]:
-                raise ValueError("DXF changed while reading the electrical drawing")
-            stat_key: DXFContentKey = (*identity, hashlib.sha256(raw).hexdigest())
-            with _READONLY_DXF_CACHE_LOCK:
-                cached_doc = _READONLY_DXF_CACHE.get(stat_key)
-                if cached_doc is not None:
-                    _READONLY_DXF_CACHE.move_to_end(stat_key)
-                    doc = cached_doc
-            if doc is None:
-                fast_snap = _try_fast_parse_ascii_sld(raw, stat_key)
+            doc, fast_snap = _read_sld_bytes(raw, identity)
             del raw
         if fast_snap is None and doc is None:
             doc = read_dxf_readonly_cached(dxf_path)
@@ -6986,7 +7086,9 @@ def _audit_electrical_sld_impl(
         dxf_path = None
         doc = path
 
-    line_segments: list[tuple[float, float, float, float]] = []
+    equip_line_rows: list[tuple[float, float, float, float]] | None = None
+    equip_other: dict[int, list[tuple[str, tuple[float, ...]]]] = {}
+    not_single: list[int] = []
     if fast_snap is not None:
         raw_entity_count = int(fast_snap["raw_entity_count"])
         total_entity_count = raw_entity_count
@@ -7049,30 +7151,30 @@ def _audit_electrical_sld_impl(
         equip_prims_cached = []
         equip_circle_count = equip_line_count = bus_entity_count = 0
         bus_segs = []
-        wire_entities: list[Any] = []
-        wire_lines: list[tuple[float, float, float, float] | None] = []
-        batch_lines = _np is not None and len(msp) >= 256
+        wire_entity_count = 0
+        wire_segs, jumper_wire_indices = [], set()
+        batch_lines = _np is not None and length_hint(msp) >= 256
+        if batch_lines:
+            equip_line_rows = []
         containment_items = []
         # Derive all views of the current document in one pass. Do not
         # cache decisions across calls: callers may edit the document.
         for ent_e, eff_layer, dtype in visible_items():
             type_counts[dtype] = type_counts.get(dtype, 0) + 1
             layer_counts[eff_layer] = layer_counts.get(eff_layer, 0) + 1
-            lu_e = eff_layer.strip().upper()
+            lu_e = eff_layer if eff_layer in {"WIRE", "EQUIP", "BUS"} else eff_layer.strip().upper()
             # For a straight conductor there is exactly one segment for
             # crossings, graph topology and clipping. Keep curved jumpers
             # and multi-segment entities on the per-entity path below.
-            if batch_lines and dtype == "LINE" and lu_e in {"WIRE", "EQUIP", "BUS"}:
+            if equip_line_rows is not None and dtype == "LINE" and lu_e in {"WIRE", "EQUIP", "BUS"}:
                 start, end = ent_e.dxf.start, ent_e.dxf.end
                 line = (start.x, start.y, end.x, end.y)
                 segments.append(line)
-                line_segments.append(line)
                 if lu_e == "WIRE":
-                    wire_entities.append(ent_e)
-                    wire_lines.append(line)
+                    wire_entity_count += 1
+                    wire_segs.append(line)
                 elif lu_e == "EQUIP":
-                    equip_entities.append(ent_e)
-                    equip_prims_cached.append([("seg", line)])
+                    equip_line_rows.append(line)
                     equip_line_count += 1
                 else:
                     bus_entity_count += 1
@@ -7092,10 +7194,18 @@ def _audit_electrical_sld_impl(
             elif lu_e != "QA-REDLINE-DIAG":
                 for kind, seg in prims:
                     if kind == "seg":
+                        if batch_lines:
+                            # Crossings include all visible geometry. Clipping
+                            # counts polylines once and ignores frame/title lines.
+                            not_single.append(len(segments))
                         segments.append(seg)
             if lu_e == "EQUIP":
-                equip_entities.append(ent_e)
-                equip_prims_cached.append(prims)
+                if equip_line_rows is not None:
+                    equip_other[len(equip_line_rows)] = prims
+                    equip_line_rows.append((0.0, 0.0, 0.0, 0.0))
+                else:
+                    equip_entities.append(ent_e)
+                    equip_prims_cached.append(prims)
                 if dtype == "CIRCLE":
                     equip_circle_count += 1
                 elif dtype in {"LINE", "LWPOLYLINE", "POLYLINE", "ARC", "SPLINE", "ELLIPSE"}:
@@ -7107,14 +7217,18 @@ def _audit_electrical_sld_impl(
                 else:
                     bus_segs.extend(seg for k, seg in prims if k == "seg")  # type: ignore[misc]
             elif lu_e == "WIRE":
-                wire_entities.append(ent_e)
-                wire_lines.append(None)
+                wire_entity_count += 1
+                extra_wires, jumpers = _extract_wire_segments_with_jumpers((ent_e,))
+                if jumpers:
+                    offset = len(wire_segs)
+                    jumper_wire_indices.update(offset + j for j in jumpers)
+                wire_segs.extend(extra_wires)
         total_entity_count = sum(type_counts.values())
         type_counts_dict = dict(sorted(type_counts.items()))
         layer_counts_dict = dict(sorted(layer_counts.items()))
         texts = [tv for tv, _, _ in text_items]
-        wire_entity_count = len(wire_entities)
-        wire_segs, jumper_wire_indices = _extract_wire_segments_with_jumpers(wire_entities, line_segments=wire_lines)
+        if batch_lines and len(segments) >= 64:
+            fast_segments_arr = _segment_rows(segments)
         if _np is not None and len(wire_segs) >= 96:
             fast_wire_arr = _segment_rows(wire_segs)
 
@@ -7135,7 +7249,8 @@ def _audit_electrical_sld_impl(
     labels_ok = len(failed_labels) == 0
 
     equip_entity_count = (
-        int(fast_snap["equip_entity_count"]) if fast_snap is not None else len(equip_entities)
+        int(fast_snap["equip_entity_count"]) if fast_snap is not None
+        else len(equip_line_rows) if equip_line_rows is not None else len(equip_entities)
     )
 
     if eff_expected_xfmrs is not None:
@@ -7224,7 +7339,9 @@ def _audit_electrical_sld_impl(
         fast_containment_checks
         if fast_containment_checks is not None
         else _audit_frame_and_title_block_containment(
-            containment_items, prims_by_idx, line_segments=line_segments,
+            containment_items, prims_by_idx,
+            line_segments=segments if equip_line_rows is not None else (),
+            line_rows=fast_segments_arr, not_single=not_single,
         )
     )
 
@@ -7262,6 +7379,8 @@ def _audit_electrical_sld_impl(
             wire_segs,
             bus_segs,
             equip_prims_override=equip_prims_cached,
+            equip_line_rows=equip_line_rows,
+            equip_other=equip_other,
             equip_np_pack=fast_equip_np_pack,
             wire_arr_override=fast_wire_arr,
             wire_bboxes_arr_override=fast_wire_bboxes_arr,

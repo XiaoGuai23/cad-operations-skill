@@ -1,6 +1,6 @@
 [project]
 name = "cad-operations-skill"
-version = "2.18.1"
+version = "2.18.2"
 description = "Mechanical, civil, environmental, electrical, and HVAC CAD drafting, coupled fixture change propagation, surgical revision, tiered DWG/PDF acceptance, 42-tool MCP server, and Web Studio"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -72,6 +72,7 @@ where = ["runtime/cad-2d-skill/src"]
 
 [tool.setuptools.package-data]
 cad_skill_core = [
+  "modeling3d/tolerance_lhs.json",
   "web_assets/assets/**/*",
   "web_assets/docs_bundle/**/*",
   "web_assets/knowledge/**/*",

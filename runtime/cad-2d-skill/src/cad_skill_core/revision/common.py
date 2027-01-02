@@ -189,8 +189,19 @@ def resolve_entities(doc, selectors: list[dict]) -> list:
 
 
 def sha256_file(path: Path) -> str:
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+    # Every call reads through EOF, including on short reads. A file descriptor
+    # avoids allocating a separate buffered reader per small drawing.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        first = os.read(fd, 32768)
+        digest = hashlib.sha256(first)
+        next_size = 1 if len(first) < 32768 else 262144
+        while chunk := os.read(fd, next_size):
+            digest.update(chunk)
+            next_size = 262144
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
 
 
 def _plain(value):

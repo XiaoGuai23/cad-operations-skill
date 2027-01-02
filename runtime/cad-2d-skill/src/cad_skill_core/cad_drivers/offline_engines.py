@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 
 PRIMARY = "libredwg"
@@ -59,6 +60,28 @@ def packaged_tool(name: str) -> Path | None:
         return None
     path = root/"dwg"/(name+".exe")
     return path if verified_cli(path) else None
+
+
+def sharp_inventory_ready(root: Path) -> bool:
+    """Only prove availability for a manifest that has no DWG.
+
+    Never use this query to choose an executable. Only the private interpreter
+    can observe its own fixed, verified engine for a short sequence of queries.
+    All other cases go through the normal on-disk check.
+    """
+    if root != bundle_root():
+        return False
+    if _BUNDLE_ROOT is not None and os.name == "nt" and Path(sys.executable) == root/"py/python.exe":
+        try:
+            from ._sharp_bundle import FILES
+            if type(FILES) is not dict or FILES.keys() != _SHARP_FILES:
+                return False
+            from ._worker_inventory import observe
+            if observe(root/"acadsharp", FILES):
+                return True
+        except (ImportError, OSError, AttributeError, TypeError, RuntimeError, ValueError, SyntaxError):
+            pass
+    return sharp_worker() is not None
 
 
 def sharp_worker() -> Path | None:

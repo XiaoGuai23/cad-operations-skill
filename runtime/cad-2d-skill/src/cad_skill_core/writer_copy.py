@@ -5,6 +5,7 @@ lose unrecognised groups. A change is a splice of complete, identified DXF tags.
 """
 from __future__ import annotations
 
+import re
 from collections import Counter
 from io import BytesIO
 from pathlib import Path
@@ -26,7 +27,39 @@ _Record = list[_Tag]
 _Edit = tuple[int, int, bytes]
 
 
-def _records(data: bytes) -> Iterator[_Record]:
+# Common model entities have one owner (330) and otherwise only group codes
+# 1..299. Anything else, including any additional pointer or XDATA, needs the
+# full record reader. Match pairs, not lines: a value may itself look like a tag.
+_SIMPLE_ENTITY = re.compile(
+    rb"  0\r?\n(?:LINE|LWPOLYLINE|CIRCLE|ARC|TEXT|MTEXT|HATCH)\r?\n"
+    rb"  5\r?\n[0-9a-fA-F]{1,16}\r?\n330\r?\n([0-9a-fA-F]{1,16})\r?\n"
+    rb"100\r?\nAcDbEntity\r?\n  8\r?\n[^\r\n]+\r?\n"
+    rb"(?:(?: [1-9][0-9]|[12][0-9][0-9]|  [1-9])\r?\n[^\n]*\n)++"
+)
+
+
+def _handle_key(value: bytes) -> bytes:
+    """Compare hexadecimal IDs by value without modifying the serialized tags."""
+    key = value.strip().upper()
+    if key.startswith(b"0") and not key.translate(None, b"0123456789ABCDEF"):
+        return key.lstrip(b"0") or b"0"
+    return key
+
+
+def _scan_entity_owners(data: bytes, start: int) -> tuple[int, dict[bytes, int]] | None:
+    """Count all owners in one contiguous ENTITIES section or fall back as a whole."""
+    owners: dict[bytes, int] = {}
+    pos = start
+    while match := _SIMPLE_ENTITY.match(data, pos):
+        owner = _handle_key(match[1])
+        owners[owner] = owners.get(owner, 0) + 1
+        pos = match.end()
+    if pos == start or not data.startswith((b"  0\nENDSEC\n", b"  0\r\nENDSEC\r\n"), pos):
+        return None
+    return pos, owners
+
+
+def _records(data: bytes, *, entity_pointers: Counter[bytes] | None = None) -> Iterator[_Record]:
     stream = BytesIO(data)
     record: _Record = []
     while True:
@@ -42,6 +75,16 @@ def _records(data: bytes) -> Iterator[_Record]:
         code = int(group)
         if code == 0 and record:
             yield record
+            if (entity_pointers is not None and len(record) == 2
+                    and record[0].code == 0 and record[0].value == b"SECTION"
+                    and record[1].code == 2 and record[1].value == b"ENTITIES"):
+                batch = _scan_entity_owners(data, pos)
+                if batch is not None:
+                    end, owners = batch
+                    entity_pointers.update(owners)
+                    stream.seek(end)
+                    record = []
+                    continue
             record = []
         record.append(_Tag(code, value.rstrip(b"\r\n"), pos, stream.tell()))
     if record:
@@ -49,10 +92,12 @@ def _records(data: bytes) -> Iterator[_Record]:
 
 
 def _one(record: _Record, code: int) -> bytes:
-    fields = [tag.value.strip().upper() for tag in record if tag.code == code]
+    fields = [tag.value for tag in record if tag.code == code]
     if len(fields) > 1:
         raise ValueError("DXF 对象存在重复字段，无法安全处理写入标记")
-    return fields[0] if fields else b""
+    if not fields:
+        return b""
+    return _handle_key(fields[0]) if code in (5, 330) else fields[0].strip().upper()
 
 
 def _entries(record: _Record) -> dict[bytes, tuple[_Tag, _Tag]]:
@@ -83,7 +128,7 @@ def _remove_dictionary_fields(
         if _one(root, 330) not in {b"0", b""}:
             continue
         name, link = _entries(root)[b"EZDXF_META"]
-        handle = link.value.strip().upper()
+        handle = _handle_key(link.value)
         meta = objects.get(handle)
         if not meta or meta[0].value.strip().upper() != b"DICTIONARY" or _one(meta, 330) != root_id:
             raise ValueError("EZDXF_META 字典缺失或所有者不一致")
@@ -94,7 +139,7 @@ def _remove_dictionary_fields(
         members = []
         for key in sorted(keys):
             k, ref = fields[key]
-            child = ref.value.strip().upper()
+            child = _handle_key(ref.value)
             prop = objects.get(child)
             if (not prop or prop[0].value.strip().upper() != b"DICTIONARYVAR"
                     or _one(prop, 330) != handle or pointers[child] != 1
@@ -207,7 +252,7 @@ def clean_dxf_bytes(raw: bytes) -> tuple[bytes, tuple[str, ...]]:
     app_table: _Record = []
     app: _Record = []
     xdata_uses = 0
-    for record in _records(raw):
+    for record in _records(raw, entity_pointers=pointers):
         if record[0].code != 0:
             continue
         kind = record[0].value.strip().upper()
@@ -227,7 +272,7 @@ def clean_dxf_bytes(raw: bytes) -> tuple[bytes, tuple[str, ...]]:
             if tag.code == 1001 and tag.value.upper() == b"EZDXF":
                 xdata_uses += 1
             if 320 <= tag.code <= 369 or 390 <= tag.code <= 399 or tag.code in (480, 481, 1005):
-                pointers[tag.value.strip().upper()] += 1
+                pointers[_handle_key(tag.value)] += 1
         if section == b"OBJECTS" and kind in (b"DICTIONARY", b"DICTIONARYVAR"):
             ident = _one(record, 5)
             if not ident or ident in objects:

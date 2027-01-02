@@ -27,6 +27,7 @@ class ReferenceChecklist(BaseModel):
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     location: str = Field(min_length=1)
     visual_review: Literal["reviewed", "pending"]
+    page_views: dict[str, list[str]] | None = None
     views: list[str] = Field(min_length=1)
     section_labels: list[str]
     minimum_dimensions: int = Field(ge=0)
@@ -51,8 +52,8 @@ def plot_filter(drawing):
         return ((parent if layer == "0" else layer).casefold() not in hidden
                 and not entity.dxf.get("invisible", 0) and entity.transparency < 1)
 
-    def printable(entity):
-        if not visible(entity):
+    def printable(entity, parent="0"):
+        if not visible(entity, parent):
             return False
         if entity.dxftype() not in {"DIMENSION", "ARC_DIMENSION", "LARGE_RADIAL_DIMENSION"}:
             return True
@@ -96,6 +97,7 @@ def parse_checklist(payload):
 def checklist_scope(ref, pages=None):
     """Bind specific drawing obligations without storing names or unresolved notes."""
     items = [("view", item) for item in ref.views]
+    items.extend(("page_view", (page, view)) for page, views in (ref.page_views or {}).items() for view in views)
     items.extend(("section", _normalize(label)) for label in ref.section_labels)
     # Keep the declared views, sections and dimension count even on a
     # failed upload. Only a verified original may pin the source and page.

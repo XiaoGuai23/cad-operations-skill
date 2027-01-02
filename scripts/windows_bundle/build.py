@@ -23,6 +23,10 @@ HERE = Path(__file__).resolve().parent
 converter_spec = importlib.util.spec_from_file_location("build_converter",HERE/"build_converter.py")
 converter = importlib.util.module_from_spec(converter_spec)
 converter_spec.loader.exec_module(converter)
+sld_spec = importlib.util.spec_from_file_location("build_sld_kernels", HERE/"build_sld_kernels.py")
+sld = importlib.util.module_from_spec(sld_spec)
+sld_spec.loader.exec_module(sld)
+ZIG_PREFIX = "https://files.pythonhosted.org/packages/9d/53/b15661c6f4442c0e1ec1223c17f7a47e5cc108cb171bbdadbc675479582d/"
 CSC = Path(os.environ["WINDIR"])/"Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 PYTHON = "python-3.12.10-embed-amd64.zip"
 LIBRE = "libredwg-0.15-win64.zip"
@@ -46,7 +50,8 @@ SCRIPTS = ("cad_cn.py", "_libredwg_bylayer.py")
 # all stable launchers. Conversion workers have their own independent checks.
 BOOTSTRAP = (
     "skills.json", "install.py", "studio.py", "client_bindings.py", "shortcut_bindings.py",
-    "path_diagnostics.py", "py/python.exe", "py/python312.dll", "py/python312.zip", "py/python312._pth",
+    "path_diagnostics.py", "licenses/SLD/build.json",
+    "py/python.exe", "py/python312.dll", "py/python312.zip", "py/python312._pth",
     "py/pkgs/cad_skill_core/__init__.py", "py/pkgs/cad_skill_core/__main__.py",
     "py/pkgs/cad_skill_core/cli.py", "py/pkgs/cad_skill_core/cad_cn.py",
 )
@@ -111,6 +116,7 @@ def dependencies(cache,offline):
     records=[(n,url+n,h) for n,url,h in EXTRA]+[(r["file"],r["url"],r["sha256"]) for r in data]
     records.append(FONT_RECORD)
     records.extend(converter.artifacts())
+    records.append((sld.WHEEL, ZIG_PREFIX + sld.WHEEL, sld.WHEEL_SHA256))
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         list(pool.map(lambda r:get(cache,offline,r),records))
     return data
@@ -224,7 +230,8 @@ def runtime(repo,payload,cache,wheels,project):
         if any(s.startswith(".") or s=="__pycache__" for s in rel.parts) or not f.is_file():
             continue
         if f.resolve()!=f or f.suffix.lower() not in allowed:continue
-        if f.suffix!=".py" and rel.parts[0]!="web_assets":continue
+        if f.suffix!=".py" and rel.parts[0]!="web_assets" and rel.as_posix()!="modeling3d/tolerance_lhs.json":
+            continue
         source=f.read_bytes()
         if f.suffix==".py":
             # Compile the exact bytes being packaged without importing or writing bytecode.
@@ -233,13 +240,16 @@ def runtime(repo,payload,cache,wheels,project):
     if not re.search(r"""__version__\s*=\s*["']"""+re.escape(version)+r"""["']""",(to/"__init__.py").read_text("utf-8")):
         raise ValueError("Version mismatch")
     for item in ("mechanical_trace.py", "sheet_pdf.py", "sheet_pptx.py", "scan_paths.py",
+                 "inspection/engineering_style.py", "drawing_modes.py", "source_detail.py", "rendering/pdf_font_cache.py",
+                 "cad_drivers/_plot_sheet.py", "modeling3d/tolerance_lhs.json",
                  "reference_review.py", "cad_cn.py", "cad_drivers/_libredwg_bylayer.py", "modeling3d/sw_features.py",
                  "modeling3d/sw_delivery.py","mcp/sw_studio.py", "geometry/gear_section.py",
                  "geometry/gear_pair.py", "inspection/gear_contours.py", "inspection/gear_review.py"):
         if not (to/item).is_file():
             raise ValueError("Missing offline feature " + item)
     clean_guide(to/"web_assets/docs_bundle/references/mcp-server-guide.md")
-    for doc in ("local-drawing.md", "solidworks-mcp.md", "gear-sections.md", "mcp-server-guide.md"):
+    for doc in ("local-drawing.md", "solidworks-mcp.md", "gear-sections.md", "mcp-server-guide.md",
+                "drawing-workflow.md"):
         public=(repo/"references"/doc).read_text("utf-8")
         if (to/"web_assets/docs_bundle/references"/doc).read_text("utf-8")!=public:
             raise ValueError("Resync docs_bundle/references/"+doc+" before building")
@@ -425,8 +435,34 @@ def finish(payload,work,version,out,validate=False):
     draft.replace(dest)
     print(dest, digest(dest),flush=True)
 
+def install_sld_kernels(repo, payload, cache, work):
+    """Only a Windows release build needs the compiler. Never use ambient binaries."""
+    sources = repo/"runtime/cad-2d-skill/src/cad_skill_core/electrical"
+    if any(digest(sources/(name+".cpp")) != digest(sld.SOURCES/(name+".cpp")) for name in sld.KERNELS):
+        raise ValueError("Use the release builder from the same checkout as the SLD sources")
+    output = work/"sld-out"
+    files = sld.build_sld_kernels(cache/sld.WHEEL, output, work/"sld-build")
+    notices = payload/"licenses/SLD"
+    for relative, expected in files.items():
+        path = Path(relative)
+        if relative in {name+".pyd" for name in sld.KERNELS}:
+            target = payload/"py/pkgs/cad_skill_core/electrical"/path
+        elif path.parent == Path("licenses") and path.suffix == ".txt":
+            target = notices/path.name
+        else:
+            raise ValueError("Unexpected SLD output")
+        if target.exists() or digest(output/path) != expected:
+            raise ValueError("SLD binary or notice mismatch")
+        put(target, (output/path).read_bytes())
+    put(notices/"build.json", json_text({"compiler": sld.WHEEL, "sha256": sld.WHEEL_SHA256,
+                                         "sources": {name+".cpp": digest(sources/(name+".cpp")) for name in sld.KERNELS},
+                                         "outputs": files}))
+    sld.verify_sld_kernels(payload/"py/python.exe")
+
 def build(args):
     repo=args.repo.resolve()
+    if repo != HERE.parents[1]:
+        raise ValueError("Run scripts/windows_bundle/build.py from the checkout being packaged")
     project=tomllib.loads((repo/"pyproject.toml").read_text("utf-8"))["project"]
     work=args.work.resolve()
     work.mkdir(exist_ok=True,parents=True)
@@ -435,6 +471,7 @@ def build(args):
     wheels=dependencies(args.cache.resolve(),args.offline)
     assemble_skills(repo,payload,project["version"])
     runtime(repo,payload,args.cache.resolve(),wheels,project)
+    install_sld_kernels(repo,payload,args.cache.resolve(),work)
     converter.build(args.cache.resolve(),work,payload)
     for name in ("probe.py","studio.py","install.py","Welcome.txt","client_bindings.py",
                  "shortcut_bindings.py","path_diagnostics.py"):

@@ -408,6 +408,42 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(m.load(m.APP/m.STATE)["active"],m.ID)
         self.assertFalse((hist/"restored.txt").exists())
 
+    def test_dual_engine_cli_damage_before_upgrade_cannot_be_restored(self):
+        m=self.m
+        old=self.fake_old_runtime("2.18.1")
+        hashes=m.prior_runtime({})
+        self.assertEqual(len(hashes),17)
+        index="\n".join(hashes[name]+" "+name for name in sorted(hashes))
+        m.PRIOR_BOOTSTRAPS[m.sha(b"previous")]=m.sha(index.encode("ascii"))
+        (old/"dwg/dwg2dxf.exe").unlink()
+        self.assertEqual(m.prior_runtime({}),hashes)  # An optional converter may be missing.
+        (old/"py/pkgs/cad_skill_core/cli.py").write_bytes(b"damaged before backup")
+        with self.assertRaisesRegex(RuntimeError,"与已发布版本不一致"):
+            m.prior_runtime({})
+        changes=m.program_changes(self.new,[])
+        hist=m.make_backup(self.roots,changes,[])
+        self.assertIsNone(m.load(hist/"records.json")["prior_runtime"])
+        m.commit(self.roots,changes)
+        with self.assertRaisesRegex(RuntimeError,"原运行目录"):
+            m.restore(self.roots,self.new["entries"],hist.name,ask=False)
+        self.assertEqual(m.load(m.APP/m.STATE)["active"],m.ID)
+
+    def test_sld_repair_requires_the_launchers_manifest_but_not_kernels(self):
+        m=self.m
+        old=self.fake_old_runtime("2.18.2")
+        record="licenses/SLD/build.json"
+        for root in (old,m.BUNDLE):
+            (root/record).parent.mkdir(parents=True)
+            (root/record).write_bytes(b"manifest from the same build")
+        (m.BUNDLE/"launcher.exe").write_bytes((old/"launcher.exe").read_bytes())
+        self.assertIn(record,m.prior_runtime({}))
+        (old/record).write_bytes(b"corrupt before repair")
+        with self.assertRaisesRegex(RuntimeError,"单线图组件清单"):
+            m.prior_runtime({})
+        (old/record).unlink()
+        with self.assertRaises(FileNotFoundError):
+            m.prior_runtime({})
+
     def test_recheck_after_confirmation_and_before_issuing_receipt(self):
         m=self.m
         old=self.fake_old_runtime("2.17.5")
@@ -550,6 +586,98 @@ class InstallationTests(unittest.TestCase):
             "bundle_id":self.new["bundle_id"],"version":"2.18.1","active":m.ID,"runtime":str(m.BUNDLE),
             "command":str(m.APP/"cad-skill.exe"),"python":process.executable,"python_isolated":True,
             "core":module.__file__})
+
+    def sld_fixture(self):
+        m=self.m
+        recipe=Path(m.__file__).with_name("build_sld_kernels.py")
+        spec=importlib.util.spec_from_file_location("sld_test_builder",recipe)
+        builder=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        package=m.BUNDLE/"py/pkgs/cad_skill_core/electrical"
+        notices=m.BUNDLE/"licenses/SLD"
+        package.mkdir(parents=True)
+        notices.mkdir(parents=True)
+        files={n+".pyd":package/(n+".pyd") for n in builder.KERNELS}
+        files.update({"licenses/"+n+".txt":notices/(n+".txt") for n in builder.NOTICES})
+        for key,target in files.items():
+            target.write_bytes(key.encode("ascii"))
+        metadata={"compiler":builder.WHEEL,"sha256":builder.WHEEL_SHA256,
+                  "sources":{n+".cpp":m.sha((builder.SOURCES/(n+".cpp")).read_bytes()) for n in builder.KERNELS},
+                  "outputs":{key:m.sha(path.read_bytes()) for key,path in files.items()}}
+        record=notices/"build.json"
+        record.write_bytes(m.encoded(metadata))
+        return files,record,metadata
+
+    def test_sld_diagnostics_recheck_both_optional_modules_and_notices(self):
+        m=self.m
+        files,_,_=self.sld_fixture()
+        with patch.object(m.subprocess,"run",side_effect=AssertionError("diagnostic ran code")):
+            good=m.sld_integrity()
+            self.assertTrue(good["metadata_valid"] and good["notices_valid"])
+            self.assertEqual(good["modules"],{"_sld_ascii":True,"_sld_graph":True})
+            self.assertFalse(good["import_checked"])
+            for name in good["modules"]:
+                path=files[name+".pyd"]
+                before=path.read_bytes()
+                for damaged in (None,b"x"*len(before)):
+                    if damaged is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(damaged)
+                    report=m.sld_integrity()
+                    self.assertEqual(report["modules"],{**good["modules"],name:False})
+                    self.assertTrue(report["python_fallback_supported"])
+                path.write_bytes(before)
+                self.assertEqual(m.sld_integrity(),good)
+            files["licenses/libcxx.txt"].unlink()
+            self.assertFalse(m.sld_integrity()["notices_valid"])
+
+    def test_sld_diagnostics_reject_wrong_or_unreadable_metadata(self):
+        m=self.m
+        _,record,data=self.sld_fixture()
+        bad=[b"{",b" " * 65537,b'{"compiler":0,"compiler":1}',b"null"]
+        for field,value in (("sha256","a"*64),("compiler","other"),("sources",{}),
+                            ("outputs",{**data["outputs"],"../unsafe":"a"*64}),
+                            ("outputs",{**data["outputs"],"_sld_ascii.pyd":None})):
+            bad.append(m.encoded({**data,field:value}))
+        for raw in bad:
+            record.write_bytes(raw)
+            info=m.sld_integrity()
+            self.assertFalse(info["metadata_valid"])
+            self.assertTrue(all(value is None for value in info["modules"].values()))
+        record.unlink()
+        self.assertFalse(m.sld_integrity()["metadata_valid"])
+
+    def test_sld_smoke_checks_installed_binaries_and_source_before_probe(self):
+        m=self.m
+        self.runtime_fixture()
+        files,record,metadata=self.sld_fixture()
+        spec=importlib.util.spec_from_file_location("sld_test_smoke",Path(m.__file__).with_name("smoke.py"))
+        smoke=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(smoke)
+        self.assertEqual(len(m.PRIOR_BOOTSTRAPS),len(smoke.PREVIOUS))
+        exe=m.BUNDLE/"py/python.exe"
+        info={"active":m.ID,"runtime":str(m.BUNDLE),"python":str(exe),"sld_acceleration":m.sld_integrity()}
+        with patch.object(m.subprocess,"run") as run:
+            smoke.check_sld(m.APP,info)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][0],str(exe))
+            run.reset_mock()
+            with self.assertRaisesRegex(RuntimeError,"another runtime"):
+                smoke.check_sld(m.APP,{**info,"python":str(m.APP/"external.exe")})
+            for filename in ("_sld_ascii.pyd","_sld_graph.pyd","licenses/Zig.txt"):
+                path=files[filename]
+                before=path.read_bytes()
+                path.write_bytes(b"changed after diagnostic")
+                with self.assertRaisesRegex(RuntimeError,"Installed SLD"):
+                    smoke.check_sld(m.APP,info)
+                path.write_bytes(before)
+            key="_sld_graph.cpp"
+            metadata["sources"][key]="a"*64
+            record.write_bytes(m.encoded(metadata))
+            with self.assertRaisesRegex(RuntimeError,"SLD sources"):
+                smoke.check_sld(m.APP,info)
+            run.assert_not_called()
 
     def test_runtime_info_rejects_version_path_and_launcher_mismatch(self):
         m=self.m

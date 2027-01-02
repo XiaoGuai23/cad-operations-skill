@@ -1328,8 +1328,8 @@ def draft_retaining_wall_section_dxf(
 
     # 1. Wall contour + concrete/masonry hatch
     msp.add_lwpolyline(verts_mm, close=True, dxfattribs={"layer": "OUTLINE"})
-    wall_hatch = msp.add_hatch(color=8, dxfattribs={"layer": "HATCH"})
-    wall_hatch.set_pattern_fill("ANSI31", scale=max(8.0, h_mm / 180.0))
+    wall_hatch = msp.add_hatch(color=256, dxfattribs={"layer": "HATCH"})
+    wall_hatch.set_pattern_fill("ANSI31", color=256, scale=max(8.0, h_mm / 180.0))
     wall_hatch.paths.add_polyline_path(verts_mm, is_closed=True)
 
     # 2. Foundation cushion beneath base (offset along normal to base segment P0->P1)
@@ -1402,8 +1402,8 @@ def draft_retaining_wall_section_dxf(
             (xf_t0, y_filter_top),
         ]
         msp.add_lwpolyline(filter_poly, close=True, dxfattribs={"layer": "DRAINAGE"})
-        flt_hatch = msp.add_hatch(color=4, dxfattribs={"layer": "HATCH"})
-        flt_hatch.set_pattern_fill("CROSS", scale=max(6.0, h_mm / 220.0))
+        flt_hatch = msp.add_hatch(color=256, dxfattribs={"layer": "HATCH"})
+        flt_hatch.set_pattern_fill("CROSS", color=256, scale=max(6.0, h_mm / 220.0))
         flt_hatch.paths.add_polyline_path(filter_poly, is_closed=True)
     else:
         filter_poly = []

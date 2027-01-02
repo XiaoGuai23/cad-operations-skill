@@ -119,6 +119,17 @@ class DrawingStandard(ProfileModel):
         return self
 
 
+def with_site_layers(standard: DrawingStandard, entities) -> DrawingStandard:
+    """Extend a site plan only. Preserve provided profile colors and mechanical defaults."""
+    from ..inspection.engineering_style import SITE_LAYERS, has_site_layers
+    if not has_site_layers(e.layer for e in entities):
+        return standard
+    layers = dict(standard.layers)
+    for name, (aci, weight) in SITE_LAYERS.items():
+        layers.setdefault(name, LayerStyle(linetype="CONTINUOUS", lineweight_mm=weight, color=aci))
+    return standard.model_copy(update={"layers": layers})
+
+
 def load_standard(path: Path | str, *, trusted_builtin_only: bool = False) -> DrawingStandard:
     """Load and strictly validate a UTF-8 YAML project profile.
 

@@ -76,8 +76,11 @@ class PipelineOptions:
     standard_profile: str | None = None
     enterprise_pack_path: str | Path | None = None
     strict_by_construction: bool = False
+    presentation: str | None = None
 
     def __post_init__(self) -> None:
+        from .drawing_modes import validate_presentation
+        validate_presentation(self.presentation)
         if not isinstance(self.run_autocad, bool):
             raise TypeError("run_autocad must be boolean")
         if not isinstance(self.strict_by_construction, bool):
@@ -400,6 +403,9 @@ def run_task(
             else _STANDARD_PATH
         )
         standard = load_standard(std_file)
+        if selected.standard_profile is None and selected.enterprise_pack_path is None:
+            from .standards.profile import with_site_layers
+            standard = with_site_layers(standard, spec.geometry.entities)
         if selected.standard_profile == "iso-international":
             spec.sheet.title_block_language = "en"
         extra_font_text = ""
@@ -813,6 +819,7 @@ def _run_staged_pipeline(
                 "review_drawing", review_drawing, artifact.source,
                 spec_path=spec_source.source, formal=selected.run_autocad,
                 audit=staged_run(artifact.sha256, spec_source.sha256),
+                presentation=selected.presentation,
             )
             _revalidate_validated_artifact(artifact)
             _revalidate_validated_artifact(spec_source)

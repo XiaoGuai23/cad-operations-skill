@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from tempfile import TemporaryDirectory, gettempdir
 # These original builds implement --sandbox. Never execute an unrecognized
 # previous installer in an automated migration test.
 PREVIOUS={
+    "397dfe6ef2e5708b496ef76a488132695943e23979c554a37a87bedd080ba251":"2.18.1",
     "d2fb8e7b98e3dd7f9a43d1dca0e7554b0fd5fe52b044973a6ae7e26ed429d955":"2.18.0",
     "574c2730f47bc811d51284adda8e83e21aa0fba7352f3b83f4f2657d3d9e30ac":"2.17.6",
     "dad454e36ca7b63766ddbf04cd7c4bc7b6bc2ce93692c3278999e2d761b5abb7":"2.17.5",
@@ -30,6 +32,32 @@ def require(ok, message):
 def sha(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream,"sha256").hexdigest()
+
+def check_sld(app,info):
+    """Check the installed runtime itself, also after an upgrade changed active.txt."""
+    spec=importlib.util.spec_from_file_location("sld_release",Path(__file__).with_name("build_sld_kernels.py"))
+    builder=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(builder)
+    active=(app/"active.txt").read_text("ascii").strip()
+    require(len(active)==13 and active[0]=="r" and all(c in "0123456789abcdef" for c in active[1:]),
+            "Unexpected active SLD runtime")
+    root=app/"v"/active
+    require(info["active"]==active and Path(info["runtime"])==root and Path(info["python"])==root/"py/python.exe",
+            "SLD probe would use another runtime")
+    notices=root/"licenses/SLD"
+    package=root/"py/pkgs/cad_skill_core/electrical"
+    status=info["sld_acceleration"]
+    require(status["metadata_valid"] and status["notices_valid"] and not status["import_checked"]
+            and status["modules"]==dict.fromkeys(builder.KERNELS,True),"SLD integrity report incomplete")
+    metadata=json.loads((notices/"build.json").read_bytes())
+    require((metadata["compiler"],metadata["sha256"])==(builder.WHEEL,builder.WHEEL_SHA256),
+            "Wrong SLD toolchain record")
+    require(metadata["sources"]=={n+".cpp":sha(builder.SOURCES/(n+".cpp")) for n in builder.KERNELS},
+            "SLD sources differ from the build checkout")
+    expected={n+".pyd":sha(package/(n+".pyd")) for n in builder.KERNELS}
+    expected.update({"licenses/"+n+".txt":sha(notices/(n+".txt")) for n in builder.NOTICES})
+    require(metadata["outputs"]==expected,"Installed SLD modules or notices differ from the build record")
+    builder.verify_sld_kernels(root/"py/python.exe")
 
 def check_manifest(root):
     raw=json.loads((root/".cad-operations-manifest.json").read_text("utf-8"))
@@ -182,6 +210,7 @@ def check_installer(exe,home,previous=None):
                 "--expect-sections" in run(app/"cad-skill.exe","check-gears","--help"),
                 "Upgraded installation missing gear instructions or CLI")
         info=json.loads(run(app/"cad-skill.exe","--bundle-info"))
+        check_sld(app,info)
         require(len(info["guide_differences"])==1 and Path(info["guide_differences"][0]["file"])==preserved,
                 "Missing critical merge warning")
         log=max((app/"logs").glob("*.log"),key=lambda p:p.stat().st_mtime_ns).read_text("utf8")
@@ -211,6 +240,7 @@ def check_installer(exe,home,previous=None):
     doctor_report=json.loads(run(cad,"--doctor","--json"))
     require(doctor_report==info and info["active"]==active and info["status"] in ("ok","review"),
             "Read-only bundle reports disagree")
+    check_sld(app,info)
     fields=("bundle_id","version","active","command","runtime","python","core","python_isolated")
     expected_identity={key:info[key] for key in fields}
     require(Path(expected_identity["command"])==cad and

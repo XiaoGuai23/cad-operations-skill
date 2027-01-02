@@ -548,6 +548,54 @@ def conversion_issue(conversion):
         return "CONVERSION_DEGRADED"
     return None
 
+SLD_KERNELS = ("_sld_ascii", "_sld_graph")
+SLD_NOTICES = ("Zig", "mingw-w64", "libcxx", "libcxxabi", "libunwind")
+SLD_COMPILER = "ziglang-0.14.1-py3-none-win_amd64.whl"
+SLD_COMPILER_SHA256 = "e4f7e089a44d5ce34181853a90cdb8456e63c6640f5d44b844a117055326c375"
+
+def sld_integrity():
+    """Inspect private files only. A correct digest does not imply a successful import."""
+    notices=BUNDLE/"licenses/SLD"
+    package=BUNDLE/"py/pkgs/cad_skill_core/electrical"
+    result={"metadata_valid":False,"modules":{name:None for name in SLD_KERNELS},
+            "notices_valid":None,"import_checked":False,"python_fallback_supported":True}
+    try:
+        path=io_path(safe(notices/"build.json"))
+        if not path.is_file() or not 0<path.stat().st_size<=65536:
+            return result
+        with path.open("rb") as stream:
+            data=stream.read(65537)
+        if len(data)>65536:
+            return result
+        record=decode_record(data)
+        sources,outputs=record["sources"],record["outputs"]
+        if (record["compiler"]!=SLD_COMPILER or record["sha256"]!=SLD_COMPILER_SHA256
+                or not isinstance(sources,dict) or not isinstance(outputs,dict)
+                or set(sources)!={n+".cpp" for n in SLD_KERNELS}
+                or set(outputs)!={n+".pyd" for n in SLD_KERNELS} | {"licenses/"+n+".txt" for n in SLD_NOTICES}
+                or not all(isinstance(h,str) and re.fullmatch("[0-9a-f]{64}",h)
+                           for h in (*sources.values(),*outputs.values()))):
+            return result
+    except (KeyError,TypeError,ValueError,OSError,RuntimeError):
+        return result
+
+    def matches(path,expected):
+        try:
+            path=io_path(safe(path))
+            if not path.is_file() or not 0<path.stat().st_size<=64*1024*1024:
+                return False
+            with path.open("rb") as stream:
+                return hashlib.file_digest(stream,"sha256").hexdigest()==expected
+        except (OSError,RuntimeError):
+            return False
+
+    # Never derive a path from the metadata. A missing accelerator is advisory;
+    # the SLD reader and connectivity checks have independent Python fallbacks.
+    result["metadata_valid"]=True
+    result["modules"]={n:matches(package/(n+".pyd"),outputs[n+".pyd"]) for n in SLD_KERNELS}
+    result["notices_valid"]=all(matches(notices/(n+".txt"),outputs["licenses/"+n+".txt"]) for n in SLD_NOTICES)
+    return result
+
 def bundle_info(roots,manifest):
     """Report the private runtime and live guide differences. No subprocesses or writes."""
     from importlib.metadata import version
@@ -583,9 +631,15 @@ def bundle_info(roots,manifest):
     if not all(integrity.values()):issues.append("LAUNCHER_MISMATCH")
     problem=conversion_issue(conversion)
     if problem:issues.append(problem)
+    sld=sld_integrity()
+    if not sld["metadata_valid"] or not all(sld["modules"].values()):
+        issues.append("SLD_ACCELERATION_UNVERIFIED")
+    if sld["notices_valid"] is False:
+        issues.append("SLD_NOTICE_MISMATCH")
     status="degraded" if not all(integrity.values()) or not conversion["ready"] else "review" if issues else "ok"
     result={**identity,
             "status":status,"issues":issues,"registration":registration,
+            "sld_acceleration":sld,
             "modeling_kernel":mesh.origin,"modeling_kernel_version":version("manifold3d"),
             "offline_components":{**{key:str(p) for key,p in components.items()},
                 "dwg_to_dxf":conversion["dwg2dxf_path"],"dxf_to_dwg":conversion["dxf2dwg_path"]},"skill_roots":dirs,
@@ -624,6 +678,15 @@ PRIOR_BOOTSTRAPS={
     # 2.17.5
     "53389bbb129c70be6650bb758ab58447d721f55abc33a57bd0b031015ab9ce97":
         "d7807d332e6738f83e792acd04926ec85db31ef02a8878e7da5525d2f0616c90",
+    # 2.17.6
+    "56bc64d4e133e6735fc394b6b9e3a5fae0037c6ad2de389829576a6604ddd4e1":
+        "7e3cff847104f7d4d676ea973ebccf2a378c7ecc068dbce4e0ce8d0a8c9e1ba7",
+    # 2.18.0
+    "9ae177b21df538f81e31f9dbd8b52b4156a5853712bffb11663ffeaea9ada9f7":
+        "5aa3b9a721ca47e7aae1818d36c7a03c462ec1d485ffed9da33a256491e8bca7",
+    # 2.18.1
+    "61a469ec1d4071fb77548ea96b44c649a9fe2eacfe835d10c21430d4e4d135eb":
+        "88d1d717652b14c80a945bc0495ea1f34acc819d62a742e4ca279a2549389057",
 }
 
 def prior_runtime(app_files):
@@ -661,6 +724,8 @@ def prior_runtime(app_files):
         # The new launcher pins these modules, but conversion workers fail over independently.
         programs.append("CAD Shell.exe")
         required.extend(("client_bindings.py","shortcut_bindings.py","path_diagnostics.py"))
+        if version>=(2,18,2):
+            required.append("licenses/SLD/build.json")
     else:
         # Earlier launchers refuse every command if either converter is missing.
         required.extend(("dwg/dwg2dxf.exe","dwg/dxf2dwg.exe","dwg/dwgread.exe","dwg/libredwg-0.dll",
@@ -678,6 +743,11 @@ def prior_runtime(app_files):
     if pinned:
         index="\n".join(hashes[rel]+" "+rel for rel in sorted(hashes))
         check(sha(index.encode("ascii"))==pinned,"原运行组件与已发布版本不一致")
+    elif version>=(2,18,2) and hashes["launcher.exe"]==sha(get(BUNDLE/"launcher.exe")):
+        # During a repair of this build the two identical launchers pin the
+        # same SLD manifest. The optional kernels themselves may be absent.
+        record="licenses/SLD/build.json"
+        check(hashes[record]==sha(get(BUNDLE/record)),"原单线图组件清单与启动器不一致")
     return hashes
 
 def changes_runtime(before):

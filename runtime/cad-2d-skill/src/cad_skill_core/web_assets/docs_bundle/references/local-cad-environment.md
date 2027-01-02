@@ -18,7 +18,7 @@ The Windows bundle includes pinned LibreDWG and ACadSharp tools. It tries a seco
 
 Studio reports import and verified export readiness separately. Editing requires a full DWG-to-DXF conversion that passes the DXF audit. Export reopens the new DWG and compares its drawing structure, units and common editable geometry with the source. Verification may use a different reader. A saved acceptance receipt still pins its recorded reader.
 
-On Windows x64, the selected portable or installed runtime takes precedence. A standalone 2.18.1 client can reuse the verified tools of a compatible bundle in `%LOCALAPPDATA%\CAD-Skill`. It checks the committed installation records and validates binary hashes from the client itself. It never imports Python files from the detected installation. Set `CAD_DISABLE_USER_TOOLS=1` to disable user-level discovery in standalone clients. Only standalone environments without a selected bundle can install separate tools. A damaged bundle requires repair, even with `setup-dwg --force`.
+On Windows x64, the selected portable or installed runtime takes precedence. A standalone 2.18.2 client can reuse the verified tools of a compatible bundle in `%LOCALAPPDATA%\CAD-Skill`. It checks the committed installation records and validates binary hashes from the client itself. It never imports Python files from the detected installation. Set `CAD_DISABLE_USER_TOOLS=1` to disable user-level discovery in standalone clients. Only standalone environments without a selected bundle can install separate tools. A damaged bundle requires repair, even with `setup-dwg --force`.
 
 ## 2. Configure local native CAD paths (Optional)
 

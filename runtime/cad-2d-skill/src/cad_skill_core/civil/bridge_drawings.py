@@ -1102,8 +1102,8 @@ def _draw_t_girder_and_deck_section(spec: dict[str, Any]) -> ezdxf.document.Draw
     # --- BOTTOM LEFT: Detailed Mid-Span T-Girder Cross-Section ---
     mid_det_pts = [vb_mid.pt(px, py) for px, py in mid_poly]
     msp.add_lwpolyline(mid_det_pts, close=True, dxfattribs={"layer": "OUTLINE"})
-    hatch_m = msp.add_hatch(color=9, dxfattribs={"layer": "HATCH"})
-    hatch_m.set_pattern_fill("ANSI31", scale=0.8)
+    hatch_m = msp.add_hatch(color=256, dxfattribs={"layer": "HATCH"})
+    hatch_m.set_pattern_fill("ANSI31", color=256, scale=0.8)
     hatch_m.paths.add_polyline_path(mid_det_pts, is_closed=True)
     msp.add_line((vb_mid.x(0.0), vb_mid.y(-100.0)), (vb_mid.x(0.0), vb_mid.y(girder_h_mm + 120.0)), dxfattribs={"layer": "CENTER"})
     mid_cap_y = (vb_mid.y(0.0) - 13.5) if deck_pack_plan is not None else 27.0

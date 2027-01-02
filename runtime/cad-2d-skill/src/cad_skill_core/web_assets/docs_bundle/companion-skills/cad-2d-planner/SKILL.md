@@ -3,7 +3,7 @@ name: cad-2d-planner
 description: Use when project briefs, legacy `.doc` / `.docx` specifications (including OMML equations), PDFs, CSV/TSV tables, or sample drawings must be turned into a validated 2D mechanical drawing plan or DrawingSpec, or when solving GB/T 1800 hole-shaft tolerance fits, 1D tolerance stack-ups, and DFM manufacturability audits before drafting (机械制图前期规划与公差工艺校核：项目书/DOC与DOCX公式表格解析、尺寸三分类预检、缺失配合尺寸追问、GB/T 1800 孔轴公差配合查表、一维尺寸链极值/均方根校核与阶梯轴退刀槽/盲孔 DFM 审查). Do not use for 3D solid modeling, direct DXF entity editing, or civil/HVAC/electrical/WWTP domain drafting.
 ---
 
-# CAD 2D Planner (`v2.18.1`)
+# CAD 2D Planner (`v2.18.2`)
 
 **齿轮零件与总装。** 新绘、转绘、改图及导出前，默认按[齿轮剖视与漏线检查](../../references/gear-sections.md)逐轮核对。零件保留轮缘凹部和孔口的可见投影，总装按轴身及邻件遮挡裁剪。使用共用剖视生成器，有轴向剖视时对最终 DXF 与 DWG 分别执行 `check-gears`，根据剖切方案自动带上 `--expect-sections` 和正整数。单独的端视或外观不传 0。发现漏线在工作副本上按源图补齐并重验。未能辨认的剖视列为待复核。
 

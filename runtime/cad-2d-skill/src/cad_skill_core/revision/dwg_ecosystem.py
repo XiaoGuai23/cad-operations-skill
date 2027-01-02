@@ -26,6 +26,7 @@ from typing import Any, Callable, Sequence
 import zlib
 
 import ezdxf
+from ezdxf.math import Vec3
 
 from cad_skill_core.dxf_safety import dxf_file_stat_key, read_dxf_readonly_cached
 from cad_skill_core.path_guard import MCPSandboxError, validate_safe_single_name
@@ -996,13 +997,29 @@ def _fpt(pt: Any) -> str:
     return f"{p[0] + 0.0:.6f},{p[1] + 0.0:.6f},{p[2] + 0.0:.6f}"
 
 
-def _fast_entity_digest_record(ent: Any) -> tuple[str, bytes]:
-    """Build a compact deterministic canonical `(dtype, token_bytes)` without per-entity `json.dumps`."""
-    dtype: str = getattr(ent, "DXFTYPE", None) or str(ent.dxftype())
-    dxf = ent.dxf
-    raw: dict[str, Any] = dxf.__dict__
-    handle = str(raw.get("handle") or "").upper()
-    layer = str(raw.get("layer") or "0")
+class _GraphNumbers(dict[float, str]):
+    """One drawing only. Cache float formatting, never an entity or digest."""
+    def __missing__(self, key: float) -> str:
+        value = _f6(key)
+        if len(self) >= 4096:
+            self.clear()
+        self[key] = value
+        return value
+
+    def number(self, value: Any) -> str:
+        return self[value] if type(value) is float else _f6(value)
+
+    def point(self, pt: Any) -> str:
+        if type(pt) is Vec3 and isfinite(pt.x) and isfinite(pt.y) and isfinite(pt.z):
+            return f"{self[pt.x]},{self[pt.y]},{self[pt.z]}"
+        return _fpt(pt)
+
+
+_STYLE_FIELDS = frozenset(("color", "linetype", "lineweight", "true_color", "invisible",
+                           "ltscale", "thickness", "extrusion"))
+
+
+def _graph_style(raw: dict[str, Any]) -> tuple[str, str]:
     color = int(raw.get("color", 256) or 256)
     linetype = str(raw.get("linetype") or "BYLAYER").upper()
     lineweight = int(raw["lineweight"]) if "lineweight" in raw and raw["lineweight"] is not None else -1
@@ -1012,15 +1029,35 @@ def _fast_entity_digest_record(ent: Any) -> tuple[str, bytes]:
     thickness = _f6(raw["thickness"]) if "thickness" in raw and raw["thickness"] is not None else "0.000000"
     ext_s = _fpt(raw["extrusion"]) if "extrusion" in raw else "0.000000,0.000000,1.000000"
 
+    style = (
+        f"v2|{color}|{true_color}|"
+        f"{len(linetype)}:{linetype}|{lineweight}|{ltscale}|{invisible}|{thickness}|{ext_s}|"
+    )
+    return thickness, style
+
+
+_DEFAULT_GRAPH_STYLE = _graph_style({})
+
+
+def _fast_entity_digest_record(ent: Any, numbers: _GraphNumbers | None = None) -> tuple[str, bytes]:
+    """Build a compact deterministic canonical `(dtype, token_bytes)` without per-entity `json.dumps`."""
+    if numbers is None:
+        numbers = _GraphNumbers()
+    dtype: str = getattr(ent, "DXFTYPE", None) or str(ent.dxftype())
+    dxf = ent.dxf
+    raw: dict[str, Any] = dxf.__dict__
+    handle = str(raw.get("handle") or "").upper()
+    layer = str(raw.get("layer") or "0")
+    thickness, style = _DEFAULT_GRAPH_STYLE if _STYLE_FIELDS.isdisjoint(raw) else _graph_style(raw)
     g_str: str | None = None
     if dtype == "LINE":
-        g_str = f"L|{_fpt(raw.get('start'))}|{_fpt(raw.get('end'))}"
+        g_str = f"L|{numbers.point(raw.get('start'))}|{numbers.point(raw.get('end'))}"
     elif dtype == "CIRCLE":
-        g_str = f"C|{_fpt(raw.get('center'))}|{_f6(raw.get('radius', 0.0))}"
+        g_str = f"C|{numbers.point(raw.get('center'))}|{numbers.number(raw.get('radius', 0.0))}"
     elif dtype == "ARC":
         g_str = (
-            f"A|{_fpt(raw.get('center'))}|{_f6(raw.get('radius', 0.0))}|"
-            f"{_f6(raw.get('start_angle', 0.0))}|{_f6(raw.get('end_angle', 0.0))}"
+            f"A|{numbers.point(raw.get('center'))}|{numbers.number(raw.get('radius', 0.0))}|"
+            f"{numbers.number(raw.get('start_angle', 0.0))}|{numbers.number(raw.get('end_angle', 0.0))}"
         )
     elif dtype == "LWPOLYLINE":
         lw_obj = getattr(ent, "lwpoints", None)
@@ -1029,26 +1066,27 @@ def _fast_entity_digest_record(ent: Any) -> tuple[str, bytes]:
             rows = lw_vals.tolist()
         else:
             rows = ent.get_points("xyseb")
+        number = numbers.number
         pts_tok = ";".join(
-            f"{_f6(r[0])},{_f6(r[1])},{_f6(r[2])},{_f6(r[3])},{_f6(r[4])}" for r in rows
+            f"{number(r[0])},{number(r[1])},{number(r[2])},{number(r[3])},{number(r[4])}" for r in rows
         )
-        elev_s = _f6(raw.get("elevation", 0.0))
-        cw_s = _f6(raw.get("const_width", 0.0))
+        elev_s = numbers.number(raw.get("elevation", 0.0))
+        cw_s = numbers.number(raw.get("const_width", 0.0))
         g_str = f"LW|{1 if ent.closed else 0}|{elev_s}|{cw_s}|{thickness}|{pts_tok}"
     elif dtype in {"TEXT", "ATTRIB", "ATTDEF"}:
         txt = str(raw.get("text") or "")
-        ap_s = "-" if raw.get("align_point") is None else _fpt(raw.get("align_point"))
+        ap_s = "-" if raw.get("align_point") is None else numbers.point(raw.get("align_point"))
         ha_i = int(raw.get("halign", 0) or 0)
         va_i = int(raw.get("valign", 0) or 0)
-        w_s = _f6(raw.get("width", 1.0))
-        obl_s = _f6(raw.get("oblique", 0.0))
+        w_s = numbers.number(raw.get("width", 1.0))
+        obl_s = numbers.number(raw.get("oblique", 0.0))
         tgf_i = int(raw.get("text_generation_flag", 0) or 0)
         sty_s = str(raw.get("style") or "Standard")
         tag_s = str(raw.get("tag") or "") if dtype in {"ATTRIB", "ATTDEF"} else ""
         flg_i = int(raw.get("flags", 0) or 0) if dtype in {"ATTRIB", "ATTDEF"} else 0
         g_str = (
-            f"T|{_fpt(raw.get('insert'))}|{ap_s}|{_f6(raw.get('height', 2.5))}|"
-            f"{_f6(raw.get('rotation', 0.0))}|{w_s}|{obl_s}|{tgf_i}|{ha_i}|{va_i}|"
+            f"T|{numbers.point(raw.get('insert'))}|{ap_s}|{numbers.number(raw.get('height', 2.5))}|"
+            f"{numbers.number(raw.get('rotation', 0.0))}|{w_s}|{obl_s}|{tgf_i}|{ha_i}|{va_i}|"
             f"{len(sty_s)}:{sty_s}|{len(tag_s)}:{tag_s}|{flg_i}|{len(txt)}:{txt}"
         )
     elif dtype == "MTEXT":
@@ -1057,11 +1095,11 @@ def _fast_entity_digest_record(ent: Any) -> tuple[str, bytes]:
             raw_txt = raw.get("text", "")
         txt_m = str(raw_txt or "")
         att_p = int(raw.get("attachment_point", 1) or 1)
-        mw_s = _f6(raw.get("width", 0.0))
-        td_s = "-" if raw.get("text_direction") is None else _fpt(raw.get("text_direction"))
+        mw_s = numbers.number(raw.get("width", 0.0))
+        td_s = "-" if raw.get("text_direction") is None else numbers.point(raw.get("text_direction"))
         g_str = (
-            f"MT|{_fpt(raw.get('insert'))}|{_f6(raw.get('char_height', 2.5))}|"
-            f"{_f6(raw.get('rotation', 0.0))}|{att_p}|{mw_s}|{td_s}|{len(txt_m)}:{txt_m}"
+            f"MT|{numbers.point(raw.get('insert'))}|{numbers.number(raw.get('char_height', 2.5))}|"
+            f"{numbers.number(raw.get('rotation', 0.0))}|{att_p}|{mw_s}|{td_s}|{len(txt_m)}:{txt_m}"
         )
     elif dtype == "HATCH":
         hp_list = getattr(ent, "paths", ())
@@ -1070,7 +1108,7 @@ def _fast_entity_digest_record(ent: Any) -> tuple[str, bytes]:
         for hp in hp_list:
             if hasattr(hp, "vertices"):
                 vs = ";".join(
-                    f"{_f6(v[0])},{_f6(v[1])},{_f6(v[2] if len(v) > 2 else 0.0)}"
+                    f"{numbers.number(v[0])},{numbers.number(v[1])},{numbers.number(v[2] if len(v) > 2 else 0.0)}"
                     for v in getattr(hp, "vertices", ())
                 )
                 p_parts.append(
@@ -1082,16 +1120,12 @@ def _fast_entity_digest_record(ent: Any) -> tuple[str, bytes]:
         if can_fast_h:
             pat = str(raw.get("pattern_name") or "SOLID")
             sol = int(raw.get("solid_fill", 1) or 0)
-            sc_h = _f6(raw["pattern_scale"]) if "pattern_scale" in raw else "1.000000"
-            ang_h = _f6(raw["pattern_angle"]) if "pattern_angle" in raw else "0.000000"
+            sc_h = numbers.number(raw["pattern_scale"]) if "pattern_scale" in raw else "1.000000"
+            ang_h = numbers.number(raw["pattern_angle"]) if "pattern_angle" in raw else "0.000000"
             g_str = f"H|{len(pat)}:{pat}|{sol}|{sc_h}|{ang_h}|{len(p_parts)}|{'/'.join(p_parts)}"
 
     if g_str is not None:
-        hdr = (
-            f"{dtype}\x1f{layer}\x1f{handle}\x1fv2|{color}|{true_color}|"
-            f"{len(linetype)}:{linetype}|{lineweight}|{ltscale}|{invisible}|{thickness}|{ext_s}|"
-        )
-        return dtype, (hdr + g_str).encode("utf-8")
+        return dtype, f"{dtype}\x1f{layer}\x1f{handle}\x1f{style}{g_str}".encode("utf-8")
 
     rec = _canonicalize_dxf_entity(ent)
     rec_bytes = json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -1137,11 +1171,15 @@ def compute_dxf_entity_graph_digest(
             host_path = Path(dxf_path_or_doc).expanduser().resolve(strict=False)
             doc = dxf_doc
         else:
-            host_path, stat_key = dxf_file_stat_key(dxf_path_or_doc)
-            live_file_sha = sha256_file(host_path)
+            raw = (dxf_path_or_doc if isinstance(dxf_path_or_doc, Path) and dxf_path_or_doc.is_absolute()
+                   else Path(dxf_path_or_doc).expanduser())
+            live_file_sha = sha256_file(raw)
             cached_res = _DXF_GRAPH_DIGEST_SHA_CACHE.get(live_file_sha)
             if cached_res is not None:
                 return dict(cached_res)
+            # The content-only cache never stores external references. Resolve the
+            # host and validate references normally whenever a parse is needed.
+            host_path, stat_key = dxf_file_stat_key(raw)
             prev_sha = _DXF_STAT_SHA_GUARD.get(stat_key)
             if prev_sha is not None and prev_sha != live_file_sha:
                 # Defend against same-size in-place file tampering or `os.utime` timestamp spoofing
@@ -1161,6 +1199,7 @@ def compute_dxf_entity_graph_digest(
         "$MEASUREMENT": int(doc.header.get("$MEASUREMENT", 1) or 1),
     }
 
+    numbers = _GraphNumbers()
     layers_canon: list[dict[str, Any]] = []
     for lyr in doc.layers:
         ldxf = lyr.dxf
@@ -1189,7 +1228,7 @@ def compute_dxf_entity_graph_digest(
         for ent in layout:
             if not getattr(ent, "is_alive", True):
                 continue
-            dt_e, rec_b = _fast_entity_digest_record(ent)
+            dt_e, rec_b = _fast_entity_digest_record(ent, numbers)
             ent_bytes_list.append(rec_b)
             # Scan ALL layouts (ModelSpace + every PaperSpace layout) for XREF, proxy, and dynamic blocks
             if dt_e == "ACAD_PROXY_ENTITY":
@@ -1262,7 +1301,7 @@ def compute_dxf_entity_graph_digest(
         for child in blk:
             if not getattr(child, "is_alive", True):
                 continue
-            dt_c, crec_b = _fast_entity_digest_record(child)
+            dt_c, crec_b = _fast_entity_digest_record(child, numbers)
             blk_ents.append(crec_b)
             if dt_c == "ACAD_PROXY_ENTITY":
                 proxy_count += 1
@@ -1319,6 +1358,8 @@ def compute_dxf_entity_graph_digest(
         "entity_graph_sha256": digest_sha256,
     }
     if live_file_sha is not None and xref_count == 0 and xref_block_defs == 0:
+        if sha256_file(host_path) != live_file_sha:
+            raise ValueError("DXF changed while computing its entity graph")
         _remember_graph_digest(live_file_sha, result_dict)
     return result_dict
 

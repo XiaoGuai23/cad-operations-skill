@@ -9,8 +9,8 @@
 `cad-skill convert` 生成工作副本。核对 `output_path`、`engine_attempts`、`engine_id` 和 `readback_engine_id`。导出 DWG 要求 `roundtrip_verified=true`，单向导入 DXF 时该值为 `false`。工作副本的 `delivery_allowed=false`，正式出图另做[分级验收](unified-acceptance-and-delivery.md)。
 
 > **组件版本与兼容边界说明**
-> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.18.1`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
-> - **MCP 服务端版本** `serverInfo.version` 与运行时一致，本版为 `2.18.1`。`/mcp` 使用 JSON-RPC 2.0，提供 42 项工具，可通过 `--domain` 按专业裁剪。初始化默认协商 MCP `2025-06-18`，也支持 `2025-03-26` 和 `2024-11-05`。
+> - **运行时与技能包版本 (`cad-2d-skill` / `cad-operations` 10 技能)**：`2.18.2`（标识 CLI 命令、二维/三维/多专业出图与存量精改引擎版本，含 1 个根路由技能 + 9 个配套子技能）。
+> - **MCP 服务端版本** `serverInfo.version` 与运行时一致，本版为 `2.18.2`。`/mcp` 使用 JSON-RPC 2.0，提供 42 项工具，可通过 `--domain` 按专业裁剪。初始化默认协商 MCP `2025-06-18`，也支持 `2025-03-26` 和 `2024-11-05`。
 
 ---
 
@@ -18,7 +18,7 @@
 
 可连接 Claude Desktop、Cursor、Codex、Antigravity 等支持上述 MCP 版本及 `stdio` 的客户端。协议兼容范围与安装器可自动更新的客户端范围不同。
 
-在准备使用的 2.18.1 安装目录打开 PowerShell，运行 `.\cad-skill.exe --doctor --json` 或 `.\cad-skill.exe --bundle-info`。两者返回同一份报告。核对 `bundle_id`、`active`、`runtime`、`python_isolated` 和 `launcher_integrity`。检查 `registration`、`guide_differences`、`bindings` 和 `path_resolution`，处理旧指引或入口冲突。普通终端的 PATH 和其他 Python 环境保持原样，客户端应直接调用本包的绝对路径。
+在准备使用的 2.18.2 安装目录打开 PowerShell，运行 `.\cad-skill.exe --doctor --json` 或 `.\cad-skill.exe --bundle-info`。两者返回同一份报告。核对 `bundle_id`、`active`、`runtime`、`python_isolated` 和 `launcher_integrity`。检查 `registration`、`guide_differences`、`bindings` 和 `path_resolution`，处理旧指引或入口冲突。普通终端的 PATH 和其他 Python 环境保持原样，客户端应直接调用本包的绝对路径。
 
 ### `mcpServers` 配置示例
 

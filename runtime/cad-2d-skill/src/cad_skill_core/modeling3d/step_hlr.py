@@ -618,7 +618,7 @@ def _project_with_ocp_hlr(
                             wexp.Next()
 
                         hatch_ent = msp.add_hatch(dxfattribs={"layer": layers["hatch"]})
-                        hatch_ent.set_pattern_fill(dxf_hatch_pat, scale=1.0)
+                        hatch_ent.set_pattern_fill(dxf_hatch_pat, color=256, scale=1.0)
                         loop_count = 0
                         face_area_2d = 0.0
                         for w_idx, wire in enumerate(wires_all):
@@ -1470,7 +1470,7 @@ def _project_with_mesh_fallback(
                         if j_idx != idx_lp and d_h == depth_lp + 1 and _loop_inside_loop(lp_h, outer_lp)
                     ]
                     hatch_ent = msp.add_hatch(dxfattribs={"layer": layers["hatch"]})
-                    hatch_ent.set_pattern_fill(dxf_hatch_pat, scale=1.0)
+                    hatch_ent.set_pattern_fill(dxf_hatch_pat, color=256, scale=1.0)
                     hatch_ent.paths.add_polyline_path(
                         outer_lp,
                         is_closed=True,
@@ -1741,7 +1741,7 @@ def _mesh_half_front(doc, mesh, y_plane: float, hatch_pattern: str) -> dict[str,
     for item in entities:
         if item.kind == "hatch":
             ent = msp.add_hatch(dxfattribs={"layer": layers["hatch"]})
-            ent.set_pattern_fill(pattern, scale=1.0)
+            ent.set_pattern_fill(pattern, color=256, scale=1.0)
             ent.paths.add_polyline_path([world(p) for p in item.boundary], is_closed=True,
                                         flags=ezdxf.const.BOUNDARY_PATH_EXTERNAL)
             hatches.append({

@@ -157,7 +157,7 @@ def _to_dxf(source: Path, folder: Path) -> Path:
         source, folder, libredwg_only=True), "dxf_path")
 
 
-def _verify_copy(before: Path, after: Path) -> None:
+def _verify_copy(before: Path, after: Path, *, presentation=None) -> None:
     from .cad_cn import text_map
     from .cad_drivers.roundtrip import verify_dxf_structural_equivalence
 
@@ -166,6 +166,10 @@ def _verify_copy(before: Path, after: Path) -> None:
     original, reopened = safe_readfile(before), safe_readfile(after)
     if dimension_summary(original) != dimension_summary(reopened):
         raise ValueError("原生标注的类型、数量或显示方式发生变化，未生成副本")
+    from .inspection.engineering_style import inspect_engineering_style
+    checked = inspect_engineering_style(reopened, presentation=presentation)
+    if checked["status"] != "passed":
+        raise ValueError(checked["issues"][0]["message"] + "，未生成副本")
     contours = verify_gear_readback(reopened, review_gears(original))
     if not can_deliver(contours):
         raise ValueError(gear_summary(contours) + " 未生成副本。")
@@ -175,18 +179,36 @@ def _verify_copy(before: Path, after: Path) -> None:
         raise ValueError("文字或几何回读不一致，未生成副本")
 
 
+def _inspect_content(doc, presentation, *, working_copy=False):
+    from .inspection.engineering_style import inspect_engineering_style
+    from .inspection.native_editability import inspect_native_editability
+
+    style = inspect_engineering_style(doc, presentation=presentation)
+    native = inspect_native_editability(doc)
+    style["native_editability"] = native
+    if not native["passed"]:
+        sample = working_copy and set(native["entity_counts"]) == {"DIMENSION"}
+        if not sample:
+            style["status"] = "failed"
+        style["warnings" if sample else "issues"].append({
+            "code": "NATIVE_GEOMETRY_REQUIRED", "severity": "warning" if sample else "error",
+            "message": ("只有尺寸样例，可制作工作副本，不能作为完整工程图交付" if sample
+                        else "缺少可编辑主体或存在无法核对的对象"),
+        })
+    return style
+
+
 def _prepare(source: Path, folder: Path, check_only: bool, name: str,
-             expected_count: int | None) -> tuple[Path, tuple[str, ...], dict, dict, dict]:
+             expected_count: int | None, presentation=None) -> tuple[Path, tuple[str, ...], dict, dict, dict, dict]:
     native = None
     if source.suffix == ".dwg":
         native = _read_dwg(source)
         dxf = _to_dxf(source, folder / "before")
     else:
         dxf = source
-    from .inspection.native_editability import inspect_native_editability
-
     drawing = safe_readfile(dxf)
-    inspection = inspect_native_editability(drawing)
+    style = _inspect_content(drawing, presentation, working_copy=True)
+    inspection = style["native_editability"]
     dimensions = inspection["native_dimensions"]
     plan = drawing_plan(drawing, native=inspection)
     contours = review_gears(drawing, name=name, expected_count=expected_count)
@@ -194,21 +216,21 @@ def _prepare(source: Path, folder: Path, check_only: bool, name: str,
     data, found = clean_dxf_bytes(dxf.read_bytes())
     if native is not None and not _dwg_fields(native).issubset(found):
         raise ValueError("DWG 与 DXF 的写入字段核对不一致，未生成副本")
-    if check_only or not found or not can_deliver(contours):
-        return source, found, dimensions, plan, contours
+    if check_only or not found or not can_deliver(contours) or style["status"] != "passed":
+        return source, found, dimensions, plan, contours, style
     cleaned = folder / "copy.dxf"
     if native is None:
         cleaned.write_bytes(data)
-        _verify_copy(dxf, cleaned)
-        return cleaned, found, dimensions, plan, contours
+        _verify_copy(dxf, cleaned, **({"presentation": presentation} if presentation else {}))
+        return cleaned, found, dimensions, plan, contours, style
     cleaned.write_bytes(restore_dwg_color_input(data, native))
     result = native_ops.convert_dxf_to_dwg_verified(
         cleaned, folder / "encoded", libredwg_only=True,
         preserve_default_color=native["HEADER"].get("CECOLOR") != {"rgb": "c2000000"})
     candidate = _convert(result, "dwg_path")
     _check_properties(native, _read_dwg(candidate), found)
-    _verify_copy(dxf, _to_dxf(candidate, folder / "after"))
-    return candidate, found, dimensions, plan, contours
+    _verify_copy(dxf, _to_dxf(candidate, folder / "after"), **({"presentation": presentation} if presentation else {}))
+    return candidate, found, dimensions, plan, contours, style
 
 
 def _checked_source(source: Path) -> Path:
@@ -269,7 +291,22 @@ def check_gear_file(source: Path, *, expected_count: int | None = None) -> dict:
                 "gear_contours": contours}
 
 
-def delivery_copy(source: Path, output_dir: Path | None = None, *, expected_count: int | None = None) -> dict:
+def check_drawing_style(source: Path, *, presentation=None) -> dict:
+    """Inspect an immutable DXF snapshot or the actual DWG readback."""
+    source = _checked_source(source)
+    with TemporaryDirectory(prefix="cad-style-") as stage:
+        folder = Path(stage)
+        snapshot, digest = _snapshot(source, folder)
+        dxf = _to_dxf(snapshot, folder / "read") if snapshot.suffix == ".dwg" else snapshot
+        doc = safe_readfile(dxf)
+        style = _inspect_content(doc, presentation)
+        if sha256_file(source) != digest or sha256_file(snapshot) != digest:
+            raise ValueError("检查期间图纸发生变化")
+        return {**style, "source_sha256": digest, "delivery_allowed": False}
+
+
+def delivery_copy(source: Path, output_dir: Path | None = None, *, expected_count: int | None = None,
+                  presentation=None) -> dict:
     """Check only when output_dir is absent. Never publish into an existing folder."""
     source = _checked_source(source)
     check_only = output_dir is None
@@ -282,8 +319,8 @@ def delivery_copy(source: Path, output_dir: Path | None = None, *, expected_coun
         folder = Path(stage)
         snapshot, digest = _snapshot(source, folder)
         try:
-            candidate, fields, dimensions, plan, contours = _prepare(
-                snapshot, folder, check_only, source.name, expected_count,
+            candidate, fields, dimensions, plan, contours, style = _prepare(
+                snapshot, folder, check_only, source.name, expected_count, presentation,
             )
         except (OSError, ValueError):
             raise
@@ -298,9 +335,14 @@ def delivery_copy(source: Path, output_dir: Path | None = None, *, expected_coun
             "native_dimensions": dimensions,
             "drawing_time_plan": plan,
             "gear_contours": contours,
+            "engineering_style": style,
             "removed": [] if check_only else list(fields),
             "writer_fields_remaining": list(fields) if check_only else [],
         }
+        if style["status"] != "passed":
+            report.update(status="failed", verified=False, removed=[], writer_fields_remaining=list(fields),
+                          message_zh=style["issues"][0]["message"])
+            return report
         if not can_deliver(contours):
             report.update(status=contours["status"], verified=False, removed=[],
                           writer_fields_remaining=list(fields), message_zh=gear_summary(contours))

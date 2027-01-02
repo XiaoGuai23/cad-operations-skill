@@ -1,4 +1,4 @@
-CAD Skill  ·  Windows x64 离线整合包  ·  2.18.1
+CAD Skill  ·  Windows x64 离线整合包  ·  2.18.2
 
 交流与反馈
   作者抖音号  70404225892
@@ -7,6 +7,11 @@ CAD Skill  ·  Windows x64 离线整合包  ·  2.18.1
 开始使用
   重新打开 Codex 并新建会话。例如可以说
   “请按这次上传的图框转绘机械图，保留中文和可编辑尺寸。”
+
+  默认按专业 CAD 工程图制图。图框、文字、标注和主体几何可分别检查。
+  彩平图、景观效果图或汇报展板请明确说明。仍需核对图元与尺寸。
+  在 CAD Skill Shell 中运行 cad-skill check-drawing-style 图纸.dxf --json 可只读检查。
+  SOLIDWORKS 2026 桌面尚未完成实机验收，请在副本上核对工作树、保存及重建。
 
   在开始菜单的 CAD Skill 文件夹中选择入口。
   CAD Studio       打开本机浏览器工作台。保持服务窗口打开，结束时按 Ctrl+C。
@@ -37,7 +42,7 @@ DWG 离线转换
   .\cad-skill.exe --runtime-info
 
   此命令不读取用户技能注册、客户端配置、快捷方式或外部 PATH 诊断数据。
-  退出码应为 0，JSON 中 version 应为 2.18.1，command 应指向本目录。
+  退出码应为 0，JSON 中 version 应为 2.18.2，command 应指向本目录。
   runtime 应为本目录下的 v\<active>，python 和 core 都应位于该运行目录。
   python_isolated 应为 true。核验失败时停止，不自动改用旧版或其他 Python。
 
@@ -51,7 +56,7 @@ DWG 离线转换
   .\cad-skill.exe --bundle-info
 
   两条命令返回相同的整合包报告，不启动桌面 CAD。
-  bundle_id 应为 CAD-Skill-2.18.1-Win64。active 对应 runtime 末级目录。
+  bundle_id 应为 CAD-Skill-2.18.2-Win64。active 对应 runtime 末级目录。
   python 应位于当前运行目录的 py 下，python_isolated 和 launcher_integrity
   中的各项应为 true。status 为 review 或 degraded 时查看 issues。
   path_resolution 显示外部 PATH 的静态查找结果，不判断 PowerShell 别名。

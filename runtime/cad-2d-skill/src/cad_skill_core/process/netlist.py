@@ -32,6 +32,7 @@ from weakref import ref
 
 import ezdxf
 from ezdxf.math import BSpline, bulge_to_arc, distance_point_line_3d, fit_points_to_cad_cv
+from ezdxf.math import Vec3 as _FastVec3
 
 from cad_skill_core.dxf_safety import _READONLY_PARSE_SCOPE
 
@@ -673,7 +674,8 @@ class _ComponentRec:
     flow_dir_uv: tuple[float, float] | None = None
     attribs: dict[str, str] = field(default_factory=dict)
     explicit_ports: list[tuple[float, float]] = field(default_factory=list)
-    candidate_ports: list[tuple[float, float]] = field(default_factory=list)
+    candidate_ports: Sequence[tuple[float, float]] = field(default_factory=list)
+    candidate_origin: tuple[float, float] | None = None
     contour_polylines: list[list[tuple[float, float]]] = field(default_factory=list)
     contour_circles: list[tuple[float, float, float]] = field(default_factory=list)  # (cx, cy, r)
     resolved_ports: list[dict[str, Any]] = field(default_factory=list)
@@ -1688,8 +1690,12 @@ def _dist_point_to_component(px: float, py: float, comp: _ComponentRec) -> float
 def _separated_row_clusters(
     endpoints: list[tuple[float, float, str, int, int]], snap_tol: float,
 ) -> dict[int, list[int]] | None:
-    """For separated Y coordinates, snapping reduces to sorted 1-D intervals.
+    """Solve disjoint Y bands whose X-neighbours prove each connected run.
 
+    Split lines can have nearly identical (but unequal) Y coordinates. A
+    gap along either axis larger than the radius prevents every cross-gap
+    edge. Inside a run every consecutive pair must be within the full 2-D
+    tolerance, otherwise a non-adjacent pair could bridge it: use the grid.
     The ordinary union-find makes the latest endpoint the root. Preserve
     that root and input member order for stable node IDs, handles and means.
     """
@@ -1698,21 +1704,34 @@ def _separated_row_clusters(
         rows[y].append((x, i))
     ys = sorted(rows)
     tol_sq = snap_tol * snap_tol
-    for lo, hi in zip(ys, ys[1:]):
-        if (hi - lo) * (hi - lo) <= tol_sq:
-            return None
     groups: dict[int, list[int]] = {}
-    for row in rows.values():
+    start = 0
+    while start < len(ys):
+        row = rows[ys[start]]
+        end = start + 1
+        while end < len(ys):
+            dy = ys[end] - ys[end - 1]
+            if dy * dy > tol_sq:
+                break
+            row.extend(rows[ys[end]])
+            end += 1
+        mixed = end != start + 1
+        start = end
         row.sort()
         prev, first = row[0]
         group = [first]
         for x, i in row[1:]:
-            if (x - prev) * (x - prev) > tol_sq:
+            dx_sq = (x - prev) * (x - prev)
+            if dx_sq > tol_sq:
                 if len(group) > 1:
                     group.sort()
                 groups[group[-1]] = group
                 group = [i]
             else:
+                if mixed:
+                    dy = endpoints[i][1] - endpoints[group[-1]][1]
+                    if dx_sq + dy * dy > tol_sq:
+                        return None
                 group.append(i)
             prev = x
         if len(group) > 1:
@@ -1835,22 +1854,6 @@ def _extract_solid_triangle_arrow(ent: Any) -> tuple[tuple[float, float], tuple[
 # ---------------------------------------------------------------------------
 # Main Extraction Engine
 # ---------------------------------------------------------------------------
-
-
-class _FastVec3:
-    __slots__ = ("x", "y", "z")
-
-    def __init__(self, x: float, y: float, z: float = 0.0) -> None:
-        self.x = x
-        self.y = y
-        self.z = z
-
-    def __getitem__(self, idx: int) -> float:
-        if idx == 0:
-            return self.x
-        if idx == 1:
-            return self.y
-        return self.z
 
 
 class _IdentityOCS:
@@ -2125,10 +2128,12 @@ def _flat_entity_prefix(source: str) -> tuple[str, list[_FastEnt], set[str]]:
     start = pos = begin + len(marker)
     line, insert, attrib, seqend, text = _FLAT_ENTITY_PATTERNS[eol]
     boundary = "  0" + eol
+    prefix_size = len(boundary)
+    prefix_limit = len(source) - prefix_size
     entities: list[_FastEnt] = []
     block_names: set[str] = set()
-    while pos + len(boundary) < len(source):
-        first = source[pos + len(boundary)]
+    while pos < prefix_limit:
+        first = source[pos + prefix_size]
         if first == "L" and (m := line(source, pos)):
             handle, layer, lt, x, y, x2, y2 = m.groups()
             ent = _FastEnt("LINE", handle.upper(), layer.strip() or "0", (lt or "").strip().upper() or "BYLAYER")
@@ -2171,12 +2176,13 @@ def _flat_entity_prefix(source: str) -> tuple[str, list[_FastEnt], set[str]]:
             ent._text = value
         else:
             break
-        if not source.startswith(boundary, m.end()):
+        stop = m.end()
+        if not source.startswith(boundary, stop):
             break
         if first == "I":
             block_names.add(ent._name.upper())
         entities.append(ent)
-        pos = m.end()
+        pos = stop
     remaining = source[:start] + source[pos:] if pos > start else source
     return remaining, entities, block_names
 
@@ -2861,10 +2867,13 @@ def _extract_pid_netlist_impl(
 
     # Pre-index candidate component-tag texts so component tag searches skip stream/note labels
     comp_tag_texts: list[tuple[_TextItem, str, str | None]] = []
+    stream_text_candidates: list[_TextItem] = []
     for ti in texts:
         tk, ts = _classify_tag_or_name(ti.text)
         if tk is not None:
             comp_tag_texts.append((ti, tk, ts))
+        elif len(ti.text.strip()) >= 2:
+            stream_text_candidates.append(ti)
     comp_tag_grid: UniformSpatialGrid2D | None = None
     if len(comp_tag_texts) > 16:
         comp_tag_grid = UniformSpatialGrid2D(max(32.0, grid_cell_size))
@@ -3088,6 +3097,7 @@ def _extract_pid_netlist_impl(
     flow_arrows: list[_FlowArrow] = []
     consumed_handles: set[str] = set(frame_handles)
     block_flags_cache: dict[str, tuple[bool, bool]] = {}
+    search_margin = max(14.0, 3.5 * snap_tol)
 
     for ent in msp_inserts:
         dxf_ins = ent.dxf
@@ -3300,7 +3310,6 @@ def _extract_pid_netlist_impl(
         # Bind nearby modelspace component tag if still untagged (or refine generic block classification)
         best_ti: _TextItem | None = None
         best_td = float("inf")
-        search_margin = max(14.0, 3.5 * snap_tol)
         if comp_tag_texts and (not tag_val or kind is None):
             if comp_tag_grid is not None:
                 cand_ct_idxs = comp_tag_grid.query_aabb(
@@ -3378,9 +3387,12 @@ def _extract_pid_netlist_impl(
         xmin, ymin, xmax, ymax = bbox
         xmid, ymid = 0.5 * (xmin + xmax), 0.5 * (ymin + ymax)
         if sv_b is not None:
-            cand_ports = [(ix + rx, iy + ry) for rx, ry in sv_b.rel_cand_ports]
+            # Candidate ports are used only when no real connection or
+            # explicit port can be resolved. Keep the immutable offsets
+            # until then, preserving the original translate-after-scale order.
+            cand_ports: Sequence[tuple[float, float]] = sv_b.rel_cand_ports
         else:
-            cand_ports = [
+            abs_candidates = [
                 (xmin, ymid),
                 (xmax, ymid),
                 (xmid, ymin),
@@ -3389,8 +3401,9 @@ def _extract_pid_netlist_impl(
             # Include insertion-line projections onto bbox faces (critical for valves with asymmetric stems/handwheels!)
             if xmin <= ix <= xmax and ymin <= iy <= ymax:
                 for p_ins_edge in ((xmin, iy), (xmax, iy), (ix, ymin), (ix, ymax)):
-                    if not any(hypot(p_ins_edge[0] - q[0], p_ins_edge[1] - q[1]) <= 0.1 for q in cand_ports):
-                        cand_ports.append(p_ins_edge)
+                    if not any(hypot(p_ins_edge[0] - q[0], p_ins_edge[1] - q[1]) <= 0.1 for q in abs_candidates):
+                        abs_candidates.append(p_ins_edge)
+            cand_ports = abs_candidates
 
         center_xy = (
             (ix, iy)
@@ -3415,6 +3428,7 @@ def _extract_pid_netlist_impl(
                 attribs=attribs,
                 explicit_ports=explicit_ports_b,
                 candidate_ports=cand_ports,
+                candidate_origin=(ix, iy) if sv_b is not None else None,
                 contour_polylines=polylines_b,
                 contour_circles=circles_b,
             )
@@ -4863,6 +4877,9 @@ def _extract_pid_netlist_impl(
     for comp in components:
         if not comp.resolved_ports:
             base_pts = comp.explicit_ports if comp.explicit_ports else comp.candidate_ports[:4]
+            if not comp.explicit_ports and comp.candidate_origin is not None:
+                ox, oy = comp.candidate_origin
+                base_pts = [(ox + rx, oy + ry) for rx, ry in base_pts]
             for px, py in base_pts:
                 comp.resolved_ports.append(
                     {
@@ -4919,11 +4936,7 @@ def _extract_pid_netlist_impl(
             _c_union(n1_c[0], n2_c[0])
 
     # 14. Associate Stream Labels & Flow Arrows with Conductors (lazy spatial grid built only when arrows/stream texts exist)
-    unbound_stream_texts = [
-        ti
-        for ti in texts
-        if not ti.bound_to_component and len(ti.text.strip()) >= 2 and not _is_component_tag_text(ti.text)
-    ]
+    unbound_stream_texts = [ti for ti in stream_text_candidates if not ti.bound_to_component]
     post_seg_grid: UniformSpatialGrid2D | None = None
     post_segs: list[tuple[int, int, float, float, float, float]] = []
     if flow_arrows or unbound_stream_texts:
@@ -5337,12 +5350,14 @@ def _core_stream_id(label: str) -> str | None:
     return s_core or s
 
 
+_HYDRAULIC_FEED = re.compile(r"FEED|SUPPLY|原料|进料|给料")
+_HYDRAULIC_PRODUCT = re.compile(r"PRODUCT|STORAGE|DRAIN|VENT|FLARE|产品|成品|排污|放空|火炬")
+_SUCTION_EXCLUSION = re.compile(r"PRODUCT|DRAIN|VENT|FLARE|产品|成品|排污|放空|火炬")
+
+
 def _equipment_hydraulic_rank(comp: Mapping[str, Any]) -> float | None:
     """Return hydraulic source/sink role score (`> 0` source, `< 0` sink, `0` neutral vessel/reactor) for terminal components."""
     kind = str(comp.get("kind", ""))
-    sub = str(comp.get("subkind") or "").lower()
-    tag = str(comp.get("tag") or "").upper()
-    bname = str(comp.get("block_name") or "").upper()
     att = comp.get("attribs") or {}
     role_att = str(att.get("ROLE", "") or att.get("DIR", "")).upper()
 
@@ -5352,6 +5367,8 @@ def _equipment_hydraulic_rank(comp: Mapping[str, Any]) -> float | None:
         return -3.0
 
     if kind == "off_page_connector":
+        tag = str(comp.get("tag") or "").upper()
+        bname = str(comp.get("block_name") or "").upper()
         if tag.startswith(("FROM", "来自", "引自", "自界区")) or "FROM" in bname or "INLET" in tag or "FEED" in tag:
             return 3.0
         if tag.startswith(("TO", "去往", "接至", "至界区")) or "TO" in bname or "OUTLET" in tag or "SINK" in tag:
@@ -5361,16 +5378,16 @@ def _equipment_hydraulic_rank(comp: Mapping[str, Any]) -> float | None:
     if kind != "equipment":
         return None
 
+    sub = str(comp.get("subkind") or "").lower()
+    tag = str(comp.get("tag") or "").upper()
     if sub in {"pump", "compressor", "blower"} or tag.startswith(("P-", "P_", "PM-", "PU-")):
         return 2.0
-    if any(k in tag for k in ("FEED", "SUPPLY", "原料", "进料", "给料")):
+    if _HYDRAULIC_FEED.search(tag):
         return 1.5
-    if any(k in tag for k in ("PRODUCT", "STORAGE", "DRAIN", "VENT", "FLARE", "产品", "成品", "排污", "放空", "火炬")):
+    if _HYDRAULIC_PRODUCT.search(tag):
         return -1.5
     if sub == "heat_exchanger" or tag.startswith(("E-", "HX-", "HE-")):
         return 0.5
-    if sub in {"vessel", "reactor", "tank", "column", "equipment"} or tag.startswith(("V-", "R-", "TK-", "T-", "C-")):
-        return 0.0
     return 0.0
 
 
@@ -5799,6 +5816,11 @@ def _verify_pid_netlist_impl(
             return -1
         return 0
 
+    # A serial run of valves visits the same terminals from either side.
+    # Only their intrinsic rank is reusable: each search must still honour
+    # its own blocked valve, visited nets and attachment order.
+    equipment_ranks: dict[str, float | None] = {}
+
     def _reachable_equipment_info(start_net_id: str, blocked_comp_id: str) -> tuple[list[float], list[Mapping[str, Any]]]:
         """Collect `(hydraulic_ranks, equipment_comps)` reachable from `start_net_id` without crossing `blocked_comp_id`."""
         ranks: list[float] = []
@@ -5814,7 +5836,9 @@ def _verify_pid_netlist_impl(
                 if comp_id == blocked_comp_id or comp_id not in components_by_id:
                     continue
                 comp_o = components_by_id[comp_id]
-                rk = _equipment_hydraulic_rank(comp_o)
+                if comp_id not in equipment_ranks:
+                    equipment_ranks[comp_id] = _equipment_hydraulic_rank(comp_o)
+                rk = equipment_ranks[comp_id]
                 if rk is not None:
                     ranks.append(rk)
                     eq_comps.append(comp_o)
@@ -5832,11 +5856,10 @@ def _verify_pid_netlist_impl(
         role_att = str(att.get("ROLE", "") or att.get("DIR", "")).upper()
         if role_att in {"SINK", "OUT", "OUTLET", "PRODUCT", "DISCHARGE_SINK", "DRAIN", "VENT"}:
             return False
-        tag_u = str(c_eq.get("tag") or "").upper()
-        if any(k in tag_u for k in ("PRODUCT", "DRAIN", "VENT", "FLARE", "产品", "成品", "排污", "放空", "火炬")):
-            return False
         sub_l = str(c_eq.get("subkind") or "").lower()
-        return sub_l == "tank" or tag_u.startswith(("TK-", "TK_", "T-", "T_"))
+        tag_u = str(c_eq.get("tag") or "").upper()
+        return ((sub_l == "tank" or tag_u.startswith(("TK-", "TK_", "T-", "T_")))
+                and not _SUCTION_EXCLUSION.search(tag_u))
 
     def _is_pump_or_compressor(c_eq: Mapping[str, Any]) -> bool:
         if str(c_eq.get("kind", "")) != "equipment":

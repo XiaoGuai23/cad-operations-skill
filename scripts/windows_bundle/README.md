@@ -1,6 +1,6 @@
-# CAD Skill 2.18.1 · Windows x64 一键整合包
+# CAD Skill 2.18.2 · Windows x64 一键整合包
 
-在 Windows 10 或 11 x64 上使用 `CAD-Skill-2.18.1-Win64.exe`。电脑需有 .NET Framework 4.8。整合包自带私有 Python、十个技能、DXF/DWG 转换工具、PDF 处理、CAD Studio 和 SOLIDWORKS 工作树。安装可离线完成，无需另装 Python、.NET SDK 或桌面 CAD。
+在 Windows 10 或 11 x64 上使用 `CAD-Skill-2.18.2-Win64.exe`。电脑需有 .NET Framework 4.8。整合包自带私有 Python、十个技能、DXF/DWG 转换工具、PDF 处理、CAD Studio 和 SOLIDWORKS 工作树。安装可离线完成，无需另装 Python、.NET SDK 或桌面 CAD。
 
 ## 安装或更新
 
@@ -13,7 +13,7 @@
 修复模式在 CODEX_HOME 生效的 AGENTS.override.md 或 AGENTS.md 中更新带标记的 CAD 优先调用说明。保留标记外内容，不改模型、权限和项目配置。损坏的标记或不支持的编码会停止更新。重启 Codex 并新建会话后生效。该指引不能覆盖项目或用户的明确要求。备份在安装目录的 history 下，可用对应 restore.cmd 撤销。
 
 ```powershell
-Get-FileHash -LiteralPath '.\CAD-Skill-2.18.1-Win64.exe' -Algorithm SHA256
+Get-FileHash -LiteralPath '.\CAD-Skill-2.18.2-Win64.exe' -Algorithm SHA256
 ```
 
 **安装器未签名。** Windows 可能显示未知发布者。SHA-256 可以确认文件是否与发布记录一致，无法证明发布者身份。来源不明确或摘要不符时停止运行。保留系统安全防护。安装器不替换 AutoCAD 文件，不更改桌面 CAD 的签名或授权，也不更改 `.dwg`、`.py` 文件关联。商业软件、授权和项目所需字体由用户提供。
@@ -47,7 +47,7 @@ if ([string]$cadHome -notmatch '^[A-Za-z]:[\\/]') { throw '需要使用已核准
 
 `--runtime-info` 只读所选整合包，不检查用户技能注册、MCP 客户端配置、快捷方式、外部 PATH 或桌面 CAD。它用包内 Python 核对实际加载的运行代码、版本记录及三个命令启动器。成功时退出码为 0，并输出一行 JSON。加 `--json` 结果相同。
 
-核对 `version` 为 `2.18.1`、`bundle_id` 为 `CAD-Skill-2.18.1-Win64`、`command` 为所选根目录下的 `cad-skill.exe`。`runtime` 应指向同一目录下的 `v\<active>`，`python` 和 `core` 分别指向其中的 `py\python.exe` 和 `py\pkgs\cad_skill_core\__init__.py`，并且 `python_isolated` 为 `true`。非零退出、无法解析 JSON 或路径不符时停止。保留报告，核对当前版本，不自动切到默认目录、旧版、PATH 或其他项目环境。
+核对 `version` 为 `2.18.2`、`bundle_id` 为 `CAD-Skill-2.18.2-Win64`、`command` 为所选根目录下的 `cad-skill.exe`。`runtime` 应指向同一目录下的 `v\<active>`，`python` 和 `core` 分别指向其中的 `py\python.exe` 和 `py\pkgs\cad_skill_core\__init__.py`，并且 `python_isolated` 为 `true`。非零退出、无法解析 JSON 或路径不符时停止。保留报告，核对当前版本，不自动切到默认目录、旧版、PATH 或其他项目环境。
 
 ### 核对用户注册、绑定和转换能力
 
@@ -61,14 +61,16 @@ if ([string]$cadHome -notmatch '^[A-Za-z]:[\\/]') { throw '需要使用已核准
 
 | 报告字段 | 如何判断 |
 | --- | --- |
-| `bundle_id`、`active`、`runtime`、`python` | `bundle_id` 应为 `CAD-Skill-2.18.1-Win64`。运行目录末级对应 `active`，解释器位于该目录的 `py` 下。 |
+| `bundle_id`、`active`、`runtime`、`python` | `bundle_id` 应为 `CAD-Skill-2.18.2-Win64`。运行目录末级对应 `active`，解释器位于该目录的 `py` 下。 |
 | `python_isolated`、`launcher_integrity` | 前者应为 `true`，后者列出的六个入口均应为 `true`。 |
 | `skill_roots`、`registration`、`guide_differences` | 核对实际技能目录及清单。差异项的 `file` 是本机文件，`reference` 是随包参考文件。另有独立 `cad-delivery-copy` 指引时，核对它是否仍会选择旧版便携目录。 |
 | `bindings`、`path_resolution` | 查看快捷方式和客户端状态，以及外部 PATH 的静态命中结果。检查会跳过部分位置，不能判断 PowerShell 函数和别名。 |
 | `conversion.offline_engines`、`conversion.available_engines` | 分别显示各程序的读写能力和可用路径。完整安装有两个引擎、三组程序。 |
 | `CONVERSION_DEGRADED`、`CONVERSION_UNAVAILABLE` | 只缺一个读取或写入程序也会提示降级。缺少完整的写入和回读路径时，禁止交付 DWG。 |
+| `sld_acceleration` | 电气单线图加速模块的文件检查。完整安装时 `metadata_valid`、`modules._sld_ascii`、`modules._sld_graph` 和 `notices_valid` 均为 `true`。只读诊断不加载原生模块，`import_checked` 固定为 `false`。 |
+| `SLD_ACCELERATION_UNVERIFIED`、`SLD_NOTICE_MISMATCH` | 分别表示单线图加速模块或许可资料未通过核验。请用已核对摘要的当前安装包修复。加速模块缺失时仍可使用纯 Python 路径，处理大图可能变慢。 |
 
-`status` 为 `review` 时按 `issues` 逐项核对。`degraded` 表示存在入口不匹配或转换能力不可用。启动时直接报 `BUNDLE_STARTUP_FAILED`，请检查安装记录并重跑可信的当前版本安装包。不要为消除提示去替换系统 Python 或桌面 CAD。
+`status` 为 `review` 时按 `issues` 逐项核对。`degraded` 表示存在入口不匹配或转换能力不可用。启动器会先核对关键文件，包括 `licenses\SLD\build.json`。启动时直接报 `BUNDLE_STARTUP_FAILED`，请检查安装记录并重跑可信的当前版本安装包。不要为消除提示去替换系统 Python 或桌面 CAD。
 
 ## 离线转换和绘图
 
@@ -89,8 +91,10 @@ cad-skill convert "D:\图纸\输出\轴套.dwg" --output-dir "D:\图纸\回读" 
 
 1. 从当前安装目录打开 `CAD Studio.exe`，在局部改图面板查看离线状态。只有手动选择驱动诊断时才检查桌面 CAD。若已显示可读写，直接导入最新 DXF 并导出 DWG 工作副本。
 2. 若遇到下载超时、旧命令或缺件，在同一个目录用 PowerShell 运行 `.\cad-skill.exe --runtime-info` 和 `.\cad-skill.exe setup-dwg --check-only --json`。核对版本、`bundled`、`available_engines`、`import_ready` 和 `export_ready`。实际导出以 `engine_attempts` 与 `roundtrip_verified` 为准。
-3. 2.18.1 的独立 Python 客户端可复用默认目录中通过校验的兼容整合包转换器。自选目录请直接使用其中的启动器。旧版命令和第三方脚本无法自动更新，重新打开 Codex 后使用新入口。整合包安装记录冲突或组件损坏时，用已校验的安装包修复。无需修改系统 PATH、重装 CAD 或另下 LibreDWG。
+3. 2.18.2 的独立 Python 客户端可复用默认目录中通过校验的兼容整合包转换器。自选目录请直接使用其中的启动器。旧版命令和第三方脚本无法自动更新，重新打开 Codex 后使用新入口。整合包安装记录冲突或组件损坏时，用已校验的安装包修复。无需修改系统 PATH、重装 CAD 或另下 LibreDWG。
 4. 专项属性与时间核验仍需已校验的 `dwgread.exe`。工作副本的转换校验不能替代正式交付验收。
+
+连续生成不含 DWG 的清单时，私有解释器通过已验证的双向组件判断能否导出。仅在本地固定磁盘上，程序可在 125 毫秒内复用仍受 Windows 变更通知保护的核验结果。只观察包内 ACadSharp 目录及其五个组件。收到变更通知、目录身份变化或无法订阅时重新核验。正在使用的运行目录请勿手工换名或替换文件。实际转换仍校验所选程序，图纸和签名逐份核验。
 
 用 `engine_attempts` 查看尝试顺序，`engine_id` 和 `readback_engine_id` 分别标识转换和回读程序。DXF 导出 DWG 时，只有回读核对通过才发布文件，`roundtrip_verified` 应为 `true`。DWG 单向导入 DXF 时该字段为 `false`。`convert` 生成工作副本，正式交付需另行验收。
 
@@ -131,7 +135,7 @@ cad-skill convert "D:\图纸\输出\轴套.dwg" --output-dir "D:\图纸\回读" 
 
 SOLIDWORKS 2026 互操作修复有单独的[法兰实测包和验收说明](SOLIDWORKS-2026.md)。实测包解压运行，保留现有整合包和安装记录。
 
-使用 Windows x64、Python 3.11 或以上版本（推荐 3.12）、.NET Framework 4.8 及其 64 位 C# 编译器。构建 ACadSharp 还需要 x64 .NET SDK 8 或更新版本。仅构建机需要 SDK。以下命令在源码仓库根目录用已核对的构建 Python 执行。
+构建机使用 Windows x64、完整的 x64 CPython 3.12（含 `include/Python.h` 和 `libs/python312.lib`）、.NET Framework 4.8 及其 64 位 C# 编译器。构建 ACadSharp 还需要 x64 .NET SDK 8 或更新版本。用户安装整合包无需另装这些工具。在仓库根目录用已核对的构建 Python 执行以下命令。
 
 ```powershell
 python -I -B -X utf8 scripts/windows_bundle/build.py
@@ -139,18 +143,20 @@ python -I -B -X utf8 scripts/windows_bundle/build.py
 
 也可双击 `scripts\windows_bundle\build.cmd`。首次构建从固定上游取得 CPython、PyPI 依赖、LibreDWG、MSYS2 源码及 ACadSharp、CSUtilities、NuGet 库和许可证，逐项核对 SHA-256。缓存默认为 `build\windows-cache`。缓存完整后可离线构建。
 
+构建时从同一工作树的 C++17 源码编译两个电气单线图加速模块。离线缓存须包括 `ziglang-0.14.1-py3-none-win_amd64.whl`，构建脚本会核对其 SHA-256。编译器仅用于构建，安装时不会编译或修改系统 PATH。安装包的 `licenses\SLD` 目录包含 Zig、mingw-w64、libc++、libc++abi 和 libunwind 的许可声明。`build.json` 记录工具链、源码、模块及许可文件摘要。单独安装的通用 Python wheel 使用纯 Python 回退路径，其大图性能与 Windows 整合包有差异。
+
 ```powershell
 python -I -B -X utf8 scripts/windows_bundle/build.py --offline
 ```
 
-`--cache` 和 `--out` 可指定缓存与输出目录。`--work` 需使用无旧 `payload` 的工作目录。`--stage-only` 仅准备文件，需同时提供 `--work`，不会生成发布用 EXE。默认成品是 `dist\CAD-Skill-2.18.1-Win64.exe`。
+`--cache` 和 `--out` 可指定缓存与输出目录。`--work` 请指定新的空目录。`--stage-only` 需同时提供 `--work`，仍会编译并验证单线图加速模块，但不会生成发布用 EXE。默认成品是 `dist\CAD-Skill-2.18.2-Win64.exe`。
 
 `dependencies.lock.json` 锁定 Python 依赖，`build_converter.py` 从固定源码构建 ACadSharp 3.8.67，并记录兼容性改动和组件摘要。许可资料位于版本目录下的 `licenses`。技能由 `sync_agent_skills.py` 平铺生成，`overlay` 仅提供兼容入口。不要把个人配置、图纸或定制文件摘要写入公开素材和 `legacy.json`。
 
 完整构建会检查语法、运行安装模块单测与工作树桥接模拟测试，再用 `smoke.py` 在独立临时目录执行新装、DWG 回读、齿轮漏线、工作树、再次安装及回退检查。测试还会让 `CODEX_HOME` 暂时无效，确认 `--runtime-info` 仍能返回所选目录，并验证它会拒绝错误的包版本记录。通过后才复制到成品目录。以下命令可分别复测，双引擎故障和旧版升级验收需另行运行。
 
 ```powershell
-$exe = '.\dist\CAD-Skill-2.18.1-Win64.exe'
+$exe = '.\dist\CAD-Skill-2.18.2-Win64.exe'
 python -I -B -X utf8 -m unittest discover -s scripts/windows_bundle/tests -p 'test_*.py'
 python -I -B -X utf8 scripts/windows_bundle/smoke.py $exe
 python -I -B -X utf8 scripts/windows_bundle/tests/verify_engines.py $exe
@@ -162,22 +168,25 @@ python -I -B -X utf8 scripts/windows_bundle/tests/verify_engines.py $exe
 
 ```powershell
 $entries = @(Get-Content -LiteralPath '.\dist\SHA256SUMS.txt' | Where-Object {
-    $_ -match '^[0-9a-f]{64}\s+\*?CAD-Skill-2\.18\.1-Win64\.exe$'
+    $_ -match '^[0-9a-f]{64}\s+\*?CAD-Skill-2\.18\.2-Win64\.exe$'
 })
 if ($entries.Count -ne 1) { throw '未找到唯一的包摘要' }
 python -I -B -X utf8 scripts/windows_bundle/tests/verify_workflow.py $exe --sha256 ($entries[0].Substring(0,64))
 ```
 
-另准备经过核验的 2.17.5 原始安装包。在 `$old` 中填入实际位置。
+另准备经过核验的 2.17.5 和 2.18.1 原始安装包，按本机文件位置调整下列路径。
 
 ```powershell
-$exe = '.\dist\CAD-Skill-2.18.1-Win64.exe'
+$exe = '.\dist\CAD-Skill-2.18.2-Win64.exe'
 $old = '.\dist\CAD-Skill-2.17.5-Win64.exe'
+$previous = '.\dist\CAD-Skill-2.18.1-Win64.exe'
 python -I -B -X utf8 scripts/windows_bundle/tests/verify_bindings.py $exe $old
-python -I -B -X utf8 scripts/windows_bundle/smoke.py $exe --previous $old
+python -I -B -X utf8 scripts/windows_bundle/smoke.py $exe --previous $old --previous $previous
 ```
 
-`verify_bindings.py` 检查外部 Python 和 PATH 冲突、用户级 MCP 与快捷方式、重复安装、旧运行目录损坏拦截及还原。`smoke.py` 可重复添加 `--previous`，支持脚本中已登记摘要的 2.18.0、2.17.6、2.17.5、2.17.4、2.17.3、2.17.2、2.17.1、2.17.0 和 2.16.1 普通版、SW1。测试不安装到实际用户目录，也不调用桌面 CAD。
+`verify_bindings.py` 检查外部 Python 和 PATH 冲突、用户级 MCP 与快捷方式、重复安装、旧运行目录损坏拦截及还原。`smoke.py` 可重复添加 `--previous`，支持脚本中已登记摘要的 2.18.1、2.18.0、2.17.6、2.17.5、2.17.4、2.17.3、2.17.2、2.17.1、2.17.0 和 2.16.1 普通版、SW1。测试不安装到实际用户目录，也不调用桌面 CAD。
+
+请在与构建一致的源码工作树中复测。`smoke.py` 会在新装和各次升级后，用当前选中的包内 Python 实测两个单线图模块的导入、DXF 解码与图形连通计算，并逐项比对源码、模块和许可文件的摘要。还原时，安装器也会核对上述已登记版本的启动文件，避免把升级前就已损坏的入口恢复为活动版本。
 
 构建脚本打印整包 SHA-256，不签名或发布。分发前复核文件清单、依赖和许可。若另行签名，应重新计算最终 EXE 的 SHA-256，并在发布页提供对应摘要。
 

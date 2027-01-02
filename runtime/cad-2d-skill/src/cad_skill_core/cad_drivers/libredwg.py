@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack
 import json
 from math import isclose, isfinite
@@ -99,16 +100,39 @@ def finish_reader(exe: Path, dst: Path) -> None:
         normalized.unlink(missing_ok=True)
 
 
-def read_dwg(exe: Path, src: Path, dst: Path, *, env: dict[str, str], timeout: float) -> None:
+def _run_checked(command: list[str], *, cwd: str, env: dict[str, str], timeout: float,
+                 ready: Callable[[], None] | None) -> None:
+    """Signal only after launch and preserve the converter's output and errors."""
+    if ready is None:
+        subprocess.run(command, cwd=cwd, env=env, capture_output=True, timeout=timeout, check=True)
+        return
+    with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            ready()
+            out, err = child.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            child.kill()
+            error.output, error.stderr = child.communicate()
+            raise
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, command, out, err)
+
+
+def read_dwg(exe: Path, src: Path, dst: Path, *, env: dict[str, str], timeout: float,
+             ready: Callable[[], None] | None = None) -> None:
     """Produce a private readback for the caller's normal full validation."""
     _check_tool(exe, "dwg2dxf")
     with ExitStack() as cleanup:
         if _needs_local_copy(src, dst.parent):
             folder = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="r", dir=dst.parent))
             src = Path(shutil.copyfile(src, Path(folder) / "input.dwg"))
-        subprocess.run(
+        _run_checked(
             reader_command(exe, src, dst), cwd=str(dst.parent), env=env,
-            capture_output=True, timeout=timeout, check=True,
+            timeout=timeout, ready=ready,
         )
     _check_tool(exe, "dwg2dxf")
     finish_reader(exe, dst)
@@ -138,7 +162,7 @@ def nonplot_layers_for_writer(doc, writer: Path) -> tuple[str, ...]:
 
 
 def encode_dwg(writer: Path, source: Path, target: Path, *, env: dict[str, str],
-               timeout: float, nonplot: tuple[str, ...]) -> None:
+               timeout: float, nonplot: tuple[str, ...], ready: Callable[[], None] | None = None) -> None:
     """Use the same delivery policy for Studio, cad-cn and formal plotting.
 
     The input can be the original drawing, even for an export with no dimensions.
@@ -163,24 +187,24 @@ def encode_dwg(writer: Path, source: Path, target: Path, *, env: dict[str, str],
     else:
         cleaned = _encoder_bytes(raw)
     if cleaned is raw and not _needs_local_copy(source, target.parent):
-        _encode_private(writer, source, target, env=env, timeout=timeout, nonplot=nonplot)
+        _encode_private(writer, source, target, env=env, timeout=timeout, nonplot=nonplot, ready=ready)
         return
     with tempfile.TemporaryDirectory(prefix="drawing-copy-", dir=target.parent) as folder:
         private = Path(folder) / "input.dxf"
         private.write_bytes(cleaned)
-        _encode_private(writer, private, target, env=env, timeout=timeout, nonplot=nonplot)
+        _encode_private(writer, private, target, env=env, timeout=timeout, nonplot=nonplot, ready=ready)
 
 
 def _encode_private(writer: Path, source: Path, target: Path, *, env: dict[str, str],
-                    timeout: float, nonplot: tuple[str, ...]) -> None:
+                    timeout: float, nonplot: tuple[str, ...], ready: Callable[[], None] | None = None) -> None:
     """Encode a private candidate. The caller must still reopen and verify it."""
     def convert(destination: Path) -> None:
         _check_tool(writer, "dxf2dwg")
         options = ["-I", "DXF", "--as", "r2018"] if writer.name.lower() == "dwgwrite.exe" else []
-        subprocess.run(
+        _run_checked(
             [str(writer), *options, "-y", "-o", _cli_path(destination, target.parent),
              _cli_path(source, target.parent)],
-            cwd=str(target.parent), env=env, capture_output=True, timeout=timeout, check=True,
+            cwd=str(target.parent), env=env, timeout=timeout, ready=ready,
         )
         _check_tool(writer, "dxf2dwg")
 

@@ -1,6 +1,6 @@
-"""Exercise the trusted local 2.18.1 installer and its offline CLI in one disposable Windows profile.
+"""Exercise the trusted local 2.18.2 installer and its offline CLI in one disposable Windows profile.
 
-Run python -I -B -X utf8 verify_engines.py <local-2.18.1-installer.exe>.
+Run python -I -B -X utf8 verify_engines.py <local-2.18.2-installer.exe>.
 No desktop CAD, network, default profile or system Python is used for the drawing.
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ from tempfile import TemporaryDirectory, gettempdir
 ENGINES = ("libredwg", "libredwg-alt", "acadsharp")
 TOOLS = ("dwg/dxf2dwg.exe", "dwg/dwg2dxf.exe", "dwg/dwgwrite.exe", "dwg/dwgread.exe",
          "acadsharp/cad-convert.exe")
-MARKER = b"Disposable offline conversion acceptance 2.18.1\n"
+MARKER = b"Disposable offline conversion acceptance 2.18.2\n"
 
 # Run the standalone code under the disposable interpreter. Its module path is
 # deliberately outside py/pkgs, with an intact second toolset earlier on PATH.
@@ -179,7 +179,7 @@ def exercise(installer, home):
     run(installer, "--sandbox", home)
     active = (app/"active.txt").read_text("ascii").strip()
     runtime = app/"v"/active
-    require(re.fullmatch(r"r[0-9a-f]{12}", active) and run(cad,"--version") == "cad-skill 2.18.1",
+    require(re.fullmatch(r"r[0-9a-f]{12}", active) and run(cad,"--version") == "cad-skill 2.18.2",
             "Unexpected installation")
     targets = [runtime/name for name in TOOLS]
     for path in targets:
@@ -301,7 +301,7 @@ def exercise(installer, home):
     try:
         info = json.loads(run(cad, "--bundle-info"))
         require(Path(info["command"]) == cad and Path(info["runtime"]) == runtime and
-                info == json.loads(run(cad, "--doctor")) and run(cad,"--version") == "cad-skill 2.18.1"
+                info == json.loads(run(cad, "--doctor")) and run(cad,"--version") == "cad-skill 2.18.2"
                 and not (home/"empty-default/CAD-Skill").exists(), "Portable entry drifted")
     finally:
         env["LOCALAPPDATA"] = default
@@ -344,8 +344,8 @@ def main():
     require(re.fullmatch(r"[A-Za-z]:", installer.drive), "Use a trusted local build")
     with installer.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
         require(data[:2] == b"MZ" and all(data.find(token.encode("utf-16-le")) >= 0 for token in
-                ("CAD Skill Windows 离线整合包","2.18.1","--sandbox",".cad-test")),
-                "Expected a trusted local 2.18.1 sandbox installer")
+                ("CAD Skill Windows 离线整合包","2.18.2","--sandbox",".cad-test")),
+                "Expected a trusted local 2.18.2 sandbox installer")
     parent = Path(gettempdir()).resolve()
     require(re.fullmatch(r"[A-Za-z]:", parent.drive), "Local temporary folder required")
     with TemporaryDirectory(dir="\\\\?\\" + str(parent), prefix="cad-eng-") as temp:

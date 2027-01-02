@@ -6,7 +6,7 @@ from collections import Counter, OrderedDict
 import copy
 import hashlib
 import json
-from math import hypot, isclose, isfinite, ulp
+from math import hypot, isclose, isfinite, tau, ulp
 from pathlib import Path
 import re
 import threading
@@ -144,6 +144,7 @@ def _layer_states(doc) -> dict[str, dict[str, Any]]:
             "lineweight": int(layer.dxf.lineweight),
             "color_aci": int(layer.color),
             "true_color": layer.dxf.get("true_color"),
+            "transparency": layer.transparency,
             "linetype": str(layer.dxf.linetype).upper(),
         }
         for layer in doc.layers if str(layer.dxf.name).casefold() != "defpoints"
@@ -387,15 +388,79 @@ def _used_text_styles(doc, names: set[str]) -> dict[str, dict[str, Any]]:
     return styles
 
 
+def _spline_geometry(entity, point):
+    """Preserve both editable definitions, including rational B-spline shape."""
+    dxf = entity.dxf
+    # CAD writers may recompute the advisory PLANAR and LINEAR bits.
+    flags = dxf.flags & (entity.CLOSED | entity.PERIODIC | entity.RATIONAL)
+    weights = [round(float(w), 12) for w in entity.weights]
+    if len(weights) == len(entity.control_points) and all(w == 1.0 for w in weights):
+        weights = []  # Omitted group 41 values default to unit weights.
+    return [
+        flags, dxf.degree, point(dxf.extrusion),
+        [point(p) for p in entity.control_points], [point(p) for p in entity.fit_points],
+        [round(float(k), 12) or 0.0 for k in entity.knots], weights,
+        point(dxf.start_tangent) if dxf.start_tangent is not None else None,
+        point(dxf.end_tangent) if dxf.end_tangent is not None else None,
+    ]
+
+
+def _classic_polyline_geometry(entity, point, angle):
+    """VERTEX order, unlike the ordering of entities, defines connectivity."""
+    dxf = entity.dxf
+    vertices = []
+    for vertex in entity.vertices:
+        v = vertex.dxf
+        record = [point(v.location), v.flags, _edit_length(v.start_width), _edit_length(v.end_width),
+                  round(float(v.bulge), 9) or 0.0]
+        if v.flags & vertex.CURVE_FIT_TANGENT:
+            record.append(angle(v.tangent or 0.0))
+        if vertex.is_face_record:
+            # Signed face indices also encode invisible edges on polyface meshes.
+            record.append([v.vtx0 or 0, v.vtx1 or 0, v.vtx2 or 0, v.vtx3 or 0])
+        vertices.append(record)
+    return [
+        dxf.flags, point(dxf.elevation), point(dxf.extrusion), _edit_length(dxf.thickness),
+        _edit_length(dxf.default_start_width), _edit_length(dxf.default_end_width),
+        dxf.m_count, dxf.n_count, dxf.m_smooth_density, dxf.n_smooth_density, dxf.smooth_type,
+        vertices,
+    ]
+
+
 def _edit_record_writer(records: list[str], used_styles: set[str], precision: dict | None = None):
     """Use the same handle-independent records in both structural audit paths."""
+    from functools import lru_cache
+
     layer_names: dict[str, tuple[str, str]] = {}
+    encode = json.JSONEncoder(separators=(",", ":")).encode
+    # Only reuse scalar conversions within this writer. A repeated or edited
+    # entity must always produce a new record with its current geometry.
+    length = lru_cache(maxsize=4096)(_edit_length)
+    line_number = lru_cache(maxsize=4096)(str)
 
     def point(coords):
-        return tuple(_edit_length(v) for v in coords)
+        return tuple(map(length, coords))
 
+    @lru_cache(maxsize=512)
     def angle(degrees):
         return round(float(degrees) % 360, 6) % 360 or 0.0
+
+    @lru_cache(maxsize=4096)
+    def length_json(value):
+        value = length(value)
+        return str(value) if isfinite(value) else encode(value)
+
+    @lru_cache(maxsize=512)
+    def angle_json(value):
+        return encode(angle(value))
+
+    def point_json(coords):
+        return "[" + ",".join(map(length_json, coords)) + "]"
+
+    @lru_cache(maxsize=256)
+    def prefix(scope, kind, name):
+        # Keep JSON escaping for scope and layer names, including non-ASCII.
+        return encode([scope, kind, name])[:-1]
 
     def append(scope, scope_json, entity, kind, *, pre_mtext=None, pre_hsig=None):
         dxf = entity.dxf
@@ -410,32 +475,64 @@ def _edit_record_writer(records: list[str], used_styles: set[str], precision: di
         weight = raw.get("lineweight", -1)
         hidden = bool(raw.get("invisible"))
         color, rgb = raw.get("color", 256), raw.get("true_color")
-        ltype = str(raw.get("linetype") or "BYLAYER").upper()
+        ltype = str(raw["linetype"]).upper() if raw.get("linetype") else "BYLAYER"
+        # Group 440 distinguishes BYBLOCK and explicit opacity from BYLAYER,
+        # even when all three happen to plot identically on the current layer.
+        transparency = raw.get("transparency", 0)
         overrides = None
-        if hidden or weight != -1 or color != 256 or rgb is not None or ltype != "BYLAYER":
+        if hidden or weight != -1 or color != 256 or rgb is not None or ltype != "BYLAYER" or transparency:
             overrides = [hidden, weight, color, rgb, ltype]
+            if transparency:
+                overrides.append(transparency)
         if kind in {"TEXT", "MTEXT", "ATTDEF", "ATTRIB"}:
-            used_styles.add(dxf.style.casefold())
+            style = raw.get("style", "Standard").casefold()
+            used_styles.add(style)
         if kind == "LINE":
             a, b = point(dxf.start), point(dxf.end)
             if a > b:
                 a, b = b, a
             if not overrides:
                 # Avoid one JSON encoder per line in large plans.
-                records.append(
-                    f'[{scope_json},"LINE",{layer_json},[[{a[0]},{a[1]},{a[2]}],[{b[0]},{b[1]},{b[2]}]]]'
-                )
+                records.append(f'[{scope_json},"LINE",{layer_json},'
+                               f'[[{line_number(a[0])},{line_number(a[1])},{line_number(a[2])}],'
+                               f'[{line_number(b[0])},{line_number(b[1])},{line_number(b[2])}]]]')
                 return
             geometry = [a, b]
-        elif kind in {"CIRCLE", "ARC"}:
-            geometry = [point(dxf.center), _edit_length(dxf.radius), point(dxf.extrusion)]
-            if kind == "ARC":
-                geometry.extend([angle(dxf.start_angle), angle(dxf.end_angle)])
-        elif kind == "LWPOLYLINE":
-            points = getattr(getattr(entity, "lwpoints", None), "values", None)
-            vertices = points.tolist() if hasattr(points, "tolist") else entity.get_points("xyseb")
-            geometry = [entity.closed, _edit_length(dxf.elevation), [point(v) for v in vertices],
-                        _edit_length(dxf.const_width), point(dxf.extrusion)]
+        elif kind in {"CIRCLE", "ARC", "LWPOLYLINE"}:
+            # The v1 payloads here contain only coordinate arrays, scalars
+            # and the closed bit. Reuse numeric encodings on dense plans.
+            axis = point_json(raw["extrusion"]) if "extrusion" in raw else "[0.0,0.0,1.0]"
+            if kind == "LWPOLYLINE":
+                points = getattr(getattr(entity, "lwpoints", None), "values", None)
+                vertices = points.tolist() if hasattr(points, "tolist") else entity.get_points("xyseb")
+                closed = "true" if entity.closed else "false"
+                elevation = length_json(raw.get("elevation", 0))
+                width = length_json(raw.get("const_width", 0))
+                coords = ",".join(map(point_json, vertices))
+                values = f"{closed},{elevation},[{coords}],{width},{axis}"
+            else:
+                values = f"{point_json(dxf.center)},{length_json(dxf.radius)},{axis}"
+                if kind == "ARC":
+                    values += f",{angle_json(dxf.start_angle)},{angle_json(dxf.end_angle)}"
+            head = prefix(scope, kind, folded) if isinstance(scope, tuple) else encode([scope, kind, folded])[:-1]
+            tail = "," + encode(overrides) if overrides else ""
+            records.append(f"{head},[{values}]{tail}]")
+            return
+        elif kind == "ELLIPSE":
+            from ezdxf.math import arc_angle_span_rad
+
+            # Parameters are in radians. Reducing both endpoints modulo 2π
+            # alone would conflate an entire ellipse with an empty arc.
+            span = round(arc_angle_span_rad(dxf.start_param, dxf.end_param), 12)
+            start = round(dxf.start_param % tau, 12)
+            if span == round(tau, 12) or start == round(tau, 12):
+                start = 0.0
+            geometry = [point(dxf.center), point(dxf.major_axis), round(float(dxf.ratio), 12),
+                        point(dxf.extrusion), start, span]
+        elif kind == "SPLINE":
+            geometry = _spline_geometry(entity, point)
+        elif kind == "POLYLINE":
+            geometry = _classic_polyline_geometry(entity, point, angle)
         elif kind == "INSERT":
             used_styles.update(a.dxf.style.casefold() for a in entity.attribs)
             geometry = [
@@ -445,19 +542,20 @@ def _edit_record_writer(records: list[str], used_styles: set[str], precision: di
         elif kind == "TEXT":
             # Left-baseline text does not use its second alignment point. A
             # converter may replace that unused coordinate with the origin.
-            aligned = dxf.halign or dxf.valign
-            geometry = [point(dxf.insert), dxf.text, _edit_length(dxf.height), angle(dxf.rotation),
-                        round(float(dxf.width), 6), dxf.halign, dxf.valign,
-                        point(dxf.align_point) if aligned and dxf.align_point is not None else None,
-                        round(float(dxf.oblique), 6), dxf.text_generation_flag, dxf.style.casefold()]
+            halign, valign = raw.get("halign", 0), raw.get("valign", 0)
+            alignment = raw.get("align_point") if halign or valign else None
+            geometry = [point(dxf.insert), dxf.text, length(dxf.height), angle(raw.get("rotation", 0)),
+                        round(float(raw.get("width", 1)), 6), halign, valign,
+                        point(alignment) if alignment is not None else None,
+                        round(float(raw.get("oblique", 0)), 6), raw.get("text_generation_flag", 0), style]
         elif kind == "MTEXT":
             text = entity.plain_text() if pre_mtext is None else pre_mtext
             # Absent group 41 and zero both mean there is no wrapping width.
-            geometry = [point(dxf.insert), text, _edit_length(dxf.char_height),
-                        _edit_length(dxf.width or 0), dxf.attachment_point, angle(entity.get_rotation()),
-                        dxf.style.casefold()]
+            geometry = [point(dxf.insert), text, length(dxf.char_height),
+                        length(raw.get("width") or 0), raw.get("attachment_point", 1),
+                        angle(entity.get_rotation()), style]
             # Keep omitted and explicit defaults equivalent across DWG writers.
-            spacing = (round(float(dxf.line_spacing_factor), 6), int(dxf.line_spacing_style))
+            spacing = (round(float(raw.get("line_spacing_factor", 1)), 6), int(raw.get("line_spacing_style", 1)))
             if spacing != (1.0, 1):
                 geometry.append(spacing)
         elif kind == "DIMENSION":
@@ -479,7 +577,7 @@ def _edit_record_writer(records: list[str], used_styles: set[str], precision: di
         record = [scope, kind, folded, geometry]
         if overrides:
             record.append(overrides)
-        records.append(json.dumps(record, separators=(",", ":")))
+        records.append(encode(record))
 
     return append
 
@@ -547,6 +645,59 @@ def _fast_msp_extents_mm(msp: Any) -> list[float] | None:
     return [round(min_x, 6), round(min_y, 6), round(max_x, 6), round(max_y, 6)]
 
 
+def _unique_ascii_handles(data: bytes) -> bool:
+    """Prove uniqueness on canonical DXF pairs, or defer to the original tag reader.
+
+    Every identity is a group 5 or 105. Consider *all* of them, including
+    non-identities like $HANDSEED, DIMSTYLE arrow names and sort keys.
+    A collision in this superset requires a record-aware check, never a rejection.
+    """
+    import numpy as np
+
+    if not data.endswith(b"\n"):
+        return False
+    raw = np.frombuffer(data, dtype=np.uint8)
+    cr = int(data.endswith(b"\r\n"))
+    # Bound the index array even for untrusted files made of empty lines.
+    newlines = raw == 10
+    if np.count_nonzero(newlines) > 2_000_000:
+        return False
+    lf = np.flatnonzero(newlines)
+    del newlines
+    if lf.size % 2 or lf[0] != 3 + cr:
+        return False
+    # TextIOWrapper treats bare CR as another newline. Reject mixed line
+    # endings, including hidden CRs in value lines, before relying on parity.
+    if np.count_nonzero(raw == 13) != cr * lf.size or (cr and not (raw[lf - 1] == 13).all()):
+        return False
+    if (lf[2::2] - lf[1:-1:2] != 4 + cr).any():
+        return False
+    # Only right-aligned three-byte decimal codes. Value lines that look
+    # like group codes must never shift or change the selected positions.
+    pos = lf[::2] - cr
+    hundreds, tens, units = raw[pos - 3], raw[pos - 2], raw[pos - 1]
+    space, zero, nine = ord(" "), ord("0"), ord("9")
+    invalid = (
+        ((hundreds != space) & ((hundreds <= zero) | (hundreds > nine)))
+        | ((tens != space) & ((tens < zero) | (tens > nine)))
+        | ((tens == space) & (hundreds != space)) | ((tens == zero) & (hundreds == space))
+        | (units < zero) | (units > nine)
+    )
+    if invalid.any():
+        return False
+    selected = (units == ord("5")) & ((tens == space) | ((hundreds == ord("1")) & (tens == zero)))
+    if np.count_nonzero(selected) > 200_000:  # Also bound the temporary Python objects.
+        return False
+    starts = lf[::2][selected] + 1
+    ends = lf[1::2][selected] - cr
+    if (starts >= ends).any() or (raw[starts] == zero).any():
+        return False
+    handles = [data[i:j] for i, j in zip(starts.tolist(), ends.tolist())]
+    # With no lowercase, whitespace or leading zeros, byte equality exactly
+    # matches the normalized identity comparisons in the fallback below.
+    return not b"".join(handles).translate(None, b"0123456789ABCDEF") and len(set(handles)) == len(handles)
+
+
 def _duplicate_handle_issue(path: Path) -> DWGRoundTripIssue | None:
     """Check serialized identities before a DXF reader merges duplicate table records."""
     from io import TextIOWrapper
@@ -559,6 +710,16 @@ def _duplicate_handle_issue(path: Path) -> DWGRoundTripIssue | None:
             if binary:
                 yield from binary_tags_loader(stream.read())
             else:
+                # Bound array allocations. Retain streaming parsing for small,
+                # oversized or noncanonical files and all potential collisions.
+                size = stream.seek(0, 2)
+                stream.seek(0)
+                if 128 * 1024 <= size <= 8 * 1024 * 1024:
+                    data = stream.read(size + 1)
+                    if len(data) == size and _unique_ascii_handles(data):
+                        return
+                    del data
+                    stream.seek(0)
                 # Only ASCII record names and hexadecimal IDs are inspected.
                 with TextIOWrapper(stream, encoding="utf-8-sig", errors="surrogateescape") as text:
                     yield from ascii_tags_loader(text)

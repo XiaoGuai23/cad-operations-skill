@@ -16,7 +16,7 @@ from cad_skill_core.mcp.http_app import create_mcp_http_app
 from cad_skill_core.revision.common import sha256_file
 
 
-def installation(home: Path, version: str = "2.18.1") -> Path:
+def installation(home: Path, version: str = "2.18.2") -> Path:
     active = "r123456789abc"
     runtime = home / "v" / active
     runtime.mkdir(parents=True)
@@ -52,7 +52,7 @@ def test_current_runtime_only_no_python_import_and_explicit_portable_first(tmp_p
 @pytest.mark.parametrize("fault", ["absent", "traversal", "oversize", "metadata", "manifest", "stale"])
 def test_invalid_active_record_never_uses_path_or_downloads(tmp_path, monkeypatch, fault):
     home = tmp_path.resolve() / "CAD-Skill"
-    runtime = installation(home, "2.16.1" if fault == "stale" else "2.18.1")
+    runtime = installation(home, "2.16.1" if fault == "stale" else "2.18.2")
     marker = home / "active.txt"
     record = home / ".cad-skill-state.json"
     if fault == "absent":

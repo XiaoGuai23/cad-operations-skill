@@ -7,7 +7,7 @@ import pytest
 from cad_skill_core.inspection.unified_acceptance import run_unified_acceptance
 
 
-def _check(tmp_path, doc, expected, *, relative=0):
+def _check(tmp_path, doc, expected, *, relative=0, hidden_subject=False):
     path, rules = tmp_path / "flange.dxf", tmp_path / "quality.json"
     doc.saveas(path)
     rules.write_text(json.dumps({
@@ -15,7 +15,13 @@ def _check(tmp_path, doc, expected, *, relative=0):
         "dimensions": {"absolute_mm": 0.01, "relative": relative, "minimum_count": 1},
     }), encoding="utf8")
     original = path.read_bytes()
-    assert run_unified_acceptance(path, run_native_delivery=False)["status"] == "passed"
+    base = run_unified_acceptance(path, run_native_delivery=False)
+    if hidden_subject:
+        assert base["status"] == "failed" and not base["delivery_allowed"]
+        style = base["workflow"]["inspection"]["engineering_style"]
+        assert "HIDDEN_SUBJECT" in {entry["code"] for entry in style["issues"]}
+    else:
+        assert base["status"] == "passed"
     report = run_unified_acceptance(path, quality_rules=rules, run_native_delivery=False)
     assert path.read_bytes() == original
     check = report["checks_by_id"]["drawing_quality"]
@@ -106,7 +112,7 @@ def test_hidden_radial_carrier_cannot_supply_the_measurement(tmp_path, case):
         target.transparency = 1
     else:
         target.dxf.invisible = 1
-    evidence = _check(tmp_path, doc, "failed")
+    evidence = _check(tmp_path, doc, "failed", hidden_subject=True)
     assert evidence["findings"][0]["code"] == "ORPHAN_RADIAL_DIMENSION"
 
 

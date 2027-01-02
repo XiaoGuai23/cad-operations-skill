@@ -1,5 +1,22 @@
 # CAD Operations Skill 更新记录
 
+## v2.18.2 · 可编辑工程图与大图性能
+
+[一键下载 Windows x64 整合包](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.18.2/CAD-Skill-2.18.2-Win64.exe) · [SHA256SUMS.txt](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.18.2/SHA256SUMS.txt)
+
+- 按传统 CAD 工程图出图。默认随层配色，总平面按建筑、道路、绿化、文字和标注线分层。新增 `check-drawing-style`，在验收与实际 DWG 回读中检查底图、OLE、嵌套块、全幅填充、宽线和可编辑性。彩色表现须明确指定用途。[检查范围与限制](references/drawing-workflow.md#engineering-style)
+- 多页 PDF/PPTX 转绘逐页核对视图分配和显著几何缺失。每个视图须有可打印的主体。装配与零件合订图整体漏标时阻止交付。导出的 PNG 和 PDF 不再附加区域标签，并保留多行文字遮罩。
+- DWG 回读比对椭圆、样条、旧式多段线的几何定义及透明度，覆盖图元数量不变但形状、位置或连通关系改变的情况。转绘检查纳入较大的独立曲线，标题检查纳入已放置的可见常量属性。
+- 独立 cad-cn 命令以 UTF-8 输出 JSON，修复中文文件名和尺寸符号受 Windows 代码页影响的问题。命令退出时恢复原输出流编码。
+- 分别统计弧长与大半径折弯原生标注。当前无法自动核实这两类量值，会列出图元句柄并阻止自动交付，保留原标注供人工复核。
+- 无模板新图按图层配色，包括自定义图层上的新图元。保留原图和自定义层颜色。正式交付要求源图和 DWG 回读都有与本次制图模式相符的验收记录。
+- Windows 升级增加 2.17.6、2.18.0、2.18.1 历史启动组件核验，安装诊断报告单线图加速模块状态。
+- 整合工程符号显示修复。Windows 包内附带校验过的 GNU Unifont 16.0.04 备用字体，仅在私有绘图环境中使用，无需注册系统字体。
+- 优化雨水调蓄、六零件公差运动、两类 P&ID 管网、大图中文 PDF、批量签验和 1,500 回路单线图。修复反向闭合壳体在运动复算中漏报干涉的问题。保留原性能限值、签名验证和图纸完整性检查。
+- Windows 包内置从对应源码编译的电气加速模块。通用 Python wheel 可独立运行，纯 Python 回退速度与整合包不同。
+- 组合公差仿真复用固定种子的拉丁超立方采样表，保留全部角点、间隙计算和干涉检查。表格不可用时按原算法生成。
+- 包含 SOLIDWORKS 桥接和新版 SLDPRT 校验修复。SOLIDWORKS 2026 桌面生成、重开、修改孔径并重建的实机验收仍未完成。[实测说明](scripts/windows_bundle/SOLIDWORKS-2026.md)
+
 ## v2.18.1 · 优先离线转换与 Studio 状态提示
 
 [一键下载 Windows x64 整合包](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.18.1/CAD-Skill-2.18.1-Win64.exe) · [SHA256SUMS.txt](https://github.com/XiaoGuai23/cad-operations-skill/releases/download/v2.18.1/SHA256SUMS.txt)

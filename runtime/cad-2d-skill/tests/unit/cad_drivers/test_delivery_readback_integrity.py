@@ -27,6 +27,14 @@ def _plate(tmp_path):
 
 
 def _simulated_pair(tmp_path, monkeypatch, source, *, large=False, alter=None, reintroduce_fields=False):
+    """Run these standalone process doubles independently of local installations."""
+    from cad_skill_core.cad_drivers import offline_engines
+
+    # The doubles below are standalone paths. An installed bundle would
+    # correctly reject them, then try a *real* fallback on the user's machine.
+    # Isolate discovery along with the CLI lookup, not the integrity checks.
+    monkeypatch.setattr(offline_engines, "bundle_root", lambda: None)
+    monkeypatch.setattr(offline_engines, "bundle_needs_repair", lambda: False)
     pair = {name: tmp_path / name for name in ("dxf2dwg", "dwg2dxf")}
     for exe in pair.values():
         exe.write_bytes(b"fixture")
@@ -77,6 +85,32 @@ def _simulated_pair(tmp_path, monkeypatch, source, *, large=False, alter=None, r
         return subprocess.CompletedProcess(args, 0)
     monkeypatch.setattr(subprocess, "run", convert)
     return calls
+
+
+@pytest.mark.parametrize("side", ["source", "readback"])
+def test_fast_delivery_does_not_certify_duplicate_handles_in_a_table(tmp_path, monkeypatch, side):
+    from collections import OrderedDict
+
+    def duplicate(doc):
+        first = doc.linetypes.new("PA")
+        doc.linetypes.new("PB").dxf.handle = first.dxf.handle
+
+    src = _plate(tmp_path)
+    if side == "source":
+        doc = ezdxf.readfile(src)
+        duplicate(doc)
+        doc.saveas(src)
+    _simulated_pair(tmp_path, monkeypatch, src, alter=duplicate if side == "readback" else None)
+    monkeypatch.setattr(native_ops, "has_offline_fallback", lambda: False)
+    monkeypatch.setattr(roundtrip, "_SUMMARY_CACHE", OrderedDict())
+    original = src.read_bytes()
+    for label in ("first", "same_file"):
+        out = tmp_path / label
+        result = plots.run_opensource_vector_delivery_verification(src, out)
+        assert result["status"] == "failed"
+        assert "DXF_DUPLICATE_HANDLE" in result["checks"]["dwg_reopen_audit"]["summary"]
+        assert not (out / "plate.dwg").exists() and not plots._LIBREDWG_ROUNDTRIP_CACHE
+        assert src.read_bytes() == original
 
 
 def test_reintroduced_writer_fields_fail_before_publication_or_caching(tmp_path, monkeypatch):

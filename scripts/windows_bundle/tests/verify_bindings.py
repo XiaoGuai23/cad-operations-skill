@@ -1,4 +1,4 @@
-"""Offline end-to-end check for the locally built 2.18.1 EXE and original 2.17.5 EXE.
+"""Offline end-to-end check for the locally built 2.18.2 EXE and original 2.17.5 EXE.
 
 Run with python -I -B -X utf8 verify_bindings.py <new.exe> <2.17.5.exe>.
 Only run trusted local builds. The new EXE's resource markers are a guard
@@ -43,13 +43,13 @@ def validate_installers(new, old):
     require(digest(old) == OLD_SHA, "Expected the original 2.17.5 installer. No installer was run.")
     with new.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
         require(data[:2] == b"MZ" and all(data.find(token.encode("utf-16-le")) >= 0 for token in
-                ("CAD Skill Windows 离线整合包", "2.18.1", "--sandbox", ".cad-test")),
-                "Expected a local 2.18.1 sandbox-capable build. No installer was run.")
+                ("CAD Skill Windows 离线整合包", "2.18.2", "--sandbox", ".cad-test")),
+                "Expected a local 2.18.2 sandbox-capable build. No installer was run.")
 
 
 def profile(home):
     home.mkdir()
-    (home / ".cad-test").write_bytes(b"Isolated 2.18.1 binding acceptance\n")
+    (home / ".cad-test").write_bytes(b"Isolated 2.18.2 binding acceptance\n")
     tmp = home / "tmp"
     tmp.mkdir()
     win = Path(os.environ["SystemRoot"])
@@ -157,7 +157,7 @@ def check_backups(app):
 def check_info(text, home, app, shadow, runtime, edited):
     check_private(text.encode())
     info = json.loads(text)
-    require(info["bundle_id"] == "CAD-Skill-2.18.1-Win64" and info["version"] == "2.18.1"
+    require(info["bundle_id"] == "CAD-Skill-2.18.2-Win64" and info["version"] == "2.18.2"
             and not info["native_desktop_checked"], "Incorrect bundle or desktop CAD probe")
     require(Path(info["runtime"]) == runtime and Path(info["python"]) == runtime / "py/python.exe"
             and Path(info["command"]) == app / "cad-skill.exe", "Wrong active runtime")
@@ -217,13 +217,13 @@ assert not any(k in os.environ for k in ('PYTHONPATH','PYTHONHOME','PYTHONUSERBA
     '__PYVENV_LAUNCHER__','VIRTUAL_ENV_PROMPT'))
 assert Path(os.environ['LIBREDWG_BIN_DIR']) == runtime/'dwg'
 assert str(shadow).lower() not in os.environ['PATH'].lower()
-assert cad_skill_core.__version__ == '2.18.1'
+assert cad_skill_core.__version__ == '2.18.2'
 for name, folder in [('cad-skill',app),('cad-cn',app),('python-cad',app),('python',runtime/'py'),
                      ('dwg2dxf',runtime/'dwg'),('dxf2dwg',runtime/'dwg')]:
     if Path(shutil.which(name) or '') != folder/(name+'.exe'):
         raise RuntimeError('wrong command binding: '+name)
-for args, expected in [(['cad-skill','--version'],'cad-skill 2.18.1'),
-    (['python','-I','-B','-c','import cad_skill_core;print(cad_skill_core.__version__)'],'2.18.1')]:
+for args, expected in [(['cad-skill','--version'],'cad-skill 2.18.2'),
+    (['python','-I','-B','-c','import cad_skill_core;print(cad_skill_core.__version__)'],'2.18.2')]:
     value=subprocess.check_output(args, cwd=app, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
     assert value.decode('utf8').strip() == expected
 print('private child OK')
@@ -281,7 +281,7 @@ def exercise(new, old, home):
     require(re.fullmatch(r"r[0-9a-f]{12}", active), "Invalid runtime identifier")
     runtime = app / "v" / active
     require(all(digest(app/name) == digest(runtime/"launcher.exe") for name in PRODUCTS), "Launcher mismatch")
-    require(run(cad, "--version") == "cad-skill 2.18.1", "Unexpected upgrade version")
+    require(run(cad, "--version") == "cad-skill 2.18.2", "Unexpected upgrade version")
     check_info(run(cad, "--bundle-info"), home, app, shadow, runtime, guide)
     check_info(run(cad, "--doctor"), home, app, shadow, runtime, guide)
     marker=app/"active.txt"
@@ -303,7 +303,7 @@ def exercise(new, old, home):
     require(run(app/"python-cad.exe", "-c", CHILD, app, runtime, shadow) == "private child OK",
             "Private subprocess check failed")
     shell = run(app/"CAD Shell.exe", "--check")
-    require(all(v in shell for v in ("cad-skill 2.18.1", "Python 3.12.10", "--generated")), "CAD Shell check failed")
+    require(all(v in shell for v in ("cad-skill 2.18.2", "Python 3.12.10", "--generated")), "CAD Shell check failed")
     print("PASS private Python, CAD Shell, eight PATH lookups, four user MCP files and shortcut bindings", flush=True)
 
     records = history()

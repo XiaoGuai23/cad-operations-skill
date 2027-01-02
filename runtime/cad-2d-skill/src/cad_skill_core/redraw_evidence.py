@@ -32,7 +32,9 @@ def _pages(location: str) -> list[int]:
     return sorted(result)
 
 
-def _verify_content(source: Path, data: bytes, pages: list[int]) -> None:
+def _verify_content(source: Path, data: bytes, pages: list[int]) -> dict[int, int]:
+    from .source_detail import page_detail
+    counts = {}
     suffix = source.suffix.lower()
     if suffix in (".pdf", ".pptx"):
         # Check the actual visible diagram, including embedded scans. A valid
@@ -47,10 +49,12 @@ def _verify_content(source: Path, data: bytes, pages: list[int]) -> None:
             extract(BytesIO(data), number, sheet)
             if not len(sheet.space):
                 raise ValueError(f"第 {number} 页未识别出可核实的图形")
+            counts[number] = page_detail(sheet.space)
     elif suffix != ".dxf":
         from PIL import Image
         with Image.open(BytesIO(data)) as image:
             image.verify()
+    return counts
 
 
 def _snapshot(path: Path) -> bytes:
@@ -134,8 +138,11 @@ def check_reconstruction(folder: Path, spec, drawing=None, *, snapshot=_snapshot
         if result.bindings["redraw_source"]["sha256"] != ref.sha256:
             raise ValueError("原件 SHA-256 与清单不符")
         pages = _pages(ref.location) if source.suffix.lower() in (".pdf", ".pptx") else []
-        _verify_content(source, data, pages)
+        counts = _verify_content(source, data, pages)
         result.scope = checklist_scope(ref, pages)
+
+        from .source_detail import review_detail
+        result.errors.extend(review_detail(counts, ref, spec, drawing))
 
         def original_dxf(path):
             from .dxf_safety import inspect_dxf_bytes, read_dxf_readonly_cached

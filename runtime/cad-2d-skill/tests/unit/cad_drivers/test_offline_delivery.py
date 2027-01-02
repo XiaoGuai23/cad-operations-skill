@@ -284,6 +284,71 @@ def test_a_complete_receipt_cannot_mix_dwg_and_checks_or_hide_its_approval(offli
     assert "workflow:unverified_acceptance_receipt" in state["mismatches"]
 
 
+def test_saved_verification_copy_is_bound_to_requested_drawing_style(offline_sheet, monkeypatch):
+    source, _, calls = offline_sheet
+    result = vector_pdf_delivery.run_opensource_vector_delivery_verification(
+        source, source.parent / "verified", presentation="彩平图",
+    )
+    assert result["artifact_role"] == "verification_copy" and not result["delivery_allowed"]
+    receipt = Path(result["evidence_path"])
+    assert verify_delivery_evidence_freshness(receipt, allowed_roots=[source.parent])["status"] == "passed"
+    original = receipt.read_bytes()
+    attempts = list(calls)
+    for request in (None, "汇报展板", "彩平图"):
+        report = unified_acceptance.run_unified_acceptance(
+            source, tier="delivery", run_native_delivery=False, delivery_evidence_path=receipt,
+            presentation=request,
+        )
+        formal = report["checks_by_id"]["formal_dwg_pdf_delivery"]
+        if request == "彩平图":
+            assert report["delivery_allowed"] and formal["status"] == "passed"
+            assert unified_acceptance.verify_acceptance_report_freshness(report, expected_target_dxf=source)["fresh"]
+            # The report remains byte-for-byte intact. A proof the active policy
+            # no longer recognises must also block a replay of this approval.
+            with monkeypatch.context() as patch:
+                patch.setattr(unified_acceptance, "_delivery_style_problem", lambda *args: "engineering_style")
+                state = unified_acceptance.verify_acceptance_report_freshness(report, expected_target_dxf=source)
+                assert not state["fresh"] and "delivery_evidence:engineering_style" in state["mismatches"]
+        else:
+            assert not report["delivery_allowed"] and formal["status"] == "failed"
+            assert "engineering_style:request_mismatch" in formal["evidence"]["freshness"]["mismatches"]
+    assert receipt.read_bytes() == original and calls == attempts
+
+
+def test_incomplete_saved_style_is_diagnostic_until_rechecked(offline_sheet, monkeypatch):
+    from cad_skill_core.inspection import engineering_style
+
+    source, _, calls = offline_sheet
+    inspect = engineering_style.inspect_engineering_style
+
+    def legacy_inspection(*args, **kwargs):
+        actual = inspect(*args, **kwargs)
+        return {"status": actual["status"], "issues": actual["issues"]}
+
+    # Simulate an older exporter. Keep the local receipt and all file checks intact.
+    with monkeypatch.context() as patch:
+        patch.setattr(engineering_style, "inspect_engineering_style", legacy_inspection)
+        result = vector_pdf_delivery.run_opensource_vector_delivery_verification(
+            source, source.parent / f"{source.stem}_delivery",
+        )
+    receipt = Path(result["evidence_path"])
+    assert verify_delivery_evidence_freshness(receipt, allowed_roots=[source.parent])["status"] == "passed"
+    original = receipt.read_bytes()
+    attempts = list(calls)
+    report = unified_acceptance.run_unified_acceptance(
+        source, tier="delivery", run_native_delivery=False, delivery_evidence_path=receipt,
+    )
+    formal = report["checks_by_id"]["formal_dwg_pdf_delivery"]
+    assert not report["delivery_allowed"] and report["status"] == formal["status"] == "pending_confirmation"
+    assert "engineering_style" in formal["missing_evidence"] and "制图" in formal["summary_zh"]
+    assert receipt.read_bytes() == original and calls == attempts
+    renewed = unified_acceptance.run_unified_acceptance(
+        source, tier="delivery", supersede_stale_acceptance=True, delivery_output_dir=source.parent / "renewed",
+    )
+    assert renewed["delivery_allowed"] and calls == [*attempts, "write", "read"]
+    assert receipt.read_bytes() == original
+
+
 def test_replacing_drawing_does_not_authorize_edits_to_previous_receipt(offline_sheet):
     source, rules, calls = offline_sheet
     folder = source.parent / "approved"

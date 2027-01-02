@@ -169,6 +169,7 @@ def _has_planar_default_extrusion(d_dict: dict[str, Any]) -> bool:
 
 _NARROW_ASCII_TRANS = str.maketrans("", "", "iIl1.,:;|!' ")
 _WIDE_ASCII_TRANS = str.maketrans("", "", "MW@#%&")
+_TEXT_OBLIQUE_LIMIT = 85.0
 
 
 def _estimate_text_run_width(raw_str: str, height: float, width_factor: float = 1.0) -> float:
@@ -283,7 +284,7 @@ def _analytic_entity_extents_2d(ent: Any) -> tuple[float, float, float, float] |
         valign = int(d_dict["valign"]) if "valign" in d_dict and d_dict["valign"] else 0
         gen_flag = int(d_dict["text_generation_flag"]) if "text_generation_flag" in d_dict and d_dict["text_generation_flag"] else 0
         oblique_deg = float(d_dict["oblique"]) if "oblique" in d_dict and d_dict["oblique"] else 0.0
-        if abs(oblique_deg) >= 85.0:
+        if abs(oblique_deg) >= _TEXT_OBLIQUE_LIMIT:
             return None
         w_est = _estimate_text_run_width(raw_t, h, w_fac)
 
@@ -1009,9 +1010,31 @@ def _planar_snapshot(entities: list[Any]) -> list[Any] | None:
         fields.pop("_entity", None)  # do not retain the document through its entities
         if "extrusion" in fields and not _has_planar_default_extrusion(fields):
             return None
+        # Outside the analytic TEXT path, ezdxf computes extents from the
+        # current style and installed font. Neither is part of this snapshot.
+        if kind == "TEXT" and (
+            "insert" not in fields or abs(float(fields.get("oblique") or 0.0)) >= _TEXT_OBLIQUE_LIMIT
+        ):
+            return None
         vertices = entity.lwpoints.values.tobytes() if kind == "LWPOLYLINE" else None
         state.append((kind, fields, vertices))
     return state
+
+
+def _matches_planar_snapshot(entities: list[Any], state: list[Any]) -> bool:
+    """Compare all current fields in order without retaining a second whole sheet."""
+    if len(entities) != len(state):
+        return False
+    for entity, (kind, fields, vertices) in zip(entities, state):
+        if entity.DXFTYPE != kind:
+            return False
+        current = entity.dxf.__dict__.copy()
+        current.pop("_entity", None)
+        if current != fields or ("extrusion" in current and not _has_planar_default_extrusion(current)):
+            return False
+        if kind == "LWPOLYLINE" and entity.lwpoints.values.tobytes() != vertices:
+            return False
+    return True
 
 
 def audit_legacy_dxf(
@@ -1097,14 +1120,13 @@ def audit_legacy_dxf(
     state = None
     if not has_gears and dxf_doc is not None and can_fast_struct and not structural_err_cnt and len(entities) >= 2000:
         params = (insunits, gap_tolerance_mm, dim_rel_tol, dim_abs_tol)
+        with _PLANAR_LOCK:
+            previous = _PLANAR_AUDITS.get(doc)
+        if previous is not None and previous[0] == params and _matches_planar_snapshot(entities, previous[1]):
+            cached = previous[2]
+            return replace(cached, dxf_path=resolved_str, sha256=digest,
+                           summary=dict(cached.summary), drawing_structure=drawing_structure)
         state = _planar_snapshot(entities)
-        if state is not None:
-            with _PLANAR_LOCK:
-                previous = _PLANAR_AUDITS.get(doc)
-            if previous is not None and previous[0] == params and previous[1] == state:
-                cached = previous[2]
-                return replace(cached, dxf_path=resolved_str, sha256=digest,
-                               summary=dict(cached.summary), drawing_structure=drawing_structure)
     bbox_cache = bbox.Cache()
     gap_tol_doc = _mm_to_doc_units(gap_tolerance_mm, insunits)
     degen_tol_doc = _mm_to_doc_units(1e-4, insunits)

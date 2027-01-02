@@ -76,7 +76,10 @@ def test_generation_fixes_layers_and_linetypes_but_leaves_source_and_project_lay
         assert clean.linetypes.get(ltype).simplified_line_pattern()
     for e in clean.modelspace():
         if e.dxf.layer == "project":
-            assert e.dxf.color == 4
+            # --generated is explicitly a template-free NEW drawing. Keep
+            # the custom layer's ACI, make its new line follow that layer.
+            assert e.dxf.color == 256 and e.rgb is None
+            assert ezdxf.readfile(src).modelspace().query('LINE[layer=="project"]').first.dxf.color == 4
         else:
             assert not cad_cn.locked(e)
             assert e.dxf.linetype.upper() == "BYLAYER"

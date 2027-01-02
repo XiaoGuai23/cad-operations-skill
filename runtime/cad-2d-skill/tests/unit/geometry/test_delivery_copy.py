@@ -80,7 +80,10 @@ def test_changed_source_does_not_publish(monkeypatch, tmp_path):
 
 def test_failed_readback_never_creates_output(monkeypatch, tmp_path):
     source = tmp_path / "file.dxf"
-    ezdxf.new("R2018").saveas(source)
+    # Empty input is now rejected before a copy can reach readback.
+    doc = ezdxf.new("R2018")
+    doc.modelspace().add_circle((0, 0), 10)
+    doc.saveas(source)
     initial = source.read_bytes()
 
     def mismatch(before: Path, after: Path) -> None:

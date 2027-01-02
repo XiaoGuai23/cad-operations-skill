@@ -25,8 +25,138 @@ def private_tools(tmp_path, monkeypatch):
     return folder
 
 
+def test_active_large_dependency_is_rehashed_across_equal_size_changes(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+
+    dll = tmp_path / "library.dll"
+    dll.write_bytes(b"a" * (9 << 20))
+    before = dll.stat()
+    expected = hashlib.sha256(dll.read_bytes()).hexdigest()
+    marker = (before.st_atime_ns, before.st_mtime_ns)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(pins._verified_member, dll, expected).result()
+        with dll.open("r+b") as stream:
+            stream.seek(-1, 2)
+            stream.write(b"b")
+        os.utime(dll, ns=marker)
+        assert not pool.submit(pins._verified_member, dll, expected).result()
+
+
+def test_delivery_routes_use_single_private_inventory_without_trusting_foreign_paths(private_tools, monkeypatch):
+    from cad_skill_core.cad_drivers.vector_pdf_delivery import _delivery_cli_pair
+
+    report = _probe()
+    expected = private_tools / "dxf2dwg.exe", private_tools / "dwg2dxf.exe"
+    seen = []
+
+    def find(name):
+        seen.append(name)
+        return private_tools / (name + ".exe")
+
+    monkeypatch.setattr(native_ops, "_find_libredwg_cli", find)
+    assert _delivery_cli_pair(report) == expected
+    assert not seen
+    report["dxf2dwg_path"] = str(private_tools.parent / "dxf2dwg.exe")
+    assert _delivery_cli_pair(report) == expected
+    assert seen == ["dxf2dwg", "dwg2dxf"]
+    report["bundled"] = False
+    assert _delivery_cli_pair(report) == expected
+    assert len(seen) == 4
+
+
 def _probe():
     return native_ops.probe_dwg_converter_status(libredwg_only=True)
+
+
+@pytest.mark.parametrize("name", ["dwg2dxf.exe", "dxf2dwg.exe"])
+def test_packaged_conversion_rejects_an_identical_executable_outside_bundle(
+        private_tools, tmp_path, monkeypatch, name):
+    # The standalone doubles have a separate fixture. Actual package entry
+    # points must still reject even matching binary bytes in another folder.
+    import shutil
+
+    other = tmp_path / "outside"
+    shutil.copytree(private_tools, other)
+    tool = other / name
+    assert pins.verified_cli(private_tools / name)
+    assert not pins.verified_cli(tool)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("An executable outside the bundle was launched")
+
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    with pytest.raises(ValueError, match="路径不匹配"):
+        if name == "dwg2dxf.exe":
+            libredwg.read_dwg(tool, tmp_path / "model.dwg", tmp_path / "model.dxf",
+                              env={}, timeout=2, ready=forbidden)
+        else:
+            libredwg._encode_private(tool, tmp_path / "model.dxf", tmp_path / "model.dwg",
+                                     env={}, timeout=2, nonplot=(), ready=forbidden)
+
+
+def test_verified_library_image_is_task_local_and_never_replaces_checks(private_tools, monkeypatch):
+    import os
+    from cad_skill_core._file_image import FileImage
+
+    library = private_tools / "libredwg-0.dll"
+    raw = b"original" * (1 << 20)
+    library.write_bytes(raw)
+    meta = library.stat()
+    monkeypatch.setitem(pins._BUNDLE, library.name, hashlib.sha256(raw).hexdigest())
+    images = pins.LibraryChecks()
+    with images.preparing():
+        assert pins._image.get() is None
+    with images.bind():
+        assert isinstance(pins._image.get(), FileImage)
+        assert _probe()["active_driver"] == "libredwg"
+        writer = private_tools / "dxf2dwg.exe"
+        assert pins.verified_cli(writer)
+        with library.open("r+b") as file:
+            file.seek(-1, 2)
+            file.write(b"x")
+        os.utime(library, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+        assert not pins.verified_cli(writer)
+        assert _probe()["available_engines"] == ["acadsharp"]
+        with monkeypatch.context() as m:
+            m.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("damaged converter executed"))
+            with pytest.raises(ValueError, match="校验失败"):
+                libredwg.read_dwg(private_tools / "dwg2dxf.exe", private_tools / "input.dwg",
+                                  private_tools / "output.dxf", env={}, timeout=2,
+                                  ready=lambda: pytest.fail("announced start before validation"))
+        library.write_bytes(raw)
+        assert pins.verified_cli(writer)
+        (private_tools / "unexpected.dll").write_bytes(b"x")
+        assert not pins.verified_cli(writer)
+    assert pins._image.get() is None
+    images.clear()
+    with images.bind():
+        assert pins._image.get() is None
+
+
+def test_conversion_signal_is_after_launch_and_failures_are_not_swallowed(tmp_path):
+    import os
+    import sys
+
+    command = [sys.executable, "-I", "-B", "-c"]
+    events = []
+    options = dict(cwd=str(tmp_path), env=os.environ.copy(), timeout=10, ready=lambda: events.append(1))
+    libredwg._run_checked(command+["pass"], **options)
+    with pytest.raises(subprocess.CalledProcessError) as failed:
+        libredwg._run_checked(command+["import sys;print('bad input',file=sys.stderr);sys.exit(9)"], **options)
+    assert b"bad input" in failed.value.stderr and failed.value.returncode == 9
+    with pytest.raises(subprocess.TimeoutExpired):
+        libredwg._run_checked(command+["import time;time.sleep(20)"], **{**options, "timeout": 0.2})
+    with pytest.raises(OSError):
+        libredwg._run_checked([str(tmp_path / "absent.exe")], **options)
+    assert events == [1, 1, 1]
+
+    def stop():
+        raise RuntimeError("abort")
+
+    with pytest.raises(RuntimeError, match="abort"):
+        libredwg._run_checked(command+["pass"], **{**options, "ready": stop})
 
 
 def test_one_dependency_read_per_probe_and_no_saved_status(private_tools, monkeypatch):
