@@ -69,9 +69,40 @@ def parse_dxf_bytes(payload: bytes, *, readback: bool = False) -> tuple[Any, Pla
     return (_full_parse(payload), None) if prepared is None else prepared
 
 
+class _PreparedReadback:
+    """A detached copy of a cached readback, consumed once by its exact slot."""
+
+    __slots__ = ("__entry", "__doc")
+
+    def __init__(self, entry: tuple[str, _Snapshot | PlainSnapshot]) -> None:
+        self.__entry = entry
+        self.__doc = entry[1].copy()
+
+    def take(self, current: tuple[str, _Snapshot | PlainSnapshot]) -> Any | None:
+        with _LOCK:
+            doc, self.__doc = self.__doc, None
+        return doc if self.__entry is current else None
+
+
+def prepare_readback() -> _PreparedReadback | None:
+    """Use idle converter time to detach a possible repeat readback.
+
+    No path, conversion result, audit or publication is authorized here.
+    The actual reopened file must still match the cached snapshot in private_copy.
+    """
+    with _LOCK:
+        entry = _drawings.get("readback")
+    if entry is not None:
+        try:
+            return _PreparedReadback(entry)
+        except _COPY_ERRORS:
+            pass
+    return None
+
+
 def private_copy(
     path: Path, digest: str, role: Role, read: Callable[[Path], Any],
-    check: Callable[[Path, str], None],
+    check: Callable[[Path, str], None], *, prepared: _PreparedReadback | None = None,
 ) -> Any:
     """Reopen the bytes at *path*, keeping source and converter output separate."""
     if not large_dxf(path):
@@ -81,7 +112,9 @@ def private_copy(
     if cached is not None and cached[0] == digest:
         check(path, digest)
         try:
-            doc = cached[1].copy()
+            doc = prepared.take(cached) if role == "readback" and type(prepared) is _PreparedReadback else None
+            if doc is None:
+                doc = cached[1].copy()
         except _COPY_ERRORS:
             pass
         else:

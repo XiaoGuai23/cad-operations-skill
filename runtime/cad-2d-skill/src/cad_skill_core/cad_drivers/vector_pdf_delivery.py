@@ -4391,6 +4391,50 @@ _LIBREDWG_ROUNDTRIP_CACHE: dict[tuple[str, ...], dict[str, Any]] = {}
 _LIBREDWG_CACHE_LOCK = threading.Lock()
 
 
+def _interior_mtext(
+    entity: Any, bounds: tuple[float, float, float, float], faces: dict[Any, Any],
+) -> bool:
+    """Prove an unrotated top-left MTEXT rectangle is inside existing bounds.
+
+    Match ezdxf 1.4.4 MTextPrimitive's font, wrapping and line metrics. This
+    only removes redundant *interior* paths. Keep all edges, unknown layouts
+    and other implementations on the normal ezdxf extents path.
+    """
+    if ezdxf.__version__ != "1.4.4":
+        return False
+    from ezdxf.disassemble import fonts, get_font_name, text_wrap
+
+    raw = entity.dxf.__dict__
+    if (entity.columns is not None or raw.get("attachment_point", 1) != 1
+            or raw.get("width", 0) or raw.get("defined_height", 0) or raw.get("rotation", 0)
+            or raw.get("flow_direction", 1) != 1 or raw.get("line_spacing_style", 1) != 1
+            or raw.get("line_spacing_factor", 1) != 1
+            or "rect_width" in raw or "rect_height" in raw
+            or tuple(raw.get("extrusion", (0, 0, 1))) != (0, 0, 1)
+            or tuple(raw.get("text_direction", (1, 0, 0))) != (1, 0, 0)):
+        return False
+    xmin, ymin, xmax, ymax = bounds
+    x, y, z = entity.dxf.insert
+    if z != 0 or not (xmin < x < xmax and ymin < y < ymax):
+        return False
+    name = get_font_name(entity)
+    cap = entity.dxf.char_height
+    key = (name, cap)
+    if key not in faces:
+        if len(faces) >= 64:
+            return False
+        faces[key] = fonts.make_font(name, cap, 1.0)
+    face = faces[key]
+    lines = text_wrap(entity.plain_text(split=False), 0, face.text_width)
+    if not lines:
+        return False
+    width = face.text_width(max(lines, key=len) or " ")
+    line = face.measurements.total_height
+    step = face.measurements.cap_height * entity.dxf.line_spacing_factor * 1.67
+    height = line * len(lines) + (step - line) * (len(lines) - 1)
+    return 0 < width and 0 < height and x + width < xmax and y - height > ymin
+
+
 def _check_delivery_file(path: Path, expected_sha: str) -> None:
     if not path.is_file() or sha256_file(path) != expected_sha:
         raise ValueError(f"File changed during delivery verification: {path.name}")
@@ -5002,6 +5046,20 @@ def _run_opensource_vector_delivery_verification_impl(
                     other_msp_ents.append(ent_m)
 
             ent_counts = dict(sorted(type_counter.items()))
+            if len(other_msp_ents) >= 64 and has_fast_box and all(
+                isfinite(v) for v in (min_x, min_y, max_x, max_y)
+            ):
+                faces: dict[Any, Any] = {}
+                bounds = min_x, min_y, max_x, max_y
+                try:
+                    other_msp_ents = [
+                        entity for entity in other_msp_ents
+                        if entity.dxftype() != "MTEXT" or not _interior_mtext(entity, bounds, faces)
+                    ]
+                except (AttributeError, ImportError, TypeError, ValueError, LookupError, ArithmeticError,
+                        RuntimeError, OSError):
+                    # Use the original, complete list on any unsupported layout or font.
+                    pass
             if other_msp_ents:
                 ext_o = _ez_bbox.extents(other_msp_ents)
                 if ext_o.has_data:
@@ -5333,7 +5391,13 @@ def _run_opensource_vector_delivery_verification_impl(
                     if ready is not None:
                         ready.wait()
                     pdf_info = _render_primary()
+                    prepared = None
                     if reading is not None:
+                        # A repeated primary plot can leave the writer busy.
+                        # Prepare only an isolated copy; the actual DWG and its
+                        # freshly reopened bytes are verified in the usual order.
+                        if pdf_info.get("render_reused") and not reading.is_set():
+                            prepared = _delivery_reuse.prepare_readback()
                         reading.wait()
                     _, src_audit_issues = _fast_summarize_for_roundtrip(src, src_doc, src_sha)
                     worker_out = fut_dwg.result()
@@ -5355,7 +5419,9 @@ def _run_opensource_vector_delivery_verification_impl(
                         try:
                             parsed_rb = _delivery_reuse.private_copy(
                                 raw_rb_done, rb_sha, "readback", _private_drawing, _check_delivery_file,
+                                prepared=prepared,
                             )
+                            prepared = None
                             final_rb_p = raw_rb_done
                         except (OSError, ezdxf.DXFError, UnicodeError):
                             if dimdec_evidence:

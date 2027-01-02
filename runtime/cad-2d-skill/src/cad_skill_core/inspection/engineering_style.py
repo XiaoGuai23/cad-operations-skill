@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter
 import math
 import re
+from typing import NamedTuple
 
 from ezdxf.lldxf import const
 
@@ -119,6 +120,29 @@ def _detailed_outline(entity):
     return False
 
 
+def _lw_width(entity, attrs):
+    """Match LWPolyline.has_width, including an explicit zero constant."""
+    if "const_width" in attrs:
+        return attrs["const_width"] != 0
+    points = entity.lwpoints.values
+    if len(points) > 128:
+        return entity.has_width
+    # Iterating numpy points one scalar at a time is expensive on a sheet
+    # with many small paths. Keep the conversion local to this inspection.
+    for _, _, start, end, _ in points.tolist():
+        if start or end:
+            return True
+    return False
+
+
+class _PlanarEnvelope(NamedTuple):
+    entity: object
+    left: float
+    bottom: float
+    right: float
+    top: float
+
+
 def _sheet_bounds(entities):
     from ezdxf import bbox
     from ezdxf.math import BoundingBox
@@ -130,40 +154,69 @@ def _sheet_bounds(entities):
     # the full sagitta and stroke width. Fall back for OCS and transforms.
     corners = []
     curves = []
-    for e, matrix in entities:
+    # Direct strokes need no per-entity transform record. Nested block
+    # geometry still carries its placement through the complete bounds pass.
+    for item in entities:
+        if isinstance(item, tuple):
+            e, matrix = item
+        else:
+            e, matrix = item, None
         d = e.dxf
-        if matrix is None and e.dxftype() == "LINE":
+        kind = e.dxftype()
+        if matrix is None and kind == "LINE":
             corners.extend((d.start, d.end))
-        elif matrix is None and e.dxftype() == "LWPOLYLINE" and not d.hasattr("extrusion"):
+        elif matrix is None and kind == "LWPOLYLINE" and not d.hasattr("extrusion"):
             if not len(e):
                 continue
             # Read vertices only once. The DXF constant width, if present,
             # takes precedence over both per-vertex widths.
-            points = getattr(getattr(e, "lwpoints", None), "values", None)
-            xs, ys, starts, ends, bulges = zip(*(points.tolist() if points is not None else e))
-            wide = d.const_width != 0 if d.hasattr("const_width") else any(starts) or any(ends)
-            if not wide and not any(bulges):
-                corners.extend(zip(xs, ys))
+            points = e.lwpoints.values.tolist()
+            constant = d.__dict__.get("const_width")
+            width = bulge = 0.0
+            x0 = x1 = points[0][0]
+            y0 = y1 = points[0][1]
+            for x, y, start, end, arc in points:
+                if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(start)
+                        and math.isfinite(end) and math.isfinite(arc)):
+                    raise ValueError("non-finite polyline vertex")
+                if x < x0:
+                    x0 = x
+                if x > x1:
+                    x1 = x
+                if y < y0:
+                    y0 = y
+                if y > y1:
+                    y1 = y
+                if start or end:
+                    width = max(width, abs(start), abs(end))
+                if arc:
+                    bulge = max(bulge, abs(arc))
+            if not bulge and not (width if constant is None else constant):
+                corners.extend(((x0, y0), (x1, y1)))
                 continue
-            x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
-            pad = (math.hypot(x1-x0, y1-y0) * max(map(abs, bulges)) +
-                   max(abs(d.const_width), *map(abs, starts), *map(abs, ends))) / 2
-            curves.append((e, matrix, (x0-pad, y0-pad, x1+pad, y1+pad)))
+            pad = (math.hypot(x1-x0, y1-y0) * bulge + max(abs(constant or 0.0), width)) / 2
+            curves.append(_PlanarEnvelope(e, x0-pad, y0-pad, x1+pad, y1+pad))
         else:
-            curves.append((e, matrix, None))
+            curves.append(e if matrix is None else (e, matrix))
     if corners:
         box.extend(corners)
-    for e, matrix, poly_bounds in curves:
+    for item in curves:
+        if isinstance(item, _PlanarEnvelope):
+            if box.has_data:
+                lo, hi = box.extmin, box.extmax
+                if lo.x <= item.left and item.right <= hi.x and lo.y <= item.bottom and item.top <= hi.y:
+                    continue
+            e, matrix = item.entity, None
+        elif isinstance(item, tuple):
+            e, matrix = item
+        else:
+            e, matrix = item, None
         if matrix is None and not e.dxf.hasattr("extrusion") and box.has_data:
             lo, hi = box.extmin, box.extmax
             if e.dxftype() in {"ARC", "CIRCLE"}:
                 center, r = e.dxf.center, abs(e.dxf.radius)
                 if (lo.x <= center.x - r and center.x + r <= hi.x
                         and lo.y <= center.y - r and center.y + r <= hi.y):
-                    continue
-            elif poly_bounds is not None:
-                x0, y0, x1, y1 = poly_bounds
-                if lo.x <= x0 and x1 <= hi.x and lo.y <= y0 and y1 <= hi.y:
                     continue
         bounds = bbox.extents([e], fast=True, cache=cache)
         if bounds.has_data:
@@ -300,12 +353,13 @@ def inspect_engineering_style(doc, *, presentation=None, generated=False):
                 # Direct, visible ByLayer strokes on ordinary layers cannot
                 # carry titles, fills or nested references. Keep every outline
                 # for the same coverage and sheet/block tests below.
+                lw_wide = kind == "LWPOLYLINE" and _lw_width(e, attrs)
                 if (kind in {"LINE", "ARC", "CIRCLE", "LWPOLYLINE"} and not trail and not display
                         and not (off or in_border or is_locked or site_keys or layer_rgb)
                         and "true_color" not in attrs and "color_name" not in attrs
                         and follows_layer(attrs.get("color", 256))
-                        and (kind != "LWPOLYLINE" or not e.has_width)):
-                    outlines.append((e, matrix))
+                        and not lw_wide):
+                    outlines.append(e if matrix is None else (e, matrix))
                     totals["direct_geometry"] += 1
                     continue
                 if not off and not in_border and not display and layer_key in site_keys:
@@ -329,7 +383,7 @@ def inspect_engineering_style(doc, *, presentation=None, generated=False):
                                  root=root, hidden=off, locked=is_locked, display=True)
                 # Inspect references and filled masks in a native dimension's
                 # display block. Its arrows and strokes are not independent parts.
-                wide = (kind == "LWPOLYLINE" or kind == "POLYLINE" and e.is_2d_polyline) and e.has_width
+                wide = lw_wide or (kind == "POLYLINE" and e.is_2d_polyline and e.has_width)
                 if display and kind not in _FILLS and kind != "INSERT" and not wide:
                     continue
                 object_rgb = "true_color" in attrs or "color_name" in attrs
@@ -441,7 +495,12 @@ def inspect_engineering_style(doc, *, presentation=None, generated=False):
                             # geometry, text and dimensions on separate layers.
                             site_mixes[name] = e
 
-        walk(layout)
+        try:
+            walk(layout)
+        finally:
+            # The local recursive walker closes over the sheet lists and
+            # drawing. Release them on return, including malformed inputs.
+            del walk
         if group_items:
             largest = max(group_items, key=lambda key: groups[key]["geometry"])
             content = groups[largest]

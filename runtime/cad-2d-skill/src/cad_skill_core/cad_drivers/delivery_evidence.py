@@ -560,6 +560,29 @@ def _strip_stroke_state_ops_for_numpy(cleaned: bytes, extra_ops: Counter[bytes] 
     return b"".join(out_chunks)
 
 
+def _repeat_axes(tokens: list[bytes]) -> tuple[Any, Any] | None:
+    """Keep ordered samples and reduce only redundant numeric conversions for bounds.
+
+    The tail contributes to min/max and finiteness, never to sample order.
+    A byte-exact duplicate contributes the same value. Mixed signs of zero
+    can affect a NumPy reduction, so retain the original order in that case.
+    """
+    if not 8192 <= len(tokens) <= 512 * 1024 or len(tokens) % 2 or len(set(tokens[2048:4096])) > 1024:
+        return None
+    import numpy as np
+
+    axes = []
+    for start in (0, 1):
+        unique = dict.fromkeys(tokens[start + 2048::2])
+        if len(unique) > len(tokens) // 4:
+            return None
+        axis = np.asarray(tokens[start:2048:2] + list(unique), dtype=np.float64)
+        if (np.signbit(axis) & (axis == 0)).any():
+            return None
+        axes.append(axis)
+    return axes[0], axes[1]
+
+
 def _fast_scan_pure_vector_stream(
     raw_data: bytes,
     *,
@@ -609,14 +632,24 @@ def _fast_scan_pure_vector_stream(
                         op_cnt_np = operators + extra_state_ops
                         vec_ops_np = sum(v for k, v in op_cnt_np.items() if k in _VECTOR_PATH_OPS)
                         num_only = stripped_st.translate(_ALPHA_TO_SPACE_TRANS)
+                        repeat = None
                         if len(num_only) <= 8 * 1024 * 1024:
-                            arr_xy = _np_vec.asarray(num_only.split(), dtype=_np_vec.float64)
+                            numbers = num_only.split()
+                            repeat = _repeat_axes(numbers)
+                            if repeat is None:
+                                arr_xy = _np_vec.asarray(numbers, dtype=_np_vec.float64)
+                            del numbers
                         else:
                             # Avoid a large transient list of coordinate tokens.
                             arr_xy = _np_vec.fromstring(num_only.decode("ascii"), dtype=_np_vec.float64, sep=" ")
-                        if arr_xy.size >= 2 and arr_xy.size % 2 == 0 and bool(_np_vec.isfinite(arr_xy).all()):
+                        if repeat is not None:
+                            xs_np, ys_np = repeat
+                            finite = _np_vec.isfinite(xs_np).all() and _np_vec.isfinite(ys_np).all()
+                        else:
                             xs_np = arr_xy[0::2]
                             ys_np = arr_xy[1::2]
+                            finite = arr_xy.size >= 2 and arr_xy.size % 2 == 0 and _np_vec.isfinite(arr_xy).all()
+                        if finite:
                             bb_np = [
                                 round(float(xs_np.min()), 2),
                                 round(float(ys_np.min()), 2),
@@ -1303,6 +1336,10 @@ def _fast_scan_text_stream_runs(
     cur_ts = 0.0
     cur_tr = 0
     cur_cmap: tuple[int, dict[int, str]] | None = None
+    # Short labels repeat within a sheet. Reuse glyph decoding only, never their
+    # positions or text state. Token syntax distinguishes hex and literal strings.
+    strings: dict[bytes, tuple[str, int, bool]] = {}
+    strings_cmap = None
     gs_stack: list[
         tuple[
             tuple[float, float, float, float, float, float],
@@ -1392,35 +1429,37 @@ def _fast_scan_text_stream_runs(
             in_tj_arr = False
             last_str = ("".join(arr_texts), arr_glyphs, arr_all_cmap)
             continue
-        if ch == 40:  # '('
-            inner_p = tok[1:-1] if (len(tok) >= 2 and tok[-1] == 41) else tok[1:]
-            raw_p = _unescape_pdf_paren_raw(inner_p)
-            s_dec, g_len, ok_cm = _decode_bytes_with_cmap(raw_p, cur_cmap, is_hex=False)
-            if in_tj_arr:
-                arr_texts.append(s_dec)
-                arr_glyphs += g_len
-                arr_all_cmap = arr_all_cmap and ok_cm
-            else:
-                last_str = (s_dec, g_len, ok_cm)
-            continue
-        if ch == 60:  # '<'
+        if ch in (40, 60):  # '(' or '<'
             if tok.startswith(b"<<"):
                 continue
-            inner_h = tok[1:-1] if (len(tok) >= 2 and tok[-1] == 62) else b""
-            hx = b"".join(inner_h.split()) if (b" " in inner_h or b"\n" in inner_h or b"\t" in inner_h or b"\r" in inner_h) else inner_h
-            if len(hx) % 2 == 1:
-                hx = hx + b"0"
-            try:
-                raw_h = bytes.fromhex(hx.decode("ascii")) if hx else b""
-            except Exception:
-                raw_h = b""
-            s_dec, g_len, ok_cm = _decode_bytes_with_cmap(raw_h, cur_cmap, is_hex=True)
+            if cur_cmap is not strings_cmap:
+                strings.clear()
+                strings_cmap = cur_cmap
+            decoded = strings.get(tok) if len(tok) <= 256 else None
+            if decoded is None:
+                if ch == 40:
+                    inner_p = tok[1:-1] if (len(tok) >= 2 and tok[-1] == 41) else tok[1:]
+                    raw = _unescape_pdf_paren_raw(inner_p)
+                else:
+                    inner_h = tok[1:-1] if (len(tok) >= 2 and tok[-1] == 62) else b""
+                    has_spaces = b" " in inner_h or b"\n" in inner_h or b"\t" in inner_h or b"\r" in inner_h
+                    hx = b"".join(inner_h.split()) if has_spaces else inner_h
+                    if len(hx) % 2 == 1:
+                        hx = hx + b"0"
+                    try:
+                        raw = bytes.fromhex(hx.decode("ascii")) if hx else b""
+                    except Exception:
+                        raw = b""
+                decoded = _decode_bytes_with_cmap(raw, cur_cmap, is_hex=ch == 60)
+                if len(tok) <= 256 and len(strings) < 512:
+                    strings[tok] = decoded
             if in_tj_arr:
+                s_dec, g_len, ok_cm = decoded
                 arr_texts.append(s_dec)
                 arr_glyphs += g_len
                 arr_all_cmap = arr_all_cmap and ok_cm
             else:
-                last_str = (s_dec, g_len, ok_cm)
+                last_str = decoded
             continue
         if ch in (41, 62):
             continue

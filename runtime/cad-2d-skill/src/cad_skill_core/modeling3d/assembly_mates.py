@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from functools import lru_cache
 import heapq
 import json
-from math import cos, hypot, isclose, pi, sin
+from math import cos, hypot, isclose, isfinite, pi, sin
 from pathlib import Path
 import re
 from typing import Any, Literal
@@ -4922,6 +4922,61 @@ def _compute_3d_signed_solid_clearance_mm(
     return sampled
 
 
+def _nominal_gap_exceeds(a: Sequence[float], b: Sequence[float], best: float) -> bool:
+    """A single strictly separated axis bounds the unsigned nominal distance from below."""
+    if not isfinite(best) or not all(map(isfinite, a)) or not all(map(isfinite, b)):
+        return False
+    # Touching or overlapping boxes always need the signed mesh test. Keep a
+    # scale-aware allowance for floating-point boundaries and translated parts.
+    margin = 1e-12 * max(1.0, *map(abs, a), *map(abs, b))
+    limit = max(0.0, best) + margin
+    return any(a[i] - b[i + 3] > limit or b[i] - a[i + 3] > limit for i in range(3))
+
+
+_LHS_SIZE = 64
+_LHS_TABLE_PATH = Path(__file__).with_name("tolerance_lhs.json")
+_LHS_SHA256 = "0f36dcbe15a5d600376103efefa0454e6305335aa4221a15c9ffdd777cd6111a"
+
+
+def _seeded_lhs_columns(count: int) -> np.ndarray:
+    """Reference Latin hypercube sequence, independent of the assembly geometry."""
+    rng = np.random.Generator(np.random.PCG64(20260901))
+    columns = np.empty((count, _LHS_SIZE), dtype=np.float64)
+    for dst in columns:
+        perm = rng.permutation(_LHS_SIZE)
+        u = (perm + rng.uniform(0.0, 1.0, size=_LHS_SIZE)) / _LHS_SIZE
+        # Push outer strata to vertex extremes and retain boundary hyperplanes.
+        dst[:] = np.where(u < 0.45, -1.0, np.where(u > 0.55, 1.0, (u - 0.5) * 20.0))
+    return columns
+
+
+@lru_cache(maxsize=1)
+def _reference_lhs_columns() -> np.ndarray | None:
+    """Load only the immutable numerical rule, never poses or clearance results.
+
+    Each axis uses the next permutation and jitter from the same seeded stream,
+    so an assembly with fewer axes uses a prefix of exactly the same columns.
+    Verify little-endian float bytes to allow different checkout line endings.
+    Regenerate with scripts/generate_tolerance_samples.py.
+    """
+    import hashlib
+
+    try:
+        with _LHS_TABLE_PATH.open("rb") as stream:
+            payload = stream.read(65537)
+        if len(payload) > 65536:
+            return None
+        grid = np.asarray(json.loads(payload), dtype="<f8")
+        if grid.shape != (_LHS_SIZE, _LHS_SIZE):
+            return None
+        raw = grid.tobytes()
+        if hashlib.sha256(raw).hexdigest() != _LHS_SHA256:
+            return None
+        return np.frombuffer(raw, dtype="<f8").reshape(grid.shape)
+    except (OSError, TypeError, ValueError, OverflowError, RecursionError):
+        return None
+
+
 def _generate_worst_case_corners(k: int) -> tuple[np.ndarray, str]:
     """Return `(corners (M, k) in [-1, 1], strategy_name)`: exact `2^k` for `k <= 8`, extreme + deterministic LHS for `k > 8`."""
     if k <= 0:
@@ -4933,29 +4988,22 @@ def _generate_worst_case_corners(k: int) -> tuple[np.ndarray, str]:
         return corners, "exact_2_pow_k"
 
     # k > 8: all-(-1), all-(+1), 2*k single-axis extremes, 2*k complement extremes, + 64 deterministic seeded LHS corners
-    rows: list[np.ndarray] = [
-        -np.ones(k, dtype=np.float64),
-        np.ones(k, dtype=np.float64),
-    ]
-    for idx in range(k):
-        e_pos = np.zeros(k, dtype=np.float64)
-        e_pos[idx] = 1.0
-        rows.append(e_pos)
-        rows.append(-e_pos)
-        c_pos = np.ones(k, dtype=np.float64)
-        c_pos[idx] = -1.0
-        rows.append(c_pos)
-        rows.append(-c_pos)
+    n_lhs = _LHS_SIZE
+    corners = np.empty((2 + 4 * k + n_lhs, k), dtype=np.float64)
+    corners[0], corners[1] = -1.0, 1.0
+    axes = corners[2:-n_lhs]
+    axes[0::4] = 0.0
+    np.fill_diagonal(axes[0::4], 1.0)
+    np.negative(axes[0::4], out=axes[1::4])
+    axes[2::4] = 1.0
+    np.fill_diagonal(axes[2::4], -1.0)
+    np.negative(axes[2::4], out=axes[3::4])
 
-    n_lhs = 64
-    rng = np.random.Generator(np.random.PCG64(20260901))
-    lhs = np.empty((n_lhs, k), dtype=np.float64)
-    for col in range(k):
-        perm = rng.permutation(n_lhs)
-        u_strat = (perm + rng.uniform(0.0, 1.0, size=n_lhs)) / n_lhs
-        # Push stratified LHS samples onto vertex extremes {-1, +1} & boundary hyperplanes for conservative worst-case coverage
-        lhs[:, col] = np.where(u_strat < 0.45, -1.0, np.where(u_strat > 0.55, 1.0, (u_strat - 0.5) * 20.0))
-    return np.vstack([*rows, lhs]), "extreme_axes_plus_deterministic_lhs"
+    columns = _reference_lhs_columns() if k <= _LHS_SIZE else None
+    if columns is None:
+        columns = _seeded_lhs_columns(k)
+    corners[-n_lhs:] = columns[:k].T
+    return corners, "extreme_axes_plus_deterministic_lhs"
 
 
 _V2_TRIGGER_LINK_KEYS: frozenset[str] = frozenset(
@@ -5920,9 +5968,23 @@ def certify_assembly_mates_with_tolerances(
             nom_bbox_corners[pn] = np.zeros((0, 3), dtype=np.float64)
             nom_sample_pts[pn] = np.zeros((0, 3), dtype=np.float64)
 
+    # Only non-mated distances compete with the nominal fit minimum. Direct
+    # pairs always require their exact nominal clearance for the bias below.
+    nom_min_clr = min(
+        (float(mc["nominal_state"]["clearance_mm"]) for mc in mate_certificates
+         if mc.get("fit_type") != "geometric_nominal_only"),
+        default=None,
+    )
     nom_pair_clr: dict[tuple[str, str], float] = {}
     if non_mated_pairs or (k_dof > 0 and (use_v2_schema or perturb_6dof)):
         for pa, pb in all_part_pairs:
+            direct = (pa, pb) in direct_mated_pairs
+            if not direct and nom_min_clr is not None and _nominal_gap_exceeds(
+                nom_bboxes[pa], nom_bboxes[pb], nom_min_clr
+            ):
+                # No approximate entry is cached. All poses (even both at
+                # identity) still go through the usual pair checks as needed.
+                continue
             ta_0, nma_0 = parts_map[pa]
             tb_0, nmb_0 = parts_map[pb]
             nom_pair_clr[(pa, pb)] = _compute_3d_signed_solid_clearance_mm(
@@ -5935,6 +5997,8 @@ def certify_assembly_mates_with_tolerances(
                 bbox_a=nom_bboxes[pa],
                 bbox_b=nom_bboxes[pb],
             )
+            if not direct and (nom_min_clr is None or nom_pair_clr[(pa, pb)] < nom_min_clr):
+                nom_min_clr = nom_pair_clr[(pa, pb)]
 
     # Directed MultiGraph of incoming kinematic edges per child part:
     # Each independent mate (`mk`) is preserved as a distinct directed edge `(parent_part, mk)`
@@ -5949,11 +6013,11 @@ def certify_assembly_mates_with_tolerances(
     max_kinematic_loop_residual_mm = 0.0
 
     # Cross-corner caches for world-transformed part geometry and rigid-invariant relative pair clearance
-    # `part_world_cache[(pn, pose_key)] -> [m4, bbox, ta_w_or_None, nma_w_or_None, pts_w_or_None]`
-    part_world_cache: dict[tuple[str, tuple[float, ...] | None], list[Any]] = {}
+    # `part_world_cache[pn][pose_key] -> [m4, bbox, ta_w_or_None, nma_w_or_None, pts_w_or_None]`
+    part_world_cache: dict[str, dict[tuple[float, ...] | None, list[Any]]] = {}
     for pn in part_names_sorted:
         tr_0, nm_0 = parts_map[pn]
-        part_world_cache[(pn, None)] = [_eye4, nom_bboxes[pn], tr_0, nm_0, nom_sample_pts[pn]]
+        part_world_cache[pn] = {None: [_eye4, nom_bboxes[pn], tr_0, nm_0, nom_sample_pts[pn]]}
 
     pair_clr_cache: dict[tuple[str, str, tuple[float, ...] | None], float] = {
         (pa, pb, None): clr_v for (pa, pb), clr_v in nom_pair_clr.items()
@@ -5965,16 +6029,24 @@ def certify_assembly_mates_with_tolerances(
     def _is_eye4(m4: np.ndarray) -> bool:
         return m4 is _eye4 or float(np.abs(m4 - _eye4).max()) <= 1e-12
 
-    @lru_cache(maxsize=512)
-    def _pose_key(raw: bytes) -> tuple[float, ...] | None:
-        # Repeated rigid transforms share the identity check and canonical key.
-        m4 = np.frombuffer(raw, dtype=np.float64).reshape(4, 4)
-        return None if _is_eye4(m4) else tuple(np.round(m4[:3, :].ravel(), 8).tolist())
+    # Avoid rebuilding ndarray views and LRU argument tuples for every fresh
+    # transform. The table stores canonical keys only, never a clearance.
+    pose_keys: dict[bytes, tuple[float, ...] | None] = {}
+
+    def _pose_key(m4: np.ndarray) -> tuple[float, ...] | None:
+        raw = m4.tobytes()
+        if raw in pose_keys:
+            return pose_keys[raw]
+        key = None if _is_eye4(m4) else tuple(m4[:3].ravel().round(8).tolist())
+        if len(pose_keys) >= 512:
+            pose_keys.clear()
+        pose_keys[raw] = key
+        return key
 
     def _get_or_make_pose_entry(pn: str, m4: np.ndarray) -> tuple[tuple[float, ...] | None, list[Any]]:
-        pkey = None if m4 is _eye4 else _pose_key(m4.tobytes())
-        ck = (pn, pkey)
-        entry = part_world_cache.get(ck)
+        pkey = None if m4 is _eye4 else _pose_key(m4)
+        cache = part_world_cache[pn]
+        entry = cache.get(pkey)
         if entry is None:
             u_v = nom_unique_verts[pn]
             if u_v.shape[0] > 0:
@@ -5983,7 +6055,7 @@ def certify_assembly_mates_with_tolerances(
             else:
                 bb = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             entry = [m4, bb, None, None, None]
-            part_world_cache[ck] = entry
+            cache[pkey] = entry
         return pkey, entry
 
     def _materialize_world_mesh(pn: str, entry: list[Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -6014,7 +6086,7 @@ def certify_assembly_mates_with_tolerances(
         elif key_b is None:
             ma = ent_a[0]
             ra_t = ma[:3, :3].T
-            m_rel = np.eye(4, dtype=np.float64)
+            m_rel = _eye4.copy()
             m_rel[:3, :3] = ra_t
             m_rel[:3, 3] = -(ra_t @ ma[:3, 3])
             rel_key, rel_ent_b = _get_or_make_pose_entry(pb, m_rel)
@@ -6022,7 +6094,7 @@ def certify_assembly_mates_with_tolerances(
             ma = ent_a[0]
             mb = ent_b[0]
             ra_t = ma[:3, :3].T
-            m_rel = np.eye(4, dtype=np.float64)
+            m_rel = _eye4.copy()
             m_rel[:3, :3] = ra_t @ mb[:3, :3]
             m_rel[:3, 3] = ra_t @ (mb[:3, 3] - ma[:3, 3])
             rel_key, rel_ent_b = _get_or_make_pose_entry(pb, m_rel)
@@ -6031,7 +6103,7 @@ def certify_assembly_mates_with_tolerances(
         cached = pair_clr_cache.get(ck_pair)
         if cached is not None:
             return cached
-        ent_a_nom = part_world_cache[(pa, None)]
+        ent_a_nom = part_world_cache[pa][None]
         if penetration_cutoff > 0:
             if pair_pen_bounds.get(ck_pair, float("inf")) <= penetration_cutoff:
                 return float("inf")
@@ -6109,6 +6181,13 @@ def certify_assembly_mates_with_tolerances(
                 tz_v += min(0.0, -max(dz_vals))
         return relative_transform(tx_v, ty_v, tz_v, rx_v, ry_v, rz_v, mk["pivot_xyz"])
 
+    starting_clr = min(min_clearances_all, default=0.0)
+    controlling_mate = (
+        min(mate_certificates, key=lambda c: float(c["mmc_state"]["virtual_condition_clearance_mm"]))["mate_id"]
+        if mate_certificates
+        else "none"
+    )
+
     def _evaluate_pose_vector(
         u_vec: np.ndarray,
         previous_worst: float = float("inf"),
@@ -6119,7 +6198,7 @@ def certify_assembly_mates_with_tolerances(
         for pn in topo_parts:
             in_edges = incoming_by_child[pn]
             if not in_edges:
-                pose_envelopes[pn] = [(None, part_world_cache[(pn, None)])]
+                pose_envelopes[pn] = [(None, part_world_cache[pn][None])]
                 continue
 
             cand_mats: list[np.ndarray] = []
@@ -6200,13 +6279,9 @@ def certify_assembly_mates_with_tolerances(
                     key=lambda m: float(np.sum(m[:3, 3] ** 2)) + 100.0 * float(np.sum((m[:3, :3] - _eye4[:3, :3]) ** 2)),
                 )
 
-        best_clr = min(min_clearances_all, default=0.0)
+        best_clr = starting_clr
         gov_src = "mate_virtual_condition"
-        gov_id = (
-            min(mate_certificates, key=lambda c: float(c["mmc_state"]["virtual_condition_clearance_mm"]))["mate_id"]
-            if mate_certificates
-            else "none"
-        )
+        gov_id = controlling_mate
 
         if all_part_pairs:
             for pa, pb in non_mated_pairs:
@@ -6296,7 +6371,7 @@ def certify_assembly_mates_with_tolerances(
 
         return best_clr, gov_src, gov_id, rep_transforms, corner_loop_res
 
-    worst_corner_clr = min(min_clearances_all, default=0.0)
+    worst_corner_clr = starting_clr
     worst_witness: dict[str, Any] = {
         "corner_index": 0,
         "enumeration_strategy": enum_strategy,
@@ -6643,16 +6718,28 @@ def certify_assembly_mates_with_tolerances(
     sensitivity_ranking: list[dict[str, Any]] = []
     if k_dof > 0:
         u_base = np.asarray(worst_witness["corner_signs"], dtype=np.float64) if len(worst_witness["corner_signs"]) == k_dof else np.zeros(k_dof, dtype=np.float64)
+        # One endpoint often equals the complete witness vector. Evaluate it
+        # once without the corner cutoff, preserving the original probe order.
+        u_probe = u_base.copy()
+        base_clearance: float | None = None
+
+        def _probe(vi: int, sign: float) -> float:
+            nonlocal base_clearance
+            if u_base[vi] == sign:
+                if base_clearance is None:
+                    base_clearance = _evaluate_pose_vector(u_base)[0]
+                return base_clearance
+            u_probe[vi] = sign
+            clearance = _evaluate_pose_vector(u_probe)[0]
+            u_probe[vi] = u_base[vi]
+            return clearance
+
         swings: list[float] = []
         for dv in dof_vars:
             vi = int(dv["var_index"])
             if all_part_pairs:
-                u_plus = u_base.copy()
-                u_minus = u_base.copy()
-                u_plus[vi] = 1.0
-                u_minus[vi] = -1.0
-                c_plus = _evaluate_pose_vector(u_plus)[0]
-                c_minus = _evaluate_pose_vector(u_minus)[0]
+                c_plus = _probe(vi, 1.0)
+                c_minus = _probe(vi, -1.0)
                 swing = abs(c_plus - c_minus)
             else:
                 swing = 0.0
@@ -6674,22 +6761,8 @@ def certify_assembly_mates_with_tolerances(
             )
         sensitivity_ranking.sort(key=lambda item: (-item["clearance_swing_mm"], item["parameter"]))
 
-    nom_mate_clrs = [
-        float(mc["nominal_state"]["clearance_mm"])
-        for mc in mate_certificates
-        if mc.get("fit_type") != "geometric_nominal_only"
-    ]
-    nom_3d_clrs: list[float] = []
-    if non_mated_pairs:
-        for pa, pb in non_mated_pairs:
-            if (pa, pb) in nom_pair_clr:
-                nom_3d_clrs.append(nom_pair_clr[(pa, pb)])
-            else:
-                ta_0, nma_0 = parts_map[pa]
-                tb_0, nmb_0 = parts_map[pb]
-                nom_3d_clrs.append(_compute_3d_signed_solid_clearance_mm(ta_0, nma_0, tb_0, nmb_0))
-    nom_candidates = [*nom_mate_clrs, *nom_3d_clrs]
-    nom_min_clr = min(nom_candidates) if nom_candidates else min(min_clearances_all, default=0.0)
+    if nom_min_clr is None:
+        nom_min_clr = starting_clr
     overall_certified = bool(all_mates_certified and not any_interference_risk and not has_hyperstatic_contradiction)
     if overall_certified:
         cert_status = "certified"

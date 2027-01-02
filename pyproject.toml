@@ -72,6 +72,7 @@ where = ["runtime/cad-2d-skill/src"]
 
 [tool.setuptools.package-data]
 cad_skill_core = [
+  "modeling3d/tolerance_lhs.json",
   "web_assets/assets/**/*",
   "web_assets/docs_bundle/**/*",
   "web_assets/knowledge/**/*",

@@ -414,6 +414,8 @@ print(res["summary_zh"], "-> 修改句柄:", res["modified_handles"])
 2. 双击安装包，选择 **一键安装** 或 **一键更新**。
 3. 点击 **打开 CAD Studio** 即可使用工作台。使用 Codex 时，请重新打开 Codex 并新建对话。
 
+**升级后项目仍显示旧版本？** 已经指定旧目录里 `CAD-Kit\cad-skill.exe` 的项目会继续使用那份副本。要切换到新版本，请从开始菜单打开 **CAD Skill Shell**，运行 `cad-skill --runtime-info`，确认 `version` 为 `2.18.2`、`python_isolated` 为 `true`，再将该项目的启动命令改为输出中 `command` 的完整路径。无需删除旧副本或改系统 PATH。`cad-skill setup-dwg --check-only --json` 返回 `ready` 表示转换器可用，图纸仍需实际转换和回读。
+
 在 CAD Studio 中选择 **SOLIDWORKS 工作树**，即可离线编辑模型。生成原生 `.SLDPRT` 文件需要另行安装并打开已授权的 SOLIDWORKS。
 
 本版优先使用当前图纸附带的图框。新绘和转绘的机械图默认用八个中文图层，保留原有配色，图元颜色随层。转绘验收检查底图、可编辑标注、中文和打印范围。仍须逐项对照原始图纸确认完整性。

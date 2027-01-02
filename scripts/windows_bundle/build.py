@@ -230,7 +230,8 @@ def runtime(repo,payload,cache,wheels,project):
         if any(s.startswith(".") or s=="__pycache__" for s in rel.parts) or not f.is_file():
             continue
         if f.resolve()!=f or f.suffix.lower() not in allowed:continue
-        if f.suffix!=".py" and rel.parts[0]!="web_assets":continue
+        if f.suffix!=".py" and rel.parts[0]!="web_assets" and rel.as_posix()!="modeling3d/tolerance_lhs.json":
+            continue
         source=f.read_bytes()
         if f.suffix==".py":
             # Compile the exact bytes being packaged without importing or writing bytecode.
@@ -240,7 +241,7 @@ def runtime(repo,payload,cache,wheels,project):
         raise ValueError("Version mismatch")
     for item in ("mechanical_trace.py", "sheet_pdf.py", "sheet_pptx.py", "scan_paths.py",
                  "inspection/engineering_style.py", "drawing_modes.py", "source_detail.py", "rendering/pdf_font_cache.py",
-                 "cad_drivers/_plot_sheet.py",
+                 "cad_drivers/_plot_sheet.py", "modeling3d/tolerance_lhs.json",
                  "reference_review.py", "cad_cn.py", "cad_drivers/_libredwg_bylayer.py", "modeling3d/sw_features.py",
                  "modeling3d/sw_delivery.py","mcp/sw_studio.py", "geometry/gear_section.py",
                  "geometry/gear_pair.py", "inspection/gear_contours.py", "inspection/gear_review.py"):

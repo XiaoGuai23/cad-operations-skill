@@ -316,15 +316,38 @@ def _bind(doc: Drawing, entities: list[DXFGraphic], *, readback: bool = False) -
 
 
 def _packed_rows(entities: list[DXFGraphic]) -> bytes:
-    """Freeze only the typed state produced by the strict decoder above."""
+    """Freeze the strict decoder's typed state without a dict per simple curve.
+
+    Check both the namespace size and each required key. Anything extra follows
+    the original dict path, including explicit widths, layers and other overrides.
+    """
     rows = []
     names = {}
     for entity in entities:
         cls = type(entity)
-        attrs = vars(entity.dxf).copy()
+        raw = entity.dxf.__dict__
+        owner = names.setdefault(raw["owner"], raw["owner"])
+        layer = names.setdefault(raw["layer"], raw["layer"])
+        if cls is Line and len(raw) == 6:
+            a, b = raw["start"], raw["end"]
+            rows.append((cls, raw["handle"], owner, layer, a.x, a.y, a.z, b.x, b.y, b.z))
+            continue
+        if cls is Arc and len(raw) == 8:
+            c = raw["center"]
+            rows.append((cls, raw["handle"], owner, layer, c.x, c.y, c.z,
+                         raw["radius"], raw["start_angle"], raw["end_angle"]))
+            continue
+        if cls is Circle and len(raw) == 6:
+            c = raw["center"]
+            rows.append((cls, raw["handle"], owner, layer, c.x, c.y, c.z, raw["radius"]))
+            continue
+        if cls is LWPolyline and len(raw) == 5 + ("const_width" in raw):
+            rows.append((cls, raw["handle"], owner, layer, raw["flags"],
+                         raw.get("const_width"), entity.lwpoints.values.tobytes()))
+            continue
+        attrs = raw.copy()
         del attrs["_entity"]
-        for key in ("owner", "layer"):
-            attrs[key] = names.setdefault(attrs[key], attrs[key])
+        attrs["owner"], attrs["layer"] = owner, layer
         extra = None
         if cls is Line:
             attrs["start"], attrs["end"] = tuple(attrs["start"]), tuple(attrs["end"])
@@ -358,8 +381,31 @@ class PlainSnapshot:
     def copy(self) -> Drawing:
         doc = pickle.loads(self.__header)
         entities = []
-        for cls, attrs, extra in pickle.loads(self.__model):
+        for row in pickle.loads(self.__model):
+            cls = row[0]
             entity = cls()
+            if len(row) != 3:
+                raw = entity.dxf.__dict__
+                raw["handle"], raw["owner"] = row[1], row[2]
+                if cls is Line:
+                    raw["start"] = Vec3(row[4], row[5], row[6])
+                    raw["end"] = Vec3(row[7], row[8], row[9])
+                elif cls is Circle or cls is Arc:
+                    raw["center"] = Vec3(row[4], row[5], row[6])
+                    raw["radius"] = row[7]
+                    if cls is Arc:
+                        raw["start_angle"], raw["end_angle"] = row[8], row[9]
+                elif cls is LWPolyline:
+                    raw["flags"] = row[4]
+                    if row[5] is not None:
+                        raw["const_width"] = row[5]
+                    entity.lwpoints.values = np.frombuffer(row[6], dtype=np.float64).reshape((-1, 5)).copy()
+                else:
+                    raise ValueError("Unknown packed curve")
+                raw["layer"] = row[3]
+                entities.append(entity)
+                continue
+            _, attrs, extra = row
             if cls is Line:
                 attrs["start"], attrs["end"] = Vec3(attrs["start"]), Vec3(attrs["end"])
             elif cls in (Circle, Arc):

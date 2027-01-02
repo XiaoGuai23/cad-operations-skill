@@ -57,7 +57,12 @@ def _has_centre_style(doc, model):
             return True
         if kind not in ("LINE", "POLYLINE", "LWPOLYLINE"):
             continue
-        if e.dxf.layer.casefold() in names or e.dxf.get("linetype", "").upper().startswith(_CENTRE_STYLES):
+        # An omitted linetype has no explicit override. Avoid the DXF
+        # schema lookup on every stroke, even when no centre layer exists.
+        attrs = e.dxf.__dict__
+        explicit = attrs.get("linetype", "")
+        if ((names and attrs.get("layer", "0").casefold() in names)
+                or (explicit != "" and explicit.upper().startswith(_CENTRE_STYLES))):
             count += 1
             if kind != "LINE" or count >= 2:  # at least one axis and one pitch line
                 return True

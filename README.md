@@ -414,6 +414,8 @@ For Windows 10/11 x64 with .NET Framework 4.8. The installer includes all 10 ski
 2. Double-click the file and choose **一键安装** (Install) or **一键更新** (Update).
 3. Select **打开 CAD Studio** (Open CAD Studio). To use the skills in Codex, restart Codex and start a new chat.
 
+**Still seeing an older version in one project?** A project pinned to an older `CAD-Kit\cad-skill.exe` keeps using that copy. To switch, open **CAD Skill Shell** from the Start menu and run `cad-skill --runtime-info`. Check that `version` is `2.18.2` and `python_isolated` is `true`, then set the project's launcher to the full path shown in `command`. Leave the old copy and system PATH in place. A `ready` result from `cad-skill setup-dwg --check-only --json` confirms converter availability. Verify individual drawings by converting and reopening them.
+
 In CAD Studio, choose **SOLIDWORKS 工作树** (SOLIDWORKS feature tree) to edit models offline. Creating native `.SLDPRT` files requires a separate, licensed installation of SOLIDWORKS running on your desktop.
 
 Use the frame supplied for each sheet. New mechanical sheets default to eight Chinese layer names with the existing palette and ByLayer object colors. Reconstruction checks flag underlays, dimension issues, text problems and viewport errors. Compare the actual drawing and printed sheets with the source to establish completeness.
