@@ -1883,6 +1883,29 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
     primitives: list[dict[str, Any]] = []
     msp = doc_obj.modelspace()
 
+    def _attach_ovr(p_dict: dict[str, Any]) -> dict[str, Any]:
+        if ovr_aci is not None:
+            p_dict["aci"] = ovr_aci
+        if ovr_rgb is not None:
+            p_dict["rgb"] = ovr_rgb
+        if ovr_lw is not None:
+            p_dict["lw"] = ovr_lw
+        if ovr_lt is not None:
+            p_dict["lt"] = ovr_lt
+        return p_dict
+
+    @lru_cache(maxsize=8192)
+    def rounded(value: float) -> float:
+        return round(value, 3)
+
+    def round3(value: float) -> float:
+        # Preserve signed zero and per-type rounding, including NumPy scalars.
+        return rounded(value) if type(value) is float and value else round(value, 3)
+
+    @lru_cache(maxsize=128)
+    def skip_layer(name: str) -> bool:
+        return name.strip().casefold() in non_plot_cf
+
     for ent in msp:
         if not getattr(ent, "is_alive", True):
             continue
@@ -1896,7 +1919,7 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
         if raw_d.get("invisible", 0):
             continue
         lname = str(raw_d.get("layer", "0") or "0")
-        if lname.strip().casefold() in non_plot_cf:
+        if skip_layer(lname):
             continue
         ext_chk = raw_d.get("extrusion")
         if ext_chk is not None and (
@@ -1909,7 +1932,7 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
         ovr_rgb: list[int] | None = None
         ovr_lw: float | None = None
         ovr_lt: str | None = None
-        if raw_d.keys() & _STYLE_ATTR_KEYS:
+        if not _STYLE_ATTR_KEYS.isdisjoint(raw_d):
             ep: dict[str, Any] = {}
             if "color" in raw_d:
                 try:
@@ -1947,17 +1970,6 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
 
         has_ovr = (ovr_aci is not None) or (ovr_rgb is not None) or (ovr_lw is not None) or (ovr_lt is not None)
 
-        def _attach_ovr(p_dict: dict[str, Any]) -> dict[str, Any]:
-            if ovr_aci is not None:
-                p_dict["aci"] = ovr_aci
-            if ovr_rgb is not None:
-                p_dict["rgb"] = ovr_rgb
-            if ovr_lw is not None:
-                p_dict["lw"] = ovr_lw
-            if ovr_lt is not None:
-                p_dict["lt"] = ovr_lt
-            return p_dict
-
         before_cnt = len(primitives)
         if dt == "LINE":
             s_pt = raw_d.get("start") or dxf_ns.start
@@ -1966,7 +1978,7 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
                 "k": "seg",
                 "h": hnd,
                 "l": lname,
-                "d": [round(float(s_pt.x), 3), round(float(s_pt.y), 3), round(float(e_pt.x), 3), round(float(e_pt.y), 3)],
+                "d": [round3(float(s_pt.x)), round3(float(s_pt.y)), round3(float(e_pt.x)), round3(float(e_pt.y))],
             }
             primitives.append(_attach_ovr(p_ln) if has_ovr else p_ln)
         elif dt == "LWPOLYLINE":
@@ -1987,10 +1999,10 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
                     pn = pts_b[-1]
                     pf = pts_b[0]
                     _append_bulged_2d_segment(coords, float(pn[0]), float(pn[1]), float(pf[0]), float(pf[1]), float(pn[4]))
-                pts_out = [[round(cx, 3), round(cy, 3)] for cx, cy in coords]
+                pts_out = [[round3(cx), round3(cy)] for cx, cy in coords]
                 close_flag = False if is_cl else False
             else:
-                pts_out = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in pts_b]
+                pts_out = [[round3(float(p[0])), round3(float(p[1]))] for p in pts_b]
                 close_flag = is_cl
             if len(pts_out) >= 2:
                 p_pl: dict[str, Any] = {"k": "poly", "h": hnd, "l": lname, "pts": pts_out, "c": close_flag}
@@ -1998,7 +2010,7 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
         elif dt == "CIRCLE":
             c_pt = raw_d.get("center") or dxf_ns.center
             r_v = float(raw_d.get("radius") if "radius" in raw_d else dxf_ns.radius)
-            p_ci: dict[str, Any] = {"k": "circle", "h": hnd, "l": lname, "d": [round(float(c_pt.x), 3), round(float(c_pt.y), 3), round(r_v, 3)]}
+            p_ci: dict[str, Any] = {"k": "circle", "h": hnd, "l": lname, "d": [round3(float(c_pt.x)), round3(float(c_pt.y)), round3(r_v)]}
             primitives.append(_attach_ovr(p_ci) if has_ovr else p_ci)
         elif dt == "ARC":
             c_pt = raw_d.get("center") or dxf_ns.center
@@ -2009,7 +2021,7 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
                 "k": "arc",
                 "h": hnd,
                 "l": lname,
-                "d": [round(float(c_pt.x), 3), round(float(c_pt.y), 3), round(r_v, 3), round(sa_v, 3), round(ea_v, 3)],
+                "d": [round3(float(c_pt.x)), round3(float(c_pt.y)), round3(r_v), round3(sa_v), round3(ea_v)],
             }
             primitives.append(_attach_ovr(p_ar) if has_ovr else p_ar)
         elif dt == "HATCH":
@@ -2031,7 +2043,7 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
                             "k": "seg",
                             "h": hnd,
                             "l": lname,
-                            "d": [round(float(ls.x), 3), round(float(ls.y), 3), round(float(le.x), 3), round(float(le.y), 3)],
+                            "d": [round3(float(ls.x)), round3(float(ls.y)), round3(float(le.x)), round3(float(le.y))],
                         }
                         primitives.append(_attach_ovr(p_hl) if has_ovr else p_hl)
                 except Exception:
@@ -2070,8 +2082,8 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
                     "k": "text",
                     "h": hnd,
                     "l": lname,
-                    "x": round(ix, 3),
-                    "y": round(iy, 3),
+                    "x": round3(ix),
+                    "y": round3(iy),
                     "s": _round_txt_sz_sc(h_t, min_text_h),
                     "r": round(rot_t % 360.0, 2) if abs(rot_t) > 1e-6 else 0.0,
                     "t": txt_dec,
@@ -2099,8 +2111,8 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
                     "k": "text",
                     "h": hnd,
                     "l": lname,
-                    "x": round(ix_m, 3),
-                    "y": round(iy_m, 3),
+                    "x": round3(ix_m),
+                    "y": round3(iy_m),
                     "s": _round_txt_sz_sc(h_m, min_text_h),
                     "r": round(rot_m % 360.0, 2) if abs(rot_m) > 1e-6 else 0.0,
                     "t": txt_m,
@@ -2112,13 +2124,13 @@ def _try_fast_extract_modelspace_plot_scene_and_tables(doc_obj: Any) -> tuple[di
             for vk in ("vtx0", "vtx1", "vtx3", "vtx2"):
                 if dxf_ns.hasattr(vk):
                     vv = getattr(dxf_ns, vk)
-                    pts_s.append([round(float(vv.x), 3), round(float(vv.y), 3)])
+                    pts_s.append([round3(float(vv.x)), round3(float(vv.y))])
             if len(pts_s) >= 3:
                 p_so: dict[str, Any] = {"k": "solid", "h": hnd, "l": lname, "pts": pts_s}
                 primitives.append(_attach_ovr(p_so) if has_ovr else p_so)
         elif dt == "POINT":
             loc_p = raw_d.get("location") or dxf_ns.location
-            rx_p, ry_p = round(float(loc_p.x), 3), round(float(loc_p.y), 3)
+            rx_p, ry_p = round3(float(loc_p.x)), round3(float(loc_p.y))
             p_pt: dict[str, Any] = {"k": "seg", "h": hnd, "l": lname, "d": [rx_p, ry_p, rx_p, ry_p]}
             primitives.append(_attach_ovr(p_pt) if has_ovr else p_pt)
 
@@ -3798,7 +3810,11 @@ def _try_fast_matplotlib_line_collection(
                                 lengths_l.append(len(sp))
                         if not verts_l:
                             continue
-                        display = self.axes.transData.transform(np.asarray(verts_l, dtype=np.float64))
+                        from itertools import chain
+
+                        # All vertices above are explicit (x, y) pairs. Keep every coordinate.
+                        xy = np.fromiter(chain.from_iterable(verts_l), dtype=np.float64).reshape((len(verts_l), 2))
+                        display = self.axes.transData.transform(xy)
                         # A heavy round cap can span a complete dash gap.
                         chunks.append(f"{width_pt:.6f} w {1 if st_k == 'solid' else 0} J")
                         chunks.append(dash_pdf.get(st_k, "[] 0 d"))
@@ -4123,6 +4139,7 @@ class _ReplotKey(NamedTuple):
     font_properties: str
     mpl_version: str
     rc: str
+    fast_deflate: bool = False
 
 
 def _cached_replot_key(
@@ -4211,6 +4228,7 @@ def _export_dxf_matplotlib_pdf(
     margin_mm: float = 6.0,
     doc: Any | None = None,
     extra_non_plottable_layers: Sequence[str] = (),
+    primary_pdf_size: int | None = None,
 ) -> dict[str, Any] | None:
     """Render `dxf_path` through an independent `ezdxf.addons.drawing` + Matplotlib PDF backend.
 
@@ -4273,6 +4291,18 @@ def _export_dxf_matplotlib_pdf(
             cached = _delivery_reuse.previous_plot("matplotlib", key)
             if cached is not None:
                 return _write_replot(dst, cached[0], target_layouts, cached[1], reused=True)
+            # A normal replot is always usable, including a previous size fallback.
+            # A low-compression copy may be larger; recheck the actual pair on
+            # every hit so a different primary can never lower raster resolution.
+            fast_deflate = False
+            if (key is not None and primary_pdf_size is not None and primary_pdf_size > 0
+                    and matplotlib.rcParams["pdf.compression"] == matplotlib.rcParamsDefault["pdf.compression"] == 6):
+                fast_key = key._replace(fast_deflate=True)
+                cached = _delivery_reuse.previous_plot("matplotlib", fast_key)
+                if cached is None:
+                    key, fast_deflate = fast_key, True
+                elif primary_pdf_size > 400_000 or len(cached[0]) <= 400_000:
+                    return _write_replot(dst, cached[0], target_layouts, cached[1], reused=True)
             import io as _io_mpl
             import logging as _logging
 
@@ -4284,6 +4314,8 @@ def _export_dxf_matplotlib_pdf(
                 if has_non_ascii_text
                 else {"pdf.use14corefonts": True}
             )
+            if fast_deflate:
+                mpl_pdf_rc["pdf.compression"] = 1
             mpl_buf = _io_mpl.BytesIO()
             try:
                 with matplotlib.rc_context(mpl_pdf_rc):
@@ -4383,6 +4415,13 @@ def _export_dxf_matplotlib_pdf(
                 lyr.on()
 
     mpl_pdf_bytes = mpl_buf.getvalue()
+    if fast_deflate and primary_pdf_size is not None and primary_pdf_size <= 400_000 < len(mpl_pdf_bytes):
+        # Do not publish or cache a copy that could lower the independent
+        # comparison resolution. No primary size on retry disables fast deflate.
+        return _export_dxf_matplotlib_pdf(
+            dxf_path, dst, pages_meta=pages_meta, layout_names=target_layouts, margin_mm=margin_mm,
+            doc=doc_obj, extra_non_plottable_layers=extra_non_plottable_layers,
+        )
     _delivery_reuse.remember_plot("matplotlib", key, mpl_pdf_bytes, outline_fonts)
     return _write_replot(dst, mpl_pdf_bytes, target_layouts, outline_fonts, reused=False)
 
@@ -5399,6 +5438,12 @@ def _run_opensource_vector_delivery_verification_impl(
                         if pdf_info.get("render_reused") and not reading.is_set():
                             prepared = _delivery_reuse.prepare_readback()
                         reading.wait()
+                    if (reading is not None and not fut_dwg.done()
+                            and pdf_info.get("size", 0) >= 64 * 1024
+                            and pdf_info["ctb_stream_verification"]["status"] == "passed"):
+                        from .delivery_evidence import _prepare_plot_page
+
+                        _prepare_plot_page(delivered_pdf, pdf_info["sha256"], pdf_info["size"])
                     _, src_audit_issues = _fast_summarize_for_roundtrip(src, src_doc, src_sha)
                     worker_out = fut_dwg.result()
                 checks.clear()
@@ -5732,6 +5777,7 @@ def _run_opensource_vector_delivery_verification_impl(
                 layout_names=layouts,
                 doc=replot_doc,
                 extra_non_plottable_layers=src_non_plottable_layers,
+                primary_pdf_size=pdf_info["size"],
             )
     except Exception as exc:
         pdf_check_status = "failed"

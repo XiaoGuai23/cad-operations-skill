@@ -52,8 +52,8 @@ def plot_filter(drawing):
         return ((parent if layer == "0" else layer).casefold() not in hidden
                 and not entity.dxf.get("invisible", 0) and entity.transparency < 1)
 
-    def printable(entity):
-        if not visible(entity):
+    def printable(entity, parent="0"):
+        if not visible(entity, parent):
             return False
         if entity.dxftype() not in {"DIMENSION", "ARC_DIMENSION", "LARGE_RADIAL_DIMENSION"}:
             return True

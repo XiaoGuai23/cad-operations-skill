@@ -225,6 +225,106 @@ def _sheet_bounds(entities):
     return box
 
 
+def _has_extension(strokes, anchor, tip, offset):
+    """Require plotted ink from the measured side through the dimension line."""
+    leg = tip - anchor
+    length = leg.magnitude_square
+    if length <= 1e-18:
+        return False
+    for stroke in strokes:
+        start, end = stroke.dxf.start - anchor, stroke.dxf.end - anchor
+        if max(start.cross(leg).magnitude, end.cross(leg).magnitude) > 1e-9 * length:
+            continue
+        lo, hi = sorted((start.dot(leg), end.dot(leg)))
+        if lo <= min(length / 2, offset * leg.magnitude + length * 1e-9) and hi >= (1.0 - 1e-9) * length:
+            return True
+    return False
+
+
+def _same_boundary(edge, vertices):
+    """Closed polyline paths may start at a different vertex. Keep order and bulges."""
+    if not vertices or len(edge) != len(vertices):
+        return False
+    points = edge.get_points("xyb")
+    if points == vertices:
+        return True
+    if vertices.count(points[0]) != 1:
+        return False
+    start = vertices.index(points[0])
+    return points == vertices[start:] + vertices[:start]
+
+
+def _section_dimension_lines(outlines, fills, dimensions, printable):
+    """For a frameless filled section, count the ink of its own measured span.
+
+    A linked section can cover its entire boundary while the visible drawing
+    also includes a dimension outside that boundary. Never let arbitrary text,
+    definition points, blocks or unrelated strokes enlarge the denominator.
+    """
+    if not dimensions or not outlines or not fills:
+        return []
+    boundaries = {}
+    for item in outlines:
+        entity, matrix = item if isinstance(item, tuple) else (item, None)
+        if matrix is not None or entity.dxftype() != "LWPOLYLINE" or not entity.closed:
+            return []
+        boundaries[entity.dxf.handle] = entity
+    linked = set()
+    budget = _LIMIT
+    for face, matrix in fills:
+        if matrix is not None or face.dxftype() != "HATCH" or not face.dxf.associative:
+            return []
+        for path in face.paths:
+            # A stale reactor or an associative flag alone does not certify
+            # a section. Require the actual closed 2D boundary in the same OCS.
+            if (len(path.source_boundary_objects) != 1 or not getattr(path, "is_closed", False)
+                    or not hasattr(path, "vertices")):
+                return []
+            handle = path.source_boundary_objects[0]
+            edge = boundaries.get(handle)
+            budget -= len(path.vertices)
+            if (edge is None or budget < 0 or edge.dxf.owner != face.dxf.owner
+                    or not edge.reactors or face.dxf.handle not in edge.reactors
+                    or face.dxf.extrusion != edge.dxf.extrusion or face.dxf.elevation.z != edge.dxf.elevation
+                    or not _same_boundary(edge, path.vertices)):
+                return []
+            linked.add(handle)
+    if linked != boundaries.keys():
+        return []
+    vertices = {}
+    for handle, edge in boundaries.items():
+        for vertex in edge.vertices_in_wcs():
+            vertices.setdefault(vertex, set()).add(handle)
+    lines = []
+    for dim in dimensions:
+        d = dim.dxf
+        a, b = d.get("defpoint2"), d.get("defpoint3")
+        if (d.get("insert", (0, 0, 0)) != (0, 0, 0) or d.extrusion != (0, 0, 1)
+                or a == b or a not in vertices or b not in vertices or vertices[a].isdisjoint(vertices[b])
+                or d.get("text", "") not in ("", "<>") or not printable(dim)):
+            continue
+        span = b - a
+        if not (d.dimtype & 15):
+            angle = math.radians(d.get("angle", 0))
+            if abs(span.x * math.sin(angle) - span.y * math.cos(angle)) > 1e-9 * span.magnitude:
+                continue
+        style = dim.override()
+        offset = style.get("dimexo", 0.0) * (style.get("dimscale", 1.0) or 1.0)
+        # Use an actual plotted dimension line, not a stale DXF definition
+        # point or the bounding box of the whole anonymous display block.
+        strokes = [s for s in dim.get_geometry_block() if s.dxftype() == "LINE" and printable(s, d.layer)]
+        for line in strokes:
+            p, q = line.dxf.start, line.dxf.end
+            if (p-q).isclose(span):
+                p, q = q, p
+            if ((p.isclose(d.defpoint) or q.isclose(d.defpoint)) and (q-p).isclose(span)
+                    and math.isclose((p-a).dot(span), 0.0, abs_tol=span.magnitude_square * 1e-10)):
+                if _has_extension(strokes, a, p, offset) and _has_extension(strokes, b, q, offset):
+                    lines.append(line)
+                break
+    return lines
+
+
 def _coverage(fills, outlines, frame):
     """Union painted areas per layout. Holes subtract only from their own fill."""
     if not fills:
@@ -317,6 +417,7 @@ def inspect_engineering_style(doc, *, presentation=None, generated=False):
     def scan(layout):
         name = layout.name
         outlines, frame, fills, arrowheads = [], [], [], []
+        measured, dimension_strokes = [], []
         groups = {}
         group_items = {}
         site_categories = {}
@@ -432,6 +533,9 @@ def inspect_engineering_style(doc, *, presentation=None, generated=False):
                     continue
                 # Title fields often sit in border blocks on paper layouts.
                 # Their dimensions may be in model space. Ignore unused ATTDEFs.
+                if (kind == "DIMENSION" and not trail and not in_border and not is_locked
+                        and (d.dimtype & 15) in (0, 1)):
+                    measured.append(e)
                 if (kind in _DIMS and not is_locked and not trail and not in_border
                         and "dimension" not in sheet_roles):
                     if printable_dimension is None:
@@ -465,7 +569,7 @@ def inspect_engineering_style(doc, *, presentation=None, generated=False):
                     else:
                         fills.append((e, matrix))
                 if wide:
-                    fills.append((e, matrix))
+                    (dimension_strokes if display else fills).append((e, matrix))
                 if display:
                     continue
                 if not wide and kind in _INK:
@@ -524,6 +628,9 @@ def inspect_engineering_style(doc, *, presentation=None, generated=False):
             if wrapped:
                 report("SHEET_AS_BLOCK", "主体和图面内容被封装在单个块里，请保留可单独编辑的几何、文字和尺寸",
                        layout=name)
+        if not frame and layout.is_modelspace and measured and fills:
+            outlines.extend(_section_dimension_lines(outlines, fills, measured, printable_dimension))
+        fills.extend(dimension_strokes)
         # Without any geometry, a dimension-only sample has no sheet area
         # against which its own arrowheads can be measured.
         if frame or outlines or fills:

@@ -124,6 +124,102 @@ def test_feature_cache_respects_both_bounds():
     assert evidence._page_feature(("big",)) is None
 
 
+def test_early_primary_index_only_reuses_the_exact_plotted_bytes(tmp_path, monkeypatch):
+    a = _pdf(tmp_path / "source.pdf")
+    b = _pdf(tmp_path / "comparison.pdf")
+    digest = evidence.sha256_file(a)
+    size = a.stat().st_size
+    capture = evidence._extract_page_signature
+    calls = []
+
+    def watch(*args, **kwargs):
+        calls.append(kwargs["fast_cross_engine"])
+        return capture(*args, **kwargs)
+
+    monkeypatch.setattr(evidence, "_extract_page_signature", watch)
+    evidence._prepare_plot_page(a, digest, size)
+    assert calls == [True]
+    result = evidence.compare_pdf_pages_independent(a, b, cross_engine=True)
+    assert result["status"] == "passed" and calls == [True]
+    a.write_bytes(a.read_bytes().replace(b"DN105", b"DN150"))
+    changed = evidence.compare_pdf_pages_independent(a, b, cross_engine=True)
+    assert changed["status"] == "failed" and calls == [True, True]
+    assert "PDF_PAGE_TEXT_MISMATCH" in changed["pages"][0]["issues"]
+    # Re-evaluate the current requirements even on identical pages.
+    assert evidence.compare_pdf_pages_independent(
+        b, b, cross_engine=True, forbidden_texts_per_page=[["DN105"]]
+    )["status"] == "failed"
+
+
+def test_early_primary_index_rejects_changed_or_unreadable_files(tmp_path):
+    path = _pdf(tmp_path / "plot.pdf")
+    digest, size = evidence.sha256_file(path), path.stat().st_size
+    evidence._prepare_plot_page(path, digest, size - 1)
+    path.write_bytes(path.read_bytes().replace(b"DN105", b"DN150"))
+    evidence._prepare_plot_page(path, digest, size)
+    path.unlink()
+    evidence._prepare_plot_page(path, digest, size)
+    assert not evidence._PAGE_FEATURES
+
+
+def test_early_pixels_are_bound_to_content_and_final_render_scale(tmp_path):
+    pytest.importorskip("pypdfium2")
+    a = _pdf(tmp_path / "primary.pdf")
+    digest = evidence.sha256_file(a)
+    evidence._prepare_plot_page(a, digest, a.stat().st_size)
+    light_key = ("pixels", digest, 0, False, None)
+    first = evidence._page_feature(light_key)
+    assert isinstance(first, evidence._PagePixels)
+    # A larger companion causes the final comparison to choose another
+    # scale. Its exact pixels and the comparison must be recomputed.
+    b = tmp_path / "larger.pdf"
+    raw = a.read_bytes()
+    b.write_bytes(raw.replace(b"startxref", b"%" + b" " * 450000 + b"\nstartxref"))
+    report = evidence.compare_pdf_pages_independent(a, b, cross_engine=True)
+    assert report["raster_engine_used"]
+    second = evidence._page_feature(("pixels", digest, 0, True, None))
+    assert first.scale != second.scale
+    evidence._PAGE_FEATURES.clear()
+    assert report == evidence.compare_pdf_pages_independent(a, b, cross_engine=True)
+
+
+def test_unavailable_prefetch_worker_never_grants_a_pass(tmp_path, monkeypatch):
+    import concurrent.futures
+    a = _pdf(tmp_path / "primary.pdf")
+    b = _pdf(tmp_path / "changed.pdf", label="DN150")
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("no worker available")
+
+    monkeypatch.setattr(concurrent.futures.ThreadPoolExecutor, "submit", unavailable)
+    evidence._prepare_plot_page(a, evidence.sha256_file(a), a.stat().st_size)
+    result = evidence.compare_pdf_pages_independent(a, b, cross_engine=True)
+    assert result["status"] == "failed"
+    assert "PDF_PAGE_TEXT_MISMATCH" in result["pages"][0]["issues"]
+
+
+def test_stream_evidence_never_indexes_bytes_with_an_earlier_snapshot_key(tmp_path, monkeypatch):
+    path = _pdf(tmp_path / "stream.pdf")
+    raw = path.read_bytes()
+    original = evidence.sha256_file
+    digest = original(path)
+    monkeypatch.setattr(evidence, "_PDF_STREAM_DIGEST_SHA_CACHE", {})
+    reads = []
+
+    def replaced(p):
+        if not reads:
+            reads.append(p)
+            path.write_bytes(raw.replace(b"DN105", b"DN150"))
+            return digest
+        path.write_bytes(raw)
+        return original(p)
+
+    monkeypatch.setattr(evidence, "sha256_file", replaced)
+    with pytest.raises(ValueError, match="changed"):
+        evidence.compute_pdf_stream_digest(path, require_painted=True)
+    assert not evidence._PDF_STREAM_DIGEST_SHA_CACHE
+
+
 def test_large_mixed_state_and_paint_ops_match_scalar_scanner():
     raw = (
         b"1 0 0 1 0 0 cm 0 0 0 RG 1.2 w 1 J [1 2] 0 d 0 j\n"

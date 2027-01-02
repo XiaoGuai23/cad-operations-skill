@@ -77,6 +77,112 @@ def test_solid_union_respects_holes_pattern_and_multiplicity():
     assert 0.1 < result["layouts"]["Model"]["solid_coverage"] < .24
 
 
+def _dimensioned_fill():
+    doc = ezdxf.new("R2018", setup=True)
+    space = doc.modelspace()
+    path = [(0, 0), (20, 0), (20, 10), (0, 10)]
+    outline = space.add_lwpolyline(path, close=True)
+    face = fill(space, width=20, height=10)
+    face.associate(face.paths[0], [outline])
+    doc.layers.new("标注线")
+    dim = space.add_linear_dim(base=(0, 24), p1=(0, 0), p2=(20, 0), dxfattribs={"layer": "标注线"})
+    dim.render()
+    return doc, outline, face, dim.dimension
+
+
+def test_dimensioned_associative_section_extents_include_plotted_dimension_line():
+    doc, outline, face, dim = _dimensioned_fill()
+    report = inspect_engineering_style(doc)
+    assert report["status"] == "passed", report
+    assert .40 < report["layouts"]["Model"]["solid_coverage"] < .44
+    assert report["layouts"]["Model"]["direct_geometry"] == 1
+    assert face.dxf.handle in outline.get_reactors() and dim.dxf.text == "<>"
+
+
+@pytest.mark.parametrize("case", ["inherited_layer", "rotated_start"])
+def test_section_outline_and_dimension_layer_inheritance(case):
+    doc, outline, face, dim = _dimensioned_fill()
+    if case == "inherited_layer":
+        doc.layers.new("剖面")
+        outline.dxf.layer = face.dxf.layer = "剖面"
+        doc.layers.get("0").off()
+    else:
+        vertices = face.paths[0].vertices
+        vertices.append(vertices.pop(0))
+    result = inspect_engineering_style(doc)
+    assert result["status"] == "passed", result
+    assert .40 < result["layouts"]["Model"]["solid_coverage"] < .44
+
+
+@pytest.mark.parametrize("case", ["frame", "unlinked", "broken", "other_geometry", "detached", "hidden",
+                                  "suppressed", "no_display_line", "no_plot", "additional_mask", "fake_position",
+                                  "unrelated_line", "parallel_decoy", "stale_association", "locked",
+                                  "overridden", "fake_label", "moved", "extrusion", "wrong_angle", "truncated"])
+def test_sheet_mask_cannot_be_diluted_with_annotation_extents(case):
+    doc, outline, face, dim = _dimensioned_fill()
+    m = doc.modelspace()
+    m.add_text("outside").set_placement((300, 300))
+    m.add_point((600, 600))
+    if case == "frame":
+        doc.layers.new("图框")
+        outline.dxf.layer = "图框"
+    elif case == "unlinked":
+        face.remove_association()
+    elif case == "broken":
+        outline.discard_reactor_handle(face.dxf.handle)
+    elif case == "other_geometry":
+        m.add_circle((5, 5), 2)
+    elif case == "detached":
+        dim.dxf.defpoint2 = (50, 50)
+    elif case == "hidden":
+        dim.dxf.invisible = 1
+    elif case == "suppressed":
+        dim.dxf.text = " "
+    elif case == "no_display_line":
+        for e in dim.get_geometry_block().query("LINE"):
+            e.dxf.invisible = 1
+    elif case == "no_plot":
+        doc.layers.get("标注线").dxf.plot = 0
+    elif case == "additional_mask":
+        fill(m, width=20, height=10)
+    elif case == "fake_position":
+        dim.dxf.defpoint = (0, 500)
+    elif case == "unrelated_line":
+        # A displaced segment matching only the length is not a dimension
+        # of this section even when its endpoints match a stale definition.
+        block = dim.get_geometry_block()
+        block.add_line((100, 300), (120, 300))
+        dim.dxf.defpoint = (100, 300)
+    elif case == "parallel_decoy":
+        dim.get_geometry_block().add_line((0, 300), (20, 300))
+        dim.dxf.defpoint = (0, 300)
+    elif case == "moved":
+        dim.dxf.insert = (0, -16, 0)
+    elif case == "extrusion":
+        dim.dxf.extrusion = (0, 1, 0)
+    elif case == "wrong_angle":
+        dim.dxf.angle = 90
+    elif case == "truncated":
+        for e in dim.get_geometry_block().query("LINE"):
+            if e.dxf.start.y < 10:
+                e.dxf.start = e.dxf.start.replace(y=12)
+    elif case == "stale_association":
+        face.paths[0].vertices[2] = (20, 9, 0)
+    elif case == "locked":
+        doc.layers.get("标注线").lock()
+    elif case == "overridden":
+        dim.dxf.text = "999"
+    elif case == "fake_label":
+        for e in dim.get_geometry_block().query("TEXT MTEXT"):
+            e.dxf.invisible = 1
+    report = inspect_engineering_style(doc)
+    assert "SHEET_BACKGROUND" in codes(report), report
+    if case == "stale_association":
+        assert .94 < report["layouts"]["Model"]["solid_coverage"] < .96
+    else:
+        assert report["layouts"]["Model"]["solid_coverage"] == 1.0
+
+
 def test_background_block_transform_and_paper_are_checked_separately():
     doc = sheet()
     tile = doc.blocks.new("tile")

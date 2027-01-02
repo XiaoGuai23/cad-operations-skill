@@ -1004,6 +1004,9 @@ def test_wave9b_pillar5c_merkle_delivery_manifest_tamper_and_ci_fallback(
         assert secret_sha12 not in json.dumps(ver_probe)
 
     # 4f. Headless CI fallback: `probe_dwg_converter_status` -> `export_ready=False`, `dwg_path=None`
+    # A Windows bundle can independently establish availability from its
+    # private ACadSharp files. This case simulates *no* converter on either path.
+    monkeypatch.setattr(native_ops.offline, "sharp_inventory_ready", lambda root: False)
     monkeypatch.setattr(
         native_ops,
         "probe_dwg_converter_status",

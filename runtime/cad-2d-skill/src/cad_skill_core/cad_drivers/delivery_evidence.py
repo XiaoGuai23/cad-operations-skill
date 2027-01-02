@@ -2152,6 +2152,75 @@ def _comparison_page_features(reader: PdfReader, digest: str, idx: int, cross_en
     return features
 
 
+def _page_pixels(source: _PdfSnapshot, idx: int, scale: float | None, *,
+                 docs: dict[str, Any], is_heavy_pdf: bool) -> _PagePixels:
+    # The delivered page determines the scale; a replot used with a
+    # differently sized delivery must be rasterized at the new scale.
+    key = ("pixels", source.sha256, idx, is_heavy_pdf, scale)
+    entry = _page_feature(key)
+    if isinstance(entry, _PagePixels):
+        return entry
+    if source.sha256 not in docs:
+        import pypdfium2 as pdfium
+        docs[source.sha256] = pdfium.PdfDocument(source.data)
+    page = docs[source.sha256][idx]
+    try:
+        width, height = float(page.get_width()), float(page.get_height())
+        if scale is None:
+            max_dim_pt = max(width, height, 1.0)
+            scale = (
+                min(1.0, max(0.15, 220.0 / max_dim_pt))
+                if is_heavy_pdf
+                else min(1.5, max(0.5, 649.5 / max_dim_pt))
+            )
+        bitmap = page.render(scale=scale)
+        try:
+            array = bitmap.to_numpy()
+            entry = _PagePixels(width, height, scale, array.shape, array.tobytes())
+        finally:
+            bitmap.close()
+    finally:
+        page.close()
+    _remember_page_feature(key, entry)
+    return entry
+
+
+def _prepare_plot_page(path: Path, expected_digest: str, expected_size: int) -> None:
+    """Index only the first primary page while the independent DWG reader runs.
+
+    This saves no decision. The final comparison reads both actual files, checks
+    the current page set, sizes and text, and performs its own raster comparison.
+    """
+    if not 0 < expected_size <= 8 * 1024 * 1024:
+        return
+    if _page_feature(("page", expected_digest, 0, True)) is not None:
+        return
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(expected_size + 1)
+        if (len(data) != expected_size or not data.startswith(b"%PDF-")
+                or hashlib.sha256(data).hexdigest() != expected_digest):
+            return
+        from concurrent.futures import ThreadPoolExecutor
+
+        snapshot = _PdfSnapshot(data, expected_digest)
+        docs: dict[str, Any] = {}
+        # Only the independent vector reader runs on a worker. Keep all
+        # PDFium calls serial and close its document before the final check.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cad-primary-vectors") as worker:
+            page = worker.submit(_comparison_page_features, PdfReader(BytesIO(data)), expected_digest, 0, True)
+            try:
+                _page_pixels(snapshot, 0, None, docs=docs, is_heavy_pdf=len(data) > 400_000)
+            finally:
+                for document in docs.values():
+                    document.close()
+            page.result()
+    except Exception:
+        # Speculative work cannot establish a pass or replace the required
+        # parse and error handling for the published PDF.
+        return
+
+
 def _optional_raster_page_diff(
     pdf_a: Path | _PdfSnapshot, pdf_b: Path | _PdfSnapshot, page_count: int
 ) -> list[dict[str, Any]] | None:
@@ -2168,40 +2237,10 @@ def _optional_raster_page_diff(
     is_heavy_pdf = max(len(left.data), len(right.data)) > 400_000
     docs: dict[str, Any] = {}
 
-    def _pixels(source: _PdfSnapshot, idx: int, scale: float | None) -> _PagePixels:
-        # The delivered page determines the scale; a replot used with a
-        # differently sized delivery must be rasterized at the new scale.
-        key = ("pixels", source.sha256, idx, is_heavy_pdf, scale)
-        entry = _page_feature(key)
-        if isinstance(entry, _PagePixels):
-            return entry
-        if source.sha256 not in docs:
-            docs[source.sha256] = pdfium.PdfDocument(source.data)
-        page = docs[source.sha256][idx]
-        try:
-            width, height = float(page.get_width()), float(page.get_height())
-            if scale is None:
-                max_dim_pt = max(width, height, 1.0)
-                scale = (
-                    min(1.0, max(0.15, 220.0 / max_dim_pt))
-                    if is_heavy_pdf
-                    else min(1.5, max(0.5, 649.5 / max_dim_pt))
-                )
-            bitmap = page.render(scale=scale)
-            try:
-                array = bitmap.to_numpy()
-                entry = _PagePixels(width, height, scale, array.shape, array.tobytes())
-            finally:
-                bitmap.close()
-        finally:
-            page.close()
-        _remember_page_feature(key, entry)
-        return entry
-
     try:
         for idx in range(page_count):
-            a = _pixels(left, idx, None)
-            b = _pixels(right, idx, a.scale)
+            a = _page_pixels(left, idx, None, docs=docs, is_heavy_pdf=is_heavy_pdf)
+            b = _page_pixels(right, idx, a.scale, docs=docs, is_heavy_pdf=is_heavy_pdf)
             w_a_pt, h_a_pt = a.width, a.height
             w_b_pt, h_b_pt = b.width, b.height
             bmp_a = np.frombuffer(a.pixels, dtype=np.uint8).reshape(a.shape)
@@ -3681,7 +3720,10 @@ def compute_pdf_stream_digest(
             for page in cached_pdf_dig["pages"]
         ]}
     resolved = raw.resolve(strict=True)
-    reader = PdfReader(str(resolved))
+    snapshot = _PdfSnapshot.read(resolved)
+    if snapshot.sha256 != live_pdf_sha:
+        raise ValueError("PDF changed before computing its stream digest")
+    reader = PdfReader(BytesIO(snapshot.data))
     if len(reader.pages) < 1:
         raise ValueError(f"PDF has 0 pages: {resolved.name}")
     pages_summary: list[dict[str, Any]] = []
@@ -5236,6 +5278,28 @@ def _canonical_audit_digest(audit_report: Mapping[str, Any] | None) -> tuple[str
     return ("verified", digest, clean_obj)
 
 
+# Share only lexical path construction across manifests. Use exact spelling,
+# not Path identity/equality, because Windows can have case-sensitive folders.
+# No stat, resolution, containment check or file access is cached.
+_LOCAL_PATH = type(Path())
+
+
+@lru_cache(maxsize=128)
+def _manifest_parent_text(text: str) -> Path:
+    return Path(text).parent
+
+
+def _manifest_parent(path: Path) -> Path:
+    if type(path) is _LOCAL_PATH:
+        return _manifest_parent_text(str(path))
+    return path.parent
+
+
+@lru_cache(maxsize=128)
+def _manifest_sibling(base: str, name: str) -> Path:
+    return Path(base) / name
+
+
 @lru_cache(maxsize=128)
 def _manifest_directory_parts(path: str) -> tuple[str, ...]:
     """Cache lexical prefixes only. Never cache a filesystem decision."""
@@ -5303,7 +5367,9 @@ def _resolve_contained_merkle_artifact(
     if not cleaned or "\x00" in cleaned:
         return None, "invalid_artifact_path"
     if _ordinary_manifest_name(cleaned):
-        child = base_resolved / cleaned
+        child = (_manifest_sibling(str(base_resolved), cleaned)
+                 if type(base_resolved) is _LOCAL_PATH and type(cleaned) is str
+                 else base_resolved / cleaned)
         if (child.suffix.lower() == expected_suffix.lower()
                 and (base_resolved is _checked_base or _ordinary_manifest_directory(base_resolved))
                 and _ordinary_manifest_file(child)):
@@ -5402,7 +5468,7 @@ def _resolve_manifest_offline_base_dir(
 
 def _manifest_source(value: Path | str, suffix: str, label: str, checked: set[str]) -> Path:
     raw = value if isinstance(value, Path) and value.is_absolute() else Path(value).expanduser()
-    parent = raw.parent
+    parent = _manifest_parent(raw)
     if raw.suffix.lower() == suffix and _ordinary_manifest_name(raw.name):
         if str(parent) in checked or _ordinary_manifest_directory(parent):
             checked.add(str(parent))
@@ -5471,7 +5537,7 @@ def build_merkle_delivery_manifest(
     elif out_manifest is not None:
         eff_base = out_manifest.resolve(strict=False).parent
     else:
-        parents = [p.parent for p in (src_dxf, src_pdf, src_dwg) if p is not None]
+        parents = [_manifest_parent(p) for p in (src_dxf, src_pdf, src_dwg) if p is not None]
         eff_base = (parents[0] if all(p == parents[0] for p in parents)
                     else Path(os.path.commonpath([str(p) for p in parents])).resolve(strict=True))
 
@@ -5479,7 +5545,7 @@ def build_merkle_delivery_manifest(
     for label, art in (("dxf_path", src_dxf), ("pdf_path", src_pdf), ("dwg_path", src_dwg)):
         if art is None:
             continue
-        if art.parent == eff_base and _ordinary_manifest_name(art.name):
+        if _manifest_parent(art) == eff_base and _ordinary_manifest_name(art.name):
             artifact_paths[art] = art.name
             continue
         try:

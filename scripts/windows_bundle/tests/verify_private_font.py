@@ -58,7 +58,13 @@ def exercise(folder: Path, *, require_dwg: bool) -> None:
     compared = compare_pdf_pages_independent(primary, independent,
                                               expected_page_count=1, cross_engine=True)
     assert compared["status"] == "passed", compared
-    print("PASS private font: actual native diameter, searchable primary PDF, independent outlines and raster comparison")
+    raster = compared.get("raster_engine_used") is True
+    if require_dwg:
+        # The complete Windows payload ships PDFium. A structure-only
+        # comparison is insufficient for this installation check.
+        assert raster, compared
+    print("PASS private font: actual native diameter, searchable primary PDF, independent outlines",
+          "and raster comparison" if raster else "(raster engine unavailable)")
     if require_dwg:
         evidence = plots.run_opensource_vector_delivery_verification(source, folder / "delivery")
         assert evidence["status"] == "passed", {
